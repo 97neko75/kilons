@@ -63,6 +63,16 @@ make iso
 make run
 ```
 
+测试：
+
+```bash
+make -j4 check-core
+make check-p0-sanitize
+make check-gui-sanitize
+make check-core-guest
+make check-desktop-guest
+```
+
 如果报错，请先检查构建依赖、编译器版本.
 
 别看见错误就直接认定是内核炸了。说不定只是你没装全工具呢？
