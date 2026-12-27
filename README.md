@@ -10,9 +10,7 @@
 
 - 遵循 Unix 哲学
 
-- 以 POSIX 为标准，优先实现标准化的系统接口。
-
-- 拒绝不必要的私有接口，不为某个平台的专有 API 牺牲系统设计。
+- 以 POSIX（2024） 为标准，优先实现标准化的系统接口。
 
 ## 支持的平台
 
@@ -32,14 +30,14 @@ Ubuntu 24.04
 
 ```bash
 sudo apt update
-sudo apt install make build-essential python3 unzip curl ca-certificates tar qemu-system-x86 xorriso
+sudo apt install build-essential binutils python3 unzip tar gzip xorriso qemu-system-x86 qemu-system-gui curl
 ```
 
 Ubuntu 26.04
 
 ```bash
 sudo apt update
-sudo apt install make build-essential python3 unzip curl ca-certificates tar qemu-system-x86 xorriso
+sudo apt install build-essential binutils python3 unzip tar gzip xorriso qemu-system-x86 qemu-system-gui curl
 ```
 
 Arch 平台：
@@ -75,19 +73,15 @@ make run
 
 完整许可条款请参阅仓库中的 LICENSE。
 
-## 注意
-
-本项目仍处于早期实验阶段。
-
-## 最低配置
+## 推荐配置
 
 以下为VirtualBox虚拟机测试
 
-| 硬件 | 最低要求 |
+| 硬件 | 要求 |
 | --- | --- |
 | 处理器 | 1（AMD64） |
-| 系统内存 | 约21MB |
-| 显存 | 约1MB |
+| 系统内存 | 64MB以上 |
+| 显存 | 16MB以上 |
 
 仅供参考！！！
 
