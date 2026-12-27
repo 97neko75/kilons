@@ -1,0 +1,25 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/fb.h>
+#include <sys/input_event.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <netdb.h>
+#include <kilons/gui/client.h>
+#include <kilons/gui/keymap.h>
+static_assert(sizeof(uint32_t)==4 && sizeof(kg_message)==28,"ABI");
+auto *client_present=&kg_client_present;
+auto *key_char=&kg_key_char;

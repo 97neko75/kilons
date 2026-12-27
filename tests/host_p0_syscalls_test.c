@@ -3,6 +3,10 @@
  * Actual hardware page-table behavior requires the QEMU guest tests. */
 #include <kilons/posix.h>
 #include "../include/dirent.h"
+#include "../include/local_socket.h"
+#include "../include/internet_socket.h"
+#include "../include/terminal.h"
+#include "../include/resource_abi.h"
 #include "../include/fcntl_flags.h"
 #include <kilons/vfs.h>
 #include <kilons/ramfs.h>
@@ -34,19 +38,283 @@ bool vm_user_check(uint64_t address,uint64_t len,bool writable) {
     }
     return false;
 }
-uint64_t interrupt_ticks(void){return 0;}
+static uint64_t ticks;
+uint64_t interrupt_ticks(void){return ticks;}
 void console_putc(char c){(void)c;}
 void console_write(const char *s){(void)s;}
 void console_clear(void){}
-int keyboard_available(void){return 0;}
-char keyboard_poll(void){return 0;}
+static const char *keys="";
+int keyboard_available(void){return !!*keys;}
+char keyboard_poll(void){return *keys?*keys++:0;}
 int ring3_wait_status(uint32_t parent,int child,int *status){(void)parent;(void)child;(void)status;return -10;}
-uint32_t process_parent_of(uint32_t pid){return pid==2?1:0;}
-unsigned process_live_count(void){return 2;}
-unsigned process_zombie_count(void){return 0;}
 uint32_t memory_free_pages(void){return 2048;}
 static long call(long nr,uint64_t a,uint64_t b,uint64_t c){return posix_dispatch((uint64_t)nr,a,b,c);}
 #define PTR(v) ((uint64_t)(uintptr_t)(v))
+
+static void terminal_test(void) {
+    struct termios saved={0},raw={0};
+    char buf[16];
+    reset_regions();
+    region(&saved,sizeof saved,true);
+    region(&raw,sizeof raw,true);
+    region(buf,sizeof buf,true);
+    assert(call(KILONS_SYS_TTY,0,KILONS_TCGET,PTR(&saved))==0);
+    assert((saved.c_lflag&(ICANON|ECHO))==(ICANON|ECHO));
+    keys="ab";
+    assert(posix_io_should_wait(1,0,false,1));
+    keys="\bcd\nnext\004\004";
+    assert(!posix_io_should_wait(1,0,false,1));
+    assert(call(0,0,PTR(buf),2)==2 && !memcmp(buf,"ac",2));
+    assert(call(0,0,PTR(buf),9)==2 && !memcmp(buf,"d\n",2));
+    assert(call(0,0,PTR(buf),9)==4 && !memcmp(buf,"next",4));
+    assert(call(0,0,PTR(buf),9)==0);
+    raw=saved;
+    raw.c_lflag=0;raw.c_cc[VMIN]=0;
+    assert(call(KILONS_SYS_TTY,0,KILONS_TCSET,PTR(&raw))==0);
+    assert(call(0,0,PTR(buf),8)==0);
+    keys="\004";assert(call(0,0,PTR(buf),8)==1 && buf[0]==4);
+    raw.c_cc[VTIME]=1;
+    assert(!call(KILONS_SYS_TTY,0,KILONS_TCSET,PTR(&raw)));
+    struct pollfd poll={0,POLLIN,0};
+    assert(!posix_poll(1,&poll,1,false));
+    assert(call(0,0,PTR(buf),8)==-11);
+    ticks+=9;
+    assert(posix_io_should_wait(1,0,false,8));
+    ticks+=2;
+    assert(!posix_io_should_wait(1,0,false,8));
+    assert(call(0,0,PTR(buf),8)==0);
+    assert(call(0,0,PTR(buf),8)==-11);
+    ticks+=9;
+    posix_cancel_input(1);
+    assert(call(0,0,PTR(buf),8)==-11);
+    ticks+=3;
+    assert(posix_io_should_wait(1,0,false,8));
+    keys="p";
+    assert(call(0,0,PTR(buf),8)==1 && buf[0]=='p');
+    raw.c_cc[VMIN]=3;
+    assert(!call(KILONS_SYS_TTY,0,KILONS_TCSET,PTR(&raw)));
+    assert(call(0,0,PTR(buf),8)==-11);
+    ticks+=100;
+    assert(posix_io_should_wait(1,0,false,8));
+    keys="a";
+    assert(posix_io_should_wait(1,0,false,8));
+    ticks+=8;
+    keys="b";
+    assert(posix_io_should_wait(1,0,false,8));
+    ticks+=5;
+    assert(posix_io_should_wait(1,0,false,8));
+    ticks+=6;
+    assert(!posix_io_should_wait(1,0,false,8));
+    assert(call(0,0,PTR(buf),8)==2 && !memcmp(buf,"ab",2));
+    raw.c_cc[VTIME]=0;
+    assert(!call(KILONS_SYS_TTY,0,KILONS_TCSET,PTR(&raw)));
+    keys="cd";
+    assert(!posix_poll(1,&poll,1,false));
+    assert(posix_io_should_wait(1,0,false,8));
+    assert(call(0,0,PTR(buf),2)==2 && !memcmp(buf,"cd",2));
+    keys="xyz";
+    assert(posix_poll(1,&poll,1,false)==1);
+    uint64_t vec[]={PTR(buf),1,0,3},total;
+    region(vec,sizeof vec,true);
+    assert(posix_vector_io(false,0,PTR(vec),2,0,false,0,&total)==-14);
+    vec[2]=PTR(buf+3);
+    assert(posix_vector_io(false,0,PTR(vec),2,0,false,0,&total)==3);
+    assert(buf[0]=='x' && !memcmp(buf+3,"yz",2));
+    assert(!call(KILONS_SYS_TTY,0,KILONS_TCSET,PTR(&saved)));
+    keys="x\ny\n";
+    assert(posix_vector_io(false,0,PTR(vec),2,0,false,0,&total)==2);
+    assert(buf[0]=='x' && buf[3]=='\n' && !strcmp(keys,"y\n"));
+    keys="discarded";
+    assert(call(KILONS_SYS_TTY,0,KILONS_TCSET+TCSAFLUSH,PTR(&saved))==0);
+    assert(!*keys && posix_io_should_wait(1,0,false,1));
+    puts("terminal canonical input, edit, EOF, VMIN/VTIME, poll, readv and flush PASS");
+}
+
+static void fifo_test(void) {
+    static const char path[]="/tmp/named";
+    char data[8]="fifo";
+    reset_regions();
+    region(path,sizeof path,false);
+    region(data,sizeof data,true);
+    assert(!call(KILONS_SYS_MKFIFOAT,AT_FDCWD,PTR(path),0600));
+    for(unsigned i=0;i<48;i++) {
+        int read_fd=call(2,PTR(path),O_RDONLY,0);
+        assert(read_fd>=3 && posix_fifo_pending(1,read_fd));
+        posix_fifo_cancel(1,read_fd);
+        assert(call(3,read_fd,0,0)==-9);
+        assert(call(2,PTR(path),O_NONBLOCK|O_WRONLY,0)==-6);
+        int w=call(2,PTR(path),O_WRONLY,0);
+        assert(w>=3 && posix_fifo_pending(1,w));
+        int r=call(2,PTR(path),O_RDONLY|O_NONBLOCK,0);
+        assert(r>=3 && !posix_fifo_pending(1,w));
+        assert(call(0,r,PTR(data),1)==-11);
+        assert(call(1,w,PTR(data),4)==4);
+        assert(posix_task_clone(1,2));
+        assert(!call(3,w,0,0));
+        assert(call(0,r,PTR(data),4)==4 && !memcmp(data,"fifo",4));
+        assert(call(0,r,PTR(data),1)==-11);
+        posix_task_discard(2);
+        assert(!call(0,r,PTR(data),1));
+        assert(!call(3,r,0,0));
+    }
+    assert(!call(87,PTR(path),0,0));
+    puts("RAMFS FIFO blocked open, cancellation, clone and last close PASS");
+}
+
+static void vector_and_socket_test(void) {
+    struct vector {uint64_t base,length;};
+    char src[]="one-two",dst[16]={0};
+    struct vector vec[]={{PTR(src),3},{0,0},{PTR(src+3),4}};
+    int fd[2];
+    uint64_t total;
+    reset_regions();
+    region(src,sizeof src,false);region(dst,sizeof dst,true);
+    region(vec,sizeof vec,true);region(fd,sizeof fd,true);
+    assert(call(22,PTR(fd),0,0)==0);
+    struct pollfd poll[]={{fd[0],POLLIN,0},{fd[1],POLLOUT,0}};
+    assert(posix_poll(1,poll,2,false)==1 && poll[1].revents==POLLOUT);
+    assert(posix_vector_io(true,fd[1],PTR(vec),0,0,false,0,&total)==-22);
+    assert(posix_vector_io(true,fd[1],PTR(vec),4,0,false,0,&total)==-14);
+    vec[2].base=UINT64_MAX;
+    assert(posix_vector_io(true,fd[1],PTR(vec),3,0,false,0,&total)==-14);
+    assert(posix_io_should_wait(1,fd[0],false,1));
+    vec[2].length=INT64_MAX;
+    assert(posix_vector_io(true,fd[1],PTR(vec),3,0,false,0,&total)==-22);
+    vec[2]=(struct vector){PTR(src+3),4};
+    assert(posix_vector_io(true,fd[1],PTR(vec),3,0,false,0,&total)==7 && total==7);
+    assert(!posix_io_should_wait(1,fd[0],false,1));
+    assert(call(3,fd[1],0,0)==0);
+    assert(posix_poll(1,poll,2,false)==2 && poll[0].revents==(POLLIN|POLLHUP));
+    assert(poll[1].revents==POLLNVAL);
+    vec[0]=(struct vector){PTR(dst),2};vec[2]=(struct vector){PTR(dst+2),5};
+    assert(posix_vector_io(false,fd[0],PTR(vec),3,0,false,0,&total)==7);
+    assert(!memcmp(src,dst,7) && call(3,fd[0],0,0)==0);
+    assert(posix_socket_call(KILONS_SYS_SOCKETPAIR,AF_UNIX,SOCK_STREAM,0,PTR(src),0)==-14);
+    for(unsigned i=0;i<40;i++) {
+        assert(!posix_socket_call(KILONS_SYS_SOCKETPAIR,AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0,PTR(fd),0));
+        assert(call(0,fd[1],PTR(dst),1)==-11);
+        assert(call(1,fd[0],PTR(src),7)==7);
+        assert(posix_socket_call(KILONS_SYS_RECV,fd[1],PTR(dst),4,MSG_PEEK,0)==4);
+        assert(!posix_socket_call(KILONS_SYS_SHUTDOWN,fd[0],SHUT_WR,0,0,0));
+        assert(call(0,fd[1],PTR(dst),10)==7 && !memcmp(src,dst,7));
+        assert(call(0,fd[1],PTR(dst),1)==0);
+        assert(call(1,fd[1],PTR(src),1)==1);
+        assert(!call(3,fd[0],0,0));
+        assert(call(1,fd[1],PTR(src),1)==-32);
+        assert(!call(3,fd[1],0,0));
+    }
+    puts("vector I/O atomic failure, readiness and socketpair lifecycle PASS");
+}
+
+/* Pathname sockets keep the filesystem node after close. Backlog waits
+ * must wake on accept or listener close, and accepted descriptors survive
+ * closing the listener. */ 
+static void unix_socket_test(void) {
+    struct address { unsigned short family; char path[108]; };
+    struct address addr={AF_UNIX,"/tmp/socket-test"}, out={0};
+    unsigned length=sizeof out;
+    char data[16]="payload",received[16]={0};
+    reset_regions();
+    region(&addr,sizeof addr,false);region(&out,sizeof out,true);
+    region(&length,sizeof length,true);region(data,sizeof data,false);
+    region(received,sizeof received,true);
+    assert(posix_socket_call(KILONS_SYS_SOCKET,99,SOCK_STREAM,0,0,0)==-97);
+    int server=posix_socket_call(KILONS_SYS_SOCKET,AF_UNIX,SOCK_STREAM,0,0,0);
+    int client=posix_socket_call(KILONS_SYS_SOCKET,AF_UNIX,SOCK_STREAM,0,0,0);
+    int second=posix_socket_call(KILONS_SYS_SOCKET,AF_UNIX,SOCK_STREAM,0,0,0);
+    assert(server>=3 && client>=3 && second>=3);
+    assert(posix_socket_call(KILONS_SYS_BIND,server,PTR(&addr),sizeof addr,0,0)==0);
+    assert(posix_socket_call(KILONS_SYS_BIND,second,PTR(&addr),sizeof addr,0,0)==-98);
+    assert(!posix_socket_call(KILONS_SYS_LISTEN,server,1,0,0,0));
+    assert(posix_socket_call(KILONS_SYS_ACCEPT,server,0,0,0,0)==-11);
+    assert(posix_io_should_wait(1,server,false,1));
+    assert(!posix_socket_call(KILONS_SYS_CONNECT,client,PTR(&addr),sizeof addr,0,0));
+    assert(!posix_io_should_wait(1,server,false,1));
+    assert(posix_socket_call(KILONS_SYS_CONNECT,second,PTR(&addr),sizeof addr,0,0)==-11);
+    assert(posix_io_should_wait(1,second,true,1));
+    int accepted=posix_socket_call(KILONS_SYS_ACCEPT4,server,PTR(&out),PTR(&length),
+                                   SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+    assert(accepted>=3 && length==2 && out.family==AF_UNIX);
+    assert(call(72,accepted,1,0)==1 && call(72,accepted,3,0)==04002);
+    assert(!posix_io_should_wait(1,second,true,1));
+    assert(!posix_socket_call(KILONS_SYS_CONNECT,second,PTR(&addr),sizeof addr,0,0));
+    length=5;
+    assert(!posix_socket_call(KILONS_SYS_GETPEERNAME,client,PTR(&out),PTR(&length),0,0));
+    assert(length==strlen(addr.path)+3 && out.family==AF_UNIX && !memcmp(out.path,"/tm",3));
+    assert(call(1,client,PTR(data),7)==7);
+    assert(posix_socket_call(KILONS_SYS_RECV,accepted,PTR(received),7,MSG_PEEK,0)==7);
+    assert(call(0,accepted,PTR(received),7)==7 && !memcmp(data,received,7));
+    assert(posix_task_clone(1,2));
+    assert(!call(3,client,0,0));
+    posix_task_discard(2);
+    assert(call(0,accepted,PTR(received),1)==0);
+    /* Closing the listener drops the queued peer and wakes the client. */
+    assert(!call(3,server,0,0));
+    assert(call(1,second,PTR(data),1)==-32);
+    assert(!call(3,accepted,0,0) && !call(3,second,0,0));
+    assert(!call(87,PTR(&addr.path),0,0));
+    /* Closing and unlinking a bound name allows a fresh bind. */
+    for(unsigned i=0;i<140;i++) {
+        int fd=posix_socket_call(KILONS_SYS_SOCKET,AF_UNIX,SOCK_STREAM,0,0,0);
+        assert(fd>=3);
+        assert(!posix_socket_call(KILONS_SYS_BIND,fd,PTR(&addr),sizeof addr,0,0));
+        assert(!call(3,fd,0,0) && !call(87,PTR(&addr.path),0,0));
+    }
+    puts("AF_UNIX pathname, backlog, accept4, peer names, shutdown and reuse PASS");
+}
+
+/* Exercise IPv4 byte order, TCP backlog and datagram boundaries through
+ * the same syscall entry points used by the guest libc. */
+static void ipv4_socket_test(void) {
+    struct addr {unsigned short family;unsigned char port[2],ip[4],pad[8];};
+    struct addr tcp={AF_INET,{0x12,0x34},{127,0,0,1},{0}};
+    struct addr udp={AF_INET,{0x23,0x45},{127,0,0,1},{0}},out={0};
+    unsigned length=sizeof out;
+    char data[16]="datagram",received[16]={0};
+    reset_regions();
+    region(&tcp,sizeof tcp,false);region(&udp,sizeof udp,false);
+    region(&out,sizeof out,true);region(&length,sizeof length,true);
+    region(data,sizeof data,false);region(received,sizeof received,true);
+    int server=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_STREAM,IPPROTO_TCP,0,0);
+    int client=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_STREAM,0,0,0);
+    int duplicate=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_STREAM,0,0,0);
+    assert(server>=3 && client>=3 && duplicate>=3);
+    assert(!posix_socket_call(KILONS_SYS_BIND,server,PTR(&tcp),sizeof tcp,0,0));
+    assert(posix_socket_call(KILONS_SYS_BIND,duplicate,PTR(&tcp),sizeof tcp,0,0)==-98);
+    assert(!posix_socket_call(KILONS_SYS_LISTEN,server,1,0,0,0));
+    assert(!posix_socket_call(KILONS_SYS_CONNECT,client,PTR(&tcp),sizeof tcp,0,0));
+    assert(posix_socket_call(KILONS_SYS_CONNECT,duplicate,PTR(&tcp),sizeof tcp,0,0)==-11);
+    assert(posix_io_should_wait(1,duplicate,true,1));
+    int accepted=posix_socket_call(KILONS_SYS_ACCEPT4,server,PTR(&out),PTR(&length),SOCK_NONBLOCK,0);
+    assert(accepted>=3 && length==16 && out.family==AF_INET && out.ip[0]==127 && out.port[0]>=0xc0);
+    assert(!posix_socket_call(KILONS_SYS_CONNECT,duplicate,PTR(&tcp),sizeof tcp,0,0));
+    length=sizeof out;
+    assert(!posix_socket_call(KILONS_SYS_GETPEERNAME,client,PTR(&out),PTR(&length),0,0));
+    assert(out.port[0]==0x12 && out.port[1]==0x34);
+    assert(call(1,client,PTR(data),8)==8 && call(0,accepted,PTR(received),8)==8);
+    assert(!memcmp(data,received,8));
+    assert(!call(3,server,0,0) && !call(3,client,0,0));
+    assert(!call(3,accepted,0,0) && !call(3,duplicate,0,0));
+    int receiver=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_DGRAM,IPPROTO_UDP,0,0);
+    int sender=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_DGRAM,0,0,0);
+    assert(receiver>=3 && sender>=3);
+    assert(!posix_socket_call(KILONS_SYS_BIND,receiver,PTR(&udp),sizeof udp,0,0));
+    assert(posix_socket_message(KILONS_SYS_SEND,sender,PTR(data),8,0,PTR(&udp),sizeof udp)==8);
+    assert(posix_socket_message(KILONS_SYS_SEND,sender,PTR(data),3,0,PTR(&udp),sizeof udp)==3);
+    length=sizeof out;
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),2,MSG_PEEK,PTR(&out),PTR(&length))==2);
+    assert(out.family==AF_INET && out.ip[0]==127 && length==16);
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),2,0,0,0)==2);
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),16,0,0,0)==3);
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),1,0,0,0)==-11);
+    assert(!posix_socket_call(KILONS_SYS_CONNECT,sender,PTR(&udp),sizeof udp,0,0));
+    assert(posix_socket_message(KILONS_SYS_SEND,sender,0,0,0,0,0)==0);
+    struct pollfd poll={receiver,POLLIN,0};
+    assert(posix_poll(1,&poll,1,false)==1 && (poll.revents&POLLIN));
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,0,0,0,0,0)==0);
+    assert(!call(3,receiver,0,0) && !call(3,sender,0,0));
+    puts("IPv4 loopback TCP/UDP, backlog, datagram boundaries and names PASS");
+}
 
 /* Force the last VFS descriptor retain in posix_task_clone() to fail after
  * earlier file, pipe and CWD references have been copied. */
@@ -101,8 +369,53 @@ static void clone_failure_rollback_test(void) {
     posix_task_activate(1);
 }
 
+static void file_limit_test(void) {
+    const char path[]="/tmp/file-limit";
+    char data[]="abcdefgh",out[8]={0};
+    struct kilons_rlimit original,limit;
+    reset_regions();
+    region(path,sizeof path,false);
+    region(data,sizeof data,false);
+    region(out,sizeof out,true);
+    region(&original,sizeof original,true);
+    region(&limit,sizeof limit,true);
+    assert(call(KILONS_SYS_GETRLIMIT,KILONS_RLIMIT_FSIZE,PTR(&original),0)==0);
+    assert(original.cur==UINT64_MAX && original.max==UINT64_MAX);
+    limit=(struct kilons_rlimit){5,UINT64_MAX};
+    assert(call(KILONS_SYS_SETRLIMIT,KILONS_RLIMIT_FSIZE,PTR(&limit),0)==0);
+    int fd=(int)call(2,PTR(path),0100|2,0600);
+    assert(fd>=3);
+    assert(call(1,fd,PTR(data),3)==3);
+    assert(call(1,fd,PTR(data+3),4)==2);
+    assert(call(1,fd,PTR(data),1)==-27);
+    assert(call(77,fd,6,0)==-27);
+    assert(call(76,PTR(path),6,0)==-27);
+    assert(call(77,fd,2,0)==0);
+    assert(call(8,fd,0,0)==0);
+    assert(call(0,fd,PTR(out),sizeof out)==2 && !memcmp(out,"ab",2));
+    /* The limit is inherited and does not apply to pipes. */
+    assert(posix_task_clone(1,2));
+    posix_task_activate(2);
+    assert(call(KILONS_SYS_GETRLIMIT,KILONS_RLIMIT_FSIZE,PTR(&limit),0)==0);
+    assert(limit.cur==5);
+    assert(call(8,fd,5,0)==5 && call(1,fd,PTR(data),1)==-27);
+    int pipefd[2];region(pipefd,sizeof pipefd,true);
+    assert(call(22,PTR(pipefd),0,0)==0);
+    assert(call(1,pipefd[1],PTR(data),sizeof data)==sizeof data);
+    assert(call(3,pipefd[0],0,0)==0 && call(3,pipefd[1],0,0)==0);
+    posix_task_end();posix_task_activate(1);
+    assert(call(KILONS_SYS_SETRLIMIT,KILONS_RLIMIT_FSIZE,PTR(&original),0)==0);
+    assert(call(3,fd,0,0)==0 && call(87,PTR(path),0,0)==0);
+    reset_regions();
+}
+
 int main(void) {
-    ramfs_init();vfs_init();posix_task_begin(1);
+    assert(process_create_child(1,0) && process_start(1));
+    process_set_reaper(1);
+    assert(process_create_child(2,1));
+    ramfs_init();vfs_init();assert(posix_task_begin(1));
+    terminal_test();
+    fifo_test();
     reset_regions();
     assert(call(1,1,0x1234,3)==-14); /* EFAULT */
     assert(call(0,0,0x1234,1)==-14);
@@ -273,16 +586,40 @@ int main(void) {
     assert(call(3,fd,0,0)==0);
     /* A file once closed in all processes cannot be addressed via stale fd. */
     assert(call(1,fd,PTR(path),1)==-9);
-    /* Descriptor table exhaustion must not truncate or steal a live fd. */
+    /* A lowered soft limit affects new descriptors without closing old ones. */
+    struct kilons_rlimit original,limited;
+    region(&original,sizeof original,true);
+    assert(call(KILONS_SYS_GETRLIMIT,KILONS_RLIMIT_NOFILE,PTR(&original),0)==0);
+    assert(original.cur==KILONS_OPEN_DEFAULT && original.max==KILONS_OPEN_MAX);
+    limited=(struct kilons_rlimit){24,original.max};
+    region(&limited,sizeof limited,false);
+    assert(call(KILONS_SYS_SETRLIMIT,KILONS_RLIMIT_NOFILE,PTR(&limited),0)==0);
     int open_fds[21];
     for(unsigned i=0;i<21;i++) {
         open_fds[i]=(int)call(2,PTR(path),0100|2,0600);
         assert(open_fds[i]>=3);
     }
-    assert(call(2,PTR(path),2,0)==-24); /* EMFILE */
+    assert(call(2,PTR(path),2,0)==-24);
     for(unsigned i=0;i<21;i++)assert(call(3,open_fds[i],0,0)==0);
+    assert(call(KILONS_SYS_SETRLIMIT,KILONS_RLIMIT_NOFILE,PTR(&original),0)==0);
+    limited=(struct kilons_rlimit){2,1};
+    assert(call(KILONS_SYS_SETRLIMIT,KILONS_RLIMIT_NOFILE,PTR(&limited),0)==-22);
+    assert(call(KILONS_SYS_GETRLIMIT,99,PTR(&original),0)==-22);
+    /* Sparse dup2 expands the table, and clone retains high-numbered FDs. */
+    limited=(struct kilons_rlimit){1024,1024};
+    assert(call(KILONS_SYS_SETRLIMIT,KILONS_RLIMIT_NOFILE,PTR(&limited),0)==0);
+    fd=(int)call(2,PTR(path),2,0);assert(fd>=3);
+    assert(call(33,fd,1000,0)==1000);
+    assert(posix_task_clone(1,2));
+    posix_task_activate(2);
+    assert(call(72,1000,1,0)==0 && call(3,1000,0,0)==0);
+    posix_task_end();posix_task_activate(1);
+    assert(call(72,1000,1,0)==0 && call(3,1000,0,0)==0);
+    assert(call(3,fd,0,0)==0);
     assert(call(3,0,0,0)==0);
     assert(call(2,PTR(path),0,0)==0);
+    /* fd 0 now refers to a regular file, even though it began as a tty. */
+    assert(call(KILONS_SYS_TTY,0,KILONS_TCDRAIN,0)==-25);
     _Alignas(8) unsigned char output[sizeof(struct dirent)+1];
     region(output,sizeof output,true);
     assert(call(5,0,PTR(output+1),0)==0);
@@ -303,14 +640,15 @@ int main(void) {
     assert(call(3,directory,0,0)==0);
     assert(call(87,PTR(path),0,0)==0);
     clone_failure_rollback_test();
+    vector_and_socket_test();
+    unix_socket_test();
+    ipv4_socket_test();
+    file_limit_test();
     posix_task_end();
-    /* A full process-I/O table must report exhaustion explicitly, then
-     * become reusable after exit/discard. */
-    for(uint32_t pid=3;pid<15;pid++)assert(posix_task_begin(pid));
-    assert(!posix_task_begin(15));
-    for(uint32_t pid=3;pid<15;pid++)posix_task_discard(pid);
-    assert(posix_task_begin(15));
-    posix_task_end();
+    /* The task I/O table grows past the historical 16-slot boundary. */
+    for(uint32_t pid=3;pid<48;pid++)assert(posix_task_begin(pid));
+    for(uint32_t pid=3;pid<48;pid++)posix_task_discard(pid);
+    assert(posix_task_begin(48));posix_task_end();
     puts("P0 syscall crossing-pages / partial I-O / FD + fork rollback / cloexec PASS");
     return 0;
 }

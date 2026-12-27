@@ -6,10 +6,10 @@ void serial_write(const char *text) { (void)text; }
 
 int main(void) {
     static uint8_t pixels[400][2568];
-    struct fb_view view = {
+    struct framebuffer_view view = {
         &pixels[0][0], 640, 400, 2568, 32, 1, 8, 16, 8, 8, 8, 0
     };
-    struct fb_view *views[] = { &view };
+    struct framebuffer_view *views[] = { &view };
     struct fb_response reply = { 0, 1, views };
     fb_request.response = &reply;
     console_init();

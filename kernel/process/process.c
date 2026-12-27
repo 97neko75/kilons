@@ -1,28 +1,90 @@
 #include <kilons/process.h>
 #include <kilons/irq_guard.h>
+#include <kilons/heap.h>
 #include <stddef.h>
 
-/* Bounded UP process-state table. Protect each state transition from IRQ
+/* Dynamically growing UP process-state table. Protect each state transition from IRQ
  * reentry, and never expose a partially changed record to a reader. This is
  * NOT an SMP lock and does not turn the task scheduler into a SMP scheduler. */
-#define PROCESS_SLOTS 16U
 struct process_record {
     uint32_t uid,saved_uid;
+    uint64_t user_ticks,system_ticks,children_user_ticks,children_system_ticks;
     uint32_t pid,parent,pgid,sid;
     bool execed,stopped,stop_event,continue_event;
     enum process_state state;
     int status,stop_signal;
 };
-static struct process_record records[PROCESS_SLOTS];
+#ifdef KILONS_HOST_TEST
+/* Host fault tests keep a deterministic bounded table. The kernel table
+ * below expands as processes are created and returns failure on ENOMEM. */
+#define PROCESS_TEST_SLOTS 16U
+static struct process_record test_records[PROCESS_TEST_SLOTS];
+static struct process_record *records=test_records;
+static unsigned process_capacity=PROCESS_TEST_SLOTS;
+#else
+static struct process_record *records;
+static unsigned process_capacity;
+static bool process_grow_locked(void) {
+    unsigned next=process_capacity?process_capacity*2U:16U;
+    size_t bytes;
+    if(next<process_capacity || __builtin_mul_overflow((size_t)next,sizeof(*records),&bytes))return false;
+    struct process_record *grown=kmalloc(bytes);
+    if(!grown)return false;
+    for(unsigned i=0;i<process_capacity;i++)grown[i]=records[i];
+    for(unsigned i=process_capacity;i<next;i++)grown[i]=(struct process_record){0};
+    struct process_record *previous=records;
+    records=grown;
+    process_capacity=next;
+    if(previous)(void)kfree(previous);
+    return true;
+}
+#endif
 static uint32_t reaper;
 
 static struct process_record *find_locked(uint32_t pid) {
     if(!pid)return NULL;
-    for(unsigned i=0;i<PROCESS_SLOTS;i++)
+    for(unsigned i=0;i<process_capacity;i++)
         if(records[i].state!=PROCESS_FREE && records[i].pid==pid)return &records[i];
     return NULL;
 }
 static void clear_record(struct process_record *p) { *p=(struct process_record){0}; }
+static uint64_t add_ticks(uint64_t a,uint64_t b) {
+    return UINT64_MAX-a<b?UINT64_MAX:a+b;
+}
+/* Called under the process-table IRQ guard, only for a consumed zombie.
+ * A child may itself have reaped children before exiting. */
+static void reap_record(struct process_record *p) {
+    struct process_record *parent=find_locked(p->parent);
+    if(parent) {
+        parent->children_user_ticks=add_ticks(parent->children_user_ticks,
+            add_ticks(p->user_ticks,p->children_user_ticks));
+        parent->children_system_ticks=add_ticks(parent->children_system_ticks,
+            add_ticks(p->system_ticks,p->children_system_ticks));
+    }
+    clear_record(p);
+}
+void process_account_tick(uint32_t pid,bool system) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(pid);
+    if(p && p->state==PROCESS_RUNNING) {
+        uint64_t *count=system?&p->system_ticks:&p->user_ticks;
+        *count=add_ticks(*count,1);
+    }
+    kilons_irq_restore(flags);
+}
+bool process_cpu_times(uint32_t pid,uint64_t *user,uint64_t *system,
+                       uint64_t *children_user,uint64_t *children_system) {
+    if(!user || !system || !children_user || !children_system)return false;
+    uint64_t flags=kilons_irq_save();
+    const struct process_record *p=find_locked(pid);
+    bool ok=p!=NULL;
+    if(ok) {
+        *user=p->user_ticks;*system=p->system_ticks;
+        *children_user=p->children_user_ticks;*children_system=p->children_system_ticks;
+    }
+    kilons_irq_restore(flags);
+    return ok;
+}
 static bool can_adopt(uint32_t pid,uint32_t dying) {
     struct process_record *p=find_locked(pid);
     return pid && pid!=dying && p && p->state!=PROCESS_ZOMBIE;
@@ -32,7 +94,7 @@ static bool can_adopt(uint32_t pid,uint32_t dying) {
  * reaper cannot ever be wait()ed, so reclaim just their zombie records. */
 static void orphan_children(uint32_t dying) {
     uint32_t adopt=can_adopt(reaper,dying)?reaper:0;
-    for(unsigned i=0;i<PROCESS_SLOTS;i++) {
+    for(unsigned i=0;i<process_capacity;i++) {
         struct process_record *child=&records[i];
         if(child->state==PROCESS_FREE || child->parent!=dying)continue;
         if(adopt)child->parent=adopt;
@@ -63,11 +125,26 @@ bool process_create_child(uint32_t pid,uint32_t parent) {
     if(!pid || find_locked(pid))goto out;
     struct process_record *ancestor=find_locked(parent);
     if(parent && (!ancestor || ancestor->state==PROCESS_ZOMBIE))goto out;
-    for(unsigned i=0;i<PROCESS_SLOTS;i++)if(records[i].state==PROCESS_FREE) {
-        records[i]=(struct process_record){.pid=pid,.parent=parent,.state=PROCESS_READY,
-            .uid=ancestor?ancestor->uid:1000,.saved_uid=ancestor?ancestor->saved_uid:1000,
-            .pgid=ancestor?ancestor->pgid:pid,.sid=ancestor?ancestor->sid:pid};
-        ok=true;break;
+    uint32_t uid=ancestor?ancestor->uid:1000;
+    uint32_t saved_uid=ancestor?ancestor->saved_uid:1000;
+    uint32_t pgid=ancestor?ancestor->pgid:pid;
+    uint32_t sid=ancestor?ancestor->sid:pid;
+    unsigned slot=process_capacity;
+    for(unsigned i=0;i<process_capacity;i++)if(records[i].state==PROCESS_FREE) {
+        slot=i;break;
+    }
+    if(slot==process_capacity) {
+#ifdef KILONS_HOST_TEST
+        goto out;
+#else
+        if(!process_grow_locked())goto out;
+        slot=process_capacity/2U;
+#endif
+    }
+    if(slot<process_capacity) {
+        records[slot]=(struct process_record){.pid=pid,.parent=parent,.state=PROCESS_READY,
+            .uid=uid,.saved_uid=saved_uid,.pgid=pgid,.sid=sid};
+        ok=true;
     }
 out:
     kilons_irq_restore(flags);
@@ -117,7 +194,7 @@ bool process_collect(uint32_t parent,uint32_t pid,int *status) {
     uint64_t flags=kilons_irq_save();
     struct process_record *p=find_locked(pid);
     bool ok=parent!=0 && status && p && p->parent==parent && p->state==PROCESS_ZOMBIE;
-    if(ok){*status=p->status;clear_record(p);}
+    if(ok){*status=p->status;reap_record(p);}
     kilons_irq_restore(flags);
     return ok;
 }
@@ -129,7 +206,7 @@ int process_wait_events(uint32_t parent,int selector,uint32_t group,int *status,
     if(!caller){kilons_irq_restore(flags);return result;}
     if(selector==0 && group==0)group=caller->pgid;
     if(selector< -1)group=(uint32_t)(-(int64_t)selector);
-    for(unsigned i=0;i<PROCESS_SLOTS;i++) {
+    for(unsigned i=0;i<process_capacity;i++) {
         struct process_record *p=&records[i];
         if(p->state==PROCESS_FREE || p->parent!=parent)continue;
         if(selector>0 && p->pid!=(unsigned)selector)continue;
@@ -151,7 +228,7 @@ int process_wait_events(uint32_t parent,int selector,uint32_t group,int *status,
             result=(int)p->pid;
             *status=p->status;
             if(uid)*uid=p->uid;
-            if(!peek)clear_record(p);
+            if(!peek)reap_record(p);
             break;
         }
     }
@@ -184,7 +261,7 @@ int process_send_signal(uint32_t caller,int target,int sig,uint32_t real,uint32_
     uint64_t flags=kilons_irq_save();
     struct process_record *self=find_locked(caller);
     int rc=-3;
-    for(unsigned i=0;self && i<PROCESS_SLOTS;i++) {
+    for(unsigned i=0;self && i<process_capacity;i++) {
         struct process_record *p=&records[i];
         if(p->state==PROCESS_FREE)continue;
         if(target>0 && (uint32_t)target!=p->pid)continue;
@@ -235,9 +312,16 @@ void process_mark_exec(uint32_t pid) {
     kilons_irq_restore(flags);
 }
 static struct process_record *group_locked(uint32_t pgid) {
-    for(unsigned i=0;i<PROCESS_SLOTS;i++)
+    for(unsigned i=0;i<process_capacity;i++)
         if(records[i].state!=PROCESS_FREE && records[i].pgid==pgid)return &records[i];
     return NULL;
+}
+int process_group_session(uint32_t pgid) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=group_locked(pgid);
+    int sid=p?(int)p->sid:-3;
+    kilons_irq_restore(flags);
+    return sid;
 }
 int process_group_id(uint32_t caller,int pid,bool session) {
     uint64_t flags=kilons_irq_save();
@@ -285,7 +369,7 @@ enum process_state process_state_of(uint32_t pid) {
 static unsigned count_states(unsigned mask) {
     uint64_t flags=kilons_irq_save();
     unsigned n=0;
-    for(unsigned i=0;i<PROCESS_SLOTS;i++)
+    for(unsigned i=0;i<process_capacity;i++)
         if(mask & (1U<<records[i].state))n++;
     kilons_irq_restore(flags);
     return n;
@@ -298,13 +382,13 @@ unsigned process_ready_count(void) {return count_states(1U<<PROCESS_READY);}
 unsigned process_blocked_count(void) {return count_states(1U<<PROCESS_BLOCKED);}
 
 /* Verify process-state invariants independently of caller-facing state
- * transitions. The table is tiny (16 slots), so exhaustive checking is
- * preferable to silently tolerating a broken PID/parent relationship. */
+ * transitions. The process table grows with demand, so exhaustive checking
+ * covers every allocated record and catches stale PID/parent relationships. */
 bool process_validate(void) {
     uint64_t flags=kilons_irq_save();
     bool ok=true;
     if(reaper && !can_adopt(reaper,0))ok=false;
-    for(unsigned i=0;i<PROCESS_SLOTS && ok;i++) {
+    for(unsigned i=0;i<process_capacity && ok;i++) {
         const struct process_record *p=&records[i];
         if(p->state==PROCESS_FREE) {
             if(p->pid || p->parent || p->status)ok=false;
@@ -317,7 +401,7 @@ bool process_validate(void) {
             const struct process_record *parent=find_locked(p->parent);
             if(!parent || parent->state==PROCESS_ZOMBIE) {ok=false;break;}
         }
-        for(unsigned j=i+1;j<PROCESS_SLOTS;j++)
+        for(unsigned j=i+1;j<process_capacity;j++)
             if(records[j].state!=PROCESS_FREE && records[j].pid==p->pid)
                 {ok=false;break;}
     }

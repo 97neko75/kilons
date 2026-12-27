@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <kilons/io.h>
 #include <kilons/keyboard.h>
+#include <kilons/input.h>
 #include <kilons/irq_guard.h>
 /* Controller translation turns keyboard set 2 into the set 1 stream below. */
 enum {
@@ -52,10 +53,58 @@ static int write_config(uint8_t config) {
     return send_byte(COMMAND, 0x60) && send_byte(DATA, config);
 }
 
-static int port_ready;
+static int port_ready,mouse_ready;
+int keyboard_mouse_ready(void){return mouse_ready;}
+static int mouse_command(uint8_t command) {
+    for(unsigned attempt=0;attempt<3;attempt++) {
+        if(!send_byte(COMMAND,0xd4) || !send_byte(DATA,command))return 0;
+        for(unsigned poll=0;poll<100000;poll++) {
+            uint8_t status=inb(STATUS);
+            if(status==0xff)return 0;
+            if(status&OUTPUT_FULL) {
+                uint8_t reply=inb(DATA);
+                if(!(status&AUX_DATA))continue;
+                if(status&RX_ERROR)return 0;
+                if(reply==0xfa)return 1;
+                if(reply==0xfe)break;
+                return 0;
+            }
+            __asm__ volatile("pause");
+        }
+    }
+    return 0;
+}
+static int mouse_read_data(uint8_t *id) {
+    for(unsigned poll=0;poll<100000;poll++) {
+        uint8_t status=inb(STATUS);
+        if(status==0xff)return 0;
+        if(status&OUTPUT_FULL) {
+            uint8_t byte=inb(DATA);
+            if(status&AUX_DATA) {
+                if(status&RX_ERROR)return 0;
+                *id=byte;return 1;
+            }
+        }
+        __asm__ volatile("pause");
+    }
+    return 0;
+}
+static int mouse_read_id(uint8_t *id) {
+    return mouse_command(0xf2) && mouse_read_data(id);
+}
+static int mouse_reset(void) {
+    uint8_t bat,id;
+    return mouse_command(0xff) && mouse_read_data(&bat) && bat==0xaa &&
+           mouse_read_data(&id) && id==0;
+}
+static int mouse_rates(uint8_t a,uint8_t b,uint8_t c) {
+    return mouse_command(0xf3) && mouse_command(a) &&
+           mouse_command(0xf3) && mouse_command(b) &&
+           mouse_command(0xf3) && mouse_command(c);
+}
 
 const char *keyboard_init(void) {
-    port_ready = 0;
+    port_ready = mouse_ready = 0;
     if (amd64_i8042_presence() == 0) return "absent according to firmware";
     if (!send_byte(COMMAND, 0xad) || !send_byte(COMMAND, 0xa7))
         return "controller did not accept port disable";
@@ -66,7 +115,7 @@ const char *keyboard_init(void) {
     uint8_t config;
     if (!send_byte(COMMAND, 0x20) || !receive_byte(&config))
         return "cannot read controller configuration";
-    /* Preserve unrelated flags. Port 2 stays disabled until it has a driver. */
+    /* Preserve unrelated flags while initializing the keyboard first. */
     config = (config | 0x30u) & ~0x43u;
     if (!write_config(config) || !send_byte(COMMAND, 0xae))
         return "cannot enable keyboard port";
@@ -75,6 +124,29 @@ const char *keyboard_init(void) {
     if (!write_config((config & ~0x10u) | 0x41u) || !keyboard_command(0xf4))
         return "cannot enable translation, IRQ1 or keyboard scanning";
     port_ready = 1;
+    /* Negotiate wheel and extra buttons when supported. Restore standard
+       packets if negotiation fails. */
+    uint8_t mouse_id=0;
+    int mouse_ok=send_byte(COMMAND,0xa8) && mouse_command(0xf6);
+    if(mouse_ok) {
+        int negotiated=mouse_rates(200,100,80) && mouse_read_id(&mouse_id);
+        if(negotiated && mouse_id==3) {
+            uint8_t id;
+            negotiated=mouse_rates(200,200,80) && mouse_read_id(&id);
+            if(negotiated && (id==3 || id==4))mouse_id=id;
+            else negotiated=0;
+        }
+        if(!negotiated || (mouse_id!=0 && mouse_id!=3 && mouse_id!=4)) {
+            mouse_ok=mouse_reset();mouse_id=0;
+        }
+        input_mouse_mode(mouse_id);
+    }
+    if(mouse_ok && mouse_command(0xf4) &&
+       write_config(((config & ~0x30u) | 0x43u)))mouse_ready=1;
+    else {
+        (void)send_byte(COMMAND,0xa7);
+        (void)write_config((config & ~0x10u)|0x61u);
+    }
     return 0;
 }
 
@@ -91,11 +163,13 @@ static const char normal[128] = {
     [0x34]='.',[0x35]='/',[0x39]=' '
 };
 static const char shifted_digits[13] = {0}; /* shifted punctuation handled explicitly */
-static uint8_t shift, caps, extended, ctrl;
+static uint8_t shift, caps, extended, ctrl, pause_left;
 /* Consume typematic D repeats until the physical D key is released. */
 static uint8_t eof_latched;
 static char decode(uint8_t sc) {
-    if (sc == 0xe0 || sc == 0xe1) { extended = 1; return 0; }
+    if(pause_left){pause_left--;return 0;}
+    if(sc==0xe1){pause_left=5;extended=0;return 0;}
+    if (sc == 0xe0) { extended = 1; return 0; }
     /* Each Control key owns one bit, including the E0-prefixed right key. */
     if ((sc & 0x7f) == 0x1d) {
         unsigned bit = extended ? 2u : 1u;
@@ -104,7 +178,19 @@ static char decode(uint8_t sc) {
         extended = 0;
         return 0;
     }
-    if (extended) { extended = 0; if (sc & 0x80) return 0; if (sc == 0x48) return 17; if (sc == 0x50) return 18; if (sc == 0x4b) return 19; if (sc == 0x4d) return 20; if (sc == 0x47) return 21; if (sc == 0x4f) return 22; if (sc == 0x53) return 23; return 0; }
+    if (extended) {
+        extended=0;
+        switch(sc) {
+        case 0x48:return (char)KEY_UP;
+        case 0x50:return (char)KEY_DOWN;
+        case 0x4b:return (char)KEY_LEFT;
+        case 0x4d:return (char)KEY_RIGHT;
+        case 0x47:return (char)KEY_HOME;
+        case 0x4f:return (char)KEY_END;
+        case 0x53:return (char)KEY_DELETE;
+        default:return 0;
+        }
+    }
     if ((sc & 0x7f) == 0x2a || (sc & 0x7f) == 0x36) {
         unsigned bit = (sc & 0x7f) == 0x2a ? 1u : 2u;
         if (sc & 0x80) shift &= ~bit;
@@ -124,6 +210,8 @@ static char decode(uint8_t sc) {
             return 4;
         }
     }
+    if(ctrl && sc==0x16)return 21; /* Ctrl-U, line kill */
+    if(ctrl && sc==0x2e)return 3;  /* Ctrl-C for the interactive editor */
     char ch = normal[sc];
     if (ch >= 'a' && ch <= 'z') { if (!!shift ^ caps) ch = (char)(ch - 'a' + 'A'); }
     else if (shift) {
@@ -158,12 +246,17 @@ void keyboard_service(void) {
         uint8_t status = inb(STATUS);
         if (status == 0xff || !(status & OUTPUT_FULL)) break;
         uint8_t sc = inb(DATA);
-        if (status & AUX_DATA) continue;
-        if (status & RX_ERROR) {
-            extended = shift = ctrl = eof_latched = 0;
+        if (status & AUX_DATA) {
+            if(!(status&RX_ERROR) && mouse_ready)input_mouse_byte(sc);
             continue;
         }
+        if (status & RX_ERROR) {
+            extended = shift = ctrl = eof_latched = pause_left = 0;
+            continue;
+        }
+        input_key_scancode(sc);
         char ch = decode(sc);
+        if(input_grabbed())continue;
         if (!ch) continue;
         unsigned next = (head + 1u) % KB_SIZE;
         if (next == tail) continue;

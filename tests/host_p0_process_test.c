@@ -44,6 +44,25 @@ int main(void) {
         if((i&255U)==0)assert(process_validate());
     }
     assert(process_validate());
+    /* Wait with WNOWAIT must not double-charge child CPU time. Descendant
+     * totals propagate only when each zombie is actually collected. */
+    assert(process_create_child(21000,1) && process_start(21000));
+    process_account_tick(21000,false);
+    process_account_tick(21000,true);
+    assert(process_create_child(21001,21000) && process_start(21001));
+    process_account_tick(21001,false);
+    assert(process_exit(21001,0));
+    int usage_status=0;
+    assert(process_wait_event(21000,21001,0,&usage_status,true,0)==21001);
+    uint64_t u,k,cu,ck;
+    assert(process_cpu_times(21000,&u,&k,&cu,&ck) && u==1 && k==1 && !cu && !ck);
+    assert(process_collect(21000,21001,&usage_status));
+    assert(process_cpu_times(21000,&u,&k,&cu,&ck) && cu==1 && !ck);
+    assert(process_exit(21000,0));
+    assert(process_wait_event(1,21000,0,&usage_status,true,0)==21000);
+    assert(process_collect(1,21000,&usage_status));
+    assert(process_cpu_times(1,&u,&k,&cu,&ck) && cu>=2 && ck>=1);
+    assert(!process_cpu_times(99999,&u,&k,&cu,&ck));
     /* Reject invalid state transitions and preserve live state. */
     assert(process_create_child(20000,1));
     assert(!process_exit(20000,1));

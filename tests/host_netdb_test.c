@@ -1,0 +1,40 @@
+#include <assert.h>
+#include <errno.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+int errno;
+int main(void)
+{
+    struct in_addr ip;
+    char text[32],host[64],service[16];
+    assert(inet_pton(AF_INET,"127.0.0.1",&ip)==1);
+    assert(ip.s_addr==htonl(INADDR_LOOPBACK));
+    assert(inet_ntop(AF_INET,&ip,text,sizeof text) && !strcmp(text,"127.0.0.1"));
+    assert(!inet_ntop(AF_INET,&ip,text,4) && errno==ENOSPC);
+    assert(inet_pton(AF_INET,"256.1.2.3",&ip)==0);
+    assert(inet_pton(AF_INET,"01.2.3.4",&ip)==0);
+    struct addrinfo hints={0},*result=NULL;
+    hints.ai_family=AF_INET;hints.ai_socktype=SOCK_STREAM;hints.ai_flags=AI_CANONNAME;
+    assert(!getaddrinfo("localhost","http",&hints,&result));
+    assert(result && !result->ai_next && result->ai_protocol==IPPROTO_TCP);
+    assert(!strcmp(result->ai_canonname,"localhost"));
+    assert(!getnameinfo(result->ai_addr,result->ai_addrlen,host,sizeof host,service,sizeof service,0));
+    assert(!strcmp(host,"localhost") && !strcmp(service,"http"));
+    assert(getnameinfo(result->ai_addr,result->ai_addrlen,host,2,service,sizeof service,NI_NUMERICHOST)==EAI_OVERFLOW);
+    assert(!getnameinfo(result->ai_addr,result->ai_addrlen,host,sizeof host,service,sizeof service,NI_NUMERICHOST|NI_NUMERICSERV));
+    assert(!strcmp(host,"127.0.0.1") && !strcmp(service,"80"));
+    freeaddrinfo(result);
+    hints.ai_flags=AI_NUMERICHOST;
+    assert(getaddrinfo("localhost","80",&hints,&result)==EAI_NONAME && !result);
+    hints.ai_flags=AI_PASSIVE|AI_NUMERICSERV;hints.ai_socktype=0;
+    assert(!getaddrinfo(NULL,"1234",&hints,&result));
+    assert(result && result->ai_next && !((struct sockaddr_in *)result->ai_addr)->sin_addr.s_addr);
+    freeaddrinfo(result);
+    assert(getaddrinfo(NULL,NULL,NULL,&result)==EAI_NONAME);
+    puts("IPv4 conversion and local address resolution PASS");
+    return 0;
+}

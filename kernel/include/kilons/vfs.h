@@ -3,8 +3,10 @@
 #include <stddef.h>
 #include <kilons/file_time.h>
 #include <stdint.h>
+#include "../../../include/statvfs_abi.h"
 /* Kernel-only prototype. Descriptor numbers 0..2 are reserved for the
  * process-local terminal descriptors; Ring 3 syscalls use this layer. */
+#define VFS_DESCRIPTOR_COUNT 1024
 #define VFS_DIRECTORY 32U
 #define VFS_NOFOLLOW 16U
 #define VFS_EXEC 8U
@@ -12,6 +14,8 @@
 #define VFS_READ 1U
 #define VFS_WRITE 2U
 struct vfs_info { int is_dir; size_t size; unsigned mode; uint32_t uid,gid; uint64_t ino; unsigned links,dev; struct file_times times; unsigned blocks; };
+int vfs_device_kind(int fd);
+int vfs_framebuffer_info(int fd,unsigned long request,void *out);
 struct vfs_base { const char *dir; int search; };
 int vfs_stat_from(struct vfs_base,const char *,struct vfs_info *,int);
 int vfs_readlink_from(struct vfs_base base,const char *path,char *buf,size_t size);
@@ -19,6 +23,9 @@ int vfs_symlink_from(struct vfs_base base,const char *target,const char *path);
 int vfs_open_mode_from(struct vfs_base base,const char *path,unsigned flags,int create,unsigned mode);
 int vfs_unlink_from(struct vfs_base base,const char *path);
 int vfs_mkdir_mode_from(struct vfs_base base,const char *path,unsigned mode);
+int vfs_mkfifo_from(struct vfs_base,const char *,unsigned);
+int vfs_mksocket_from(struct vfs_base,const char *,unsigned);
+uint64_t vfs_fifo_inode(int);
 int vfs_rmdir_from(struct vfs_base base,const char *path);
 int vfs_link_from(struct vfs_base base,struct vfs_base destination,const char *source,const char *dest,int follow);
 int vfs_rename_from(struct vfs_base base,struct vfs_base destination,const char *oldpath,const char *newpath);
@@ -30,6 +37,7 @@ struct lock_file;
 int vfs_lock_file(int fd,struct lock_file *file);
 int64_t vfs_offset(int fd);
 int vfs_resolve_path(const char *,char [256]);
+int vfs_resolve_from(struct vfs_base,const char *,char [256]);
 int vfs_lstat(const char *,struct vfs_info *);
 int vfs_symlink(const char *,const char *);
 int vfs_readlink(const char *,char *,size_t);
@@ -46,7 +54,12 @@ int vfs_chmod(const char *path,unsigned mode);
 /* Mount a validated FAT32 block partition (read-only) at an existing directory. */
 int vfs_mount_fat32(const char *path,int block_id);
 int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk);
+int vfs_mount_kilofs_persistent(const char *path,int block_id);
 int vfs_fsync(int fd);
+int vfs_sync_all(void);
+/* Final shutdown only. Close filesystem descriptions and publish clean
+ * on-disk state. No further VFS operations are permitted after success. */
+int vfs_shutdown(void);
 int vfs_set_nonblock(int,int);
 int vfs_get_nonblock(int);
 void vfs_set_sync(int,unsigned);
@@ -58,7 +71,10 @@ int vfs_access(const char *path,unsigned mask); /* mask: R=4 W=2 X=1 */
 int64_t vfs_lseek(int fd,int64_t offset,unsigned whence);
 const char *vfs_directory_path(int fd);
 int vfs_exec_image(int fd,void *buffer,size_t capacity);
+int vfs_exec_read_at(int fd,size_t offset,void *buffer,size_t count);
 int vfs_fstat(int fd,struct vfs_info *info);
+int vfs_statvfs_from(struct vfs_base,const char *,struct kilons_statvfs *);
+int vfs_fstatvfs(int,struct kilons_statvfs *);
 int vfs_normalize(const char *path,char *out,size_t capacity);
 /* 1=entry, 0=end, -1=error */
 int vfs_readdir(const char *path, unsigned index, struct vfs_dirent *entry);

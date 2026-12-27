@@ -1,6 +1,6 @@
 #include "../libc/unistd.h"
 /* Small userspace stream filter for PKS pipeline integration tests. */
-void _start(void) {
+int main(void) {
     char buf[128];
     for(;;) {
         long n=read(0,buf,sizeof(buf));

@@ -15,7 +15,7 @@ build/sanitize/vm
 build/sanitize/heap
 "$CC" $FLAGS tests/host_p0_process_test.c kernel/process/process.c -o build/sanitize/process
 build/sanitize/process
-"$CC" $FLAGS tests/host_p0_syscalls_test.c kernel/arch/amd64/posix.c kernel/filesystem/vfs/record_lock.c \
+"$CC" $FLAGS tests/host_p0_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c kernel/filesystem/vfs/record_lock.c \
   kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c \
   kernel/devices/block.c kernel/filesystem/kilofs/disk.c \
   kernel/filesystem/kilofs/alloc.c kernel/filesystem/kilofs/inode.c \
@@ -30,6 +30,11 @@ build/sanitize/kilofs
 build/sanitize/kilofs_indirect
 "$CC" $FLAGS $KILOFS_SRCS tests/host_kilofs_fault_test.c -o build/sanitize/kilofs_fault
 build/sanitize/kilofs_fault
+"$CC" $FLAGS $KILOFS_SRCS tests/host_kilofs_groups_test.c -o build/sanitize/kilofs_groups
+build/sanitize/kilofs_groups
 "$CC" $FLAGS $KILOFS_SRCS tests/host_kilofs_stress_test.c -o build/sanitize/kilofs_stress
 build/sanitize/kilofs_stress
+"$CC" $FLAGS -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 system/shell/pks.c system/shell/script.c \
+    system/shell/arith.c system/shell/trap.c system/shell/builtins.c -o build/sanitize/host_pks
+python3 tests/host_pks_test.py build/sanitize/host_pks
 echo "P0/POSIX/KILOFS $CC ASan/UBSan hosted suite: PASS"

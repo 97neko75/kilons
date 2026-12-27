@@ -52,6 +52,11 @@ int main(int argc,char **argv){
     assert(vfs_stat("/sbin/init",&stat)==0&&!stat.is_dir&&(stat.mode&0111));
     assert(vfs_stat("/bin/sh",&stat)==0&&!stat.is_dir&&(stat.mode&0111));
     assert(vfs_access("/sbin/init",1)==0&&vfs_access("/bin/sh",1)==0);
+    struct vfs_dirent entry;
+    assert(vfs_readdir("/bin",0,&entry)==1 && !strcmp(entry.name,"sh"));
+    assert(vfs_readdir("/bin",1,&entry)==0);
+    assert(vfs_readdir("/sbin",0,&entry)==1 && !strcmp(entry.name,"init"));
+    assert(vfs_readdir("/sbin",1,&entry)==0);
     int fd=vfs_open("/sbin/init",VFS_READ,0);assert(fd>=3);
     char magic[4];assert(vfs_read(fd,magic,sizeof magic)==4&&!memcmp(magic,"\177ELF",4));
     assert(vfs_close(fd)==0);

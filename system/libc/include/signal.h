@@ -1,3 +1,6 @@
+#ifdef __cplusplus
+extern "C" {
+#endif
 #ifndef KILONS_SIGNAL_H
 #define KILONS_SIGNAL_H
 #include "sys/types.h"
@@ -24,6 +27,7 @@ int sigpending(sigset_t *);
 int sigprocmask(int,const sigset_t *,sigset_t *);
 int sigsuspend(const sigset_t *);
 int raise(int);
+int sigwait(const sigset_t *__restrict,int *__restrict);
 #define CLD_STOPPED 5
 #define CLD_CONTINUED 6
 int kill(pid_t,int);
@@ -36,4 +40,8 @@ typedef struct {
     uid_t si_uid;
     int si_status;
 } siginfo_t;
+#endif
+
+#ifdef __cplusplus
+}
 #endif

@@ -4,6 +4,7 @@
 .section .bss,"aw",@nobits
 .align 8
 ring3_saved_rsp: .quad 0
+ring3_saved_fpu: .quad 0
 .section .text,"ax"
 .code64
 .global ring3_resume
@@ -16,6 +17,8 @@ ring3_resume:
     pushq %r15
     movq %rsp,ring3_saved_rsp(%rip)
     cli
+    movq %rsi,ring3_saved_fpu(%rip)
+    fxrstor64 (%rsi)
     /* Build a valid 64-bit privilege-change iret frame. */
     movq %rdi,%r11
     pushq 152(%r11) /* SS */
@@ -83,6 +86,8 @@ ring3_syscall_stub:
 .global ring3_switch_to_kernel
 ring3_switch_to_kernel:
     cli
+    movq ring3_saved_fpu(%rip),%rax
+    fxsave64 (%rax)
     movq ring3_saved_rsp(%rip),%rsp
     popq %r15
     popq %r14

@@ -1,7 +1,9 @@
 #include <kilons/vfs.h>
+#include <kilons/identity.h>
 #include <kilons/record_lock.h>
 #include "../../../include/dirent.h"
 #include <kilons/ramfs.h>
+#include <kilons/block.h>
 #include <kilons/iso9660.h>
 #include <kilons/kerrno.h>
 #include <kilons/fat32_vfs.h>
@@ -11,8 +13,8 @@
 #include <stdint.h>
 /* Small mount-based kernel VFS. Mount selection and descriptors belong here;
  * backing filesystems implement the operations and know no absolute paths. */
-#define FD_COUNT 64
-#define MOUNT_COUNT 4
+#define FD_COUNT VFS_DESCRIPTOR_COUNT
+#define MOUNT_COUNT 6
 struct fs_ops {
     unsigned dev; /* stable filesystem instance ID, also shared by mount aliases */
     int (*open)(const char *, unsigned, int, unsigned);
@@ -33,8 +35,9 @@ struct fs_ops {
     int (*readlink)(const char *,char *,size_t);
 };
 struct mount { const char *path; const struct fs_ops *ops; int active; int readonly; int keep_prefix; };
-struct descriptor { unsigned refs,cwd_refs; uint64_t inode; int backend_fd; unsigned flags; const struct fs_ops *ops; size_t offset; unsigned append,nonblock,sync_flags; char path[256]; uint64_t detached_id; struct ramfs_info directory; };
+struct descriptor { unsigned refs,cwd_refs; uint64_t inode; int backend_fd; unsigned flags; const struct fs_ops *ops; size_t offset; unsigned append,nonblock,sync_flags,fifo; char path[256]; uint64_t detached_id; struct ramfs_info directory; };
 static struct mount mounts[MOUNT_COUNT];
+static int close_ref(int fd);
 static struct descriptor fds[FD_COUNT];
 static const struct fs_ops ram_ops = {
     1,
@@ -71,6 +74,7 @@ static const struct fs_ops fat_ops={
 static char fat_mount_path[256];
 static char kilofs_mount_path[256];
 static struct kilofs diskfs;
+static int persistent_boot_allowed;
 static struct kfs_block_context diskctx;
 static int kfs_open_adapter(const char *p,unsigned f,int create,unsigned mode){return kfs_open(&diskfs,p,f,create,mode);}
 static int kfs_close_adapter(int fd){return kfs_close(&diskfs,fd);}
@@ -86,7 +90,8 @@ static int kfs_ftrunc_adapter(int fd,size_t n){return kfs_ftruncate(&diskfs,fd,n
 static void kfs_copy_info(struct ramfs_info *dst,const struct kfs_info *src){
     dst->times=src->times;dst->blocks=src->blocks;
     dst->is_dir=src->kind==KFS_KIND_DIR;dst->size=(size_t)src->size;
-    dst->mode=src->mode | (src->kind==KFS_KIND_SYMLINK?0120000U:0U);dst->uid=src->uid;dst->gid=src->gid;dst->ino=src->ino;dst->links=src->links;
+    dst->mode=src->mode | (src->kind==KFS_KIND_SYMLINK?0120000U:
+        src->kind==KFS_KIND_FIFO?0010000U:src->kind==KFS_KIND_SOCKET?0140000U:0U);dst->uid=src->uid;dst->gid=src->gid;dst->ino=src->ino;dst->links=src->links;
 }
 static int kfs_fstat_adapter(int fd,struct ramfs_info *out){
     struct kfs_info in;int rc=kfs_fstat(&diskfs,fd,&in);
@@ -112,6 +117,97 @@ static const struct fs_ops kfs_ops={
     kfs_rename_adapter,kfs_trunc_adapter,kfs_ftrunc_adapter,kfs_fstat_adapter,
     kfs_stat_adapter,kfs_readdir_adapter,kfs_symlink_adapter,kfs_readlink_adapter
 };
+/* Device backends are optional in hosted filesystem-only tests. Strong
+ * implementations are linked into the kernel. */
+#include <kilons/framebuffer.h>
+#include <kilons/input.h>
+__attribute__((weak)) bool framebuffer_available(void){return false;}
+__attribute__((weak)) bool framebuffer_claim(void){return false;}
+__attribute__((weak)) void framebuffer_release(void){}
+__attribute__((weak)) size_t framebuffer_size(void){return 0;}
+__attribute__((weak)) bool framebuffer_info(unsigned long r,void *p){(void)r;(void)p;return false;}
+__attribute__((weak)) int framebuffer_read(size_t o,void *p,size_t n){(void)o;(void)p;(void)n;return -K_ENXIO;}
+__attribute__((weak)) int framebuffer_write(size_t o,const void *p,size_t n){(void)o;(void)p;(void)n;return -K_ENXIO;}
+__attribute__((weak)) bool input_open(void){return false;}
+__attribute__((weak)) void input_close(void){}
+__attribute__((weak)) bool input_ready(void){return false;}
+__attribute__((weak)) int input_read(void *p,size_t n){(void)p;(void)n;return -K_ENXIO;}
+/* Static device nodes. Each open description owns its claim until the
+ * final close, including references inherited through fork and dup. */
+#define DEV_HANDLES 64
+static struct {unsigned kind,flags;size_t offset;} dev_handles[DEV_HANDLES];
+static int dev_kind(const char *p) {
+    const char *names[]={"","fb0","input","input/event0"};
+    if(!p)return -1;
+    if(*p=='/')p++;
+    for(unsigned i=0;i<4;i++) {
+        unsigned j=0;while(p[j] && names[i][j] && p[j]==names[i][j])j++;
+        if(!p[j] && !names[i][j])return (int)i;
+    }
+    return -1;
+}
+static int dev_stat(const char *p,struct ramfs_info *out) {
+    int k=dev_kind(p);if(k<0 || !out)return -K_ENOENT;
+    *out=(struct ramfs_info){0};
+    out->is_dir=(k==0 || k==2);out->mode=out->is_dir?0555U:(0020000U|0660U);
+    /* Raw input and framebuffer access belong to the local session.
+     * Keep other users out of these exclusive devices. */
+    if(!out->is_dir){out->uid=KILONS_SESSION_UID;out->gid=KILONS_SESSION_GID;}
+    out->ino=(unsigned)k+1;out->links=1;out->size=k==1?framebuffer_size():0;
+    return 0;
+}
+static int dev_open(const char *p,unsigned flags,int create,unsigned mode) {
+    (void)create;(void)mode;
+    int k=dev_kind(p);if(k!=1 && k!=3)return -K_ENOENT;
+    if(k==1 && !framebuffer_available())return -K_ENXIO;
+    if(k==3 && (flags&VFS_WRITE))return -K_EACCES;
+    for(unsigned i=0;i<DEV_HANDLES;i++)if(!dev_handles[i].kind) {
+        if(k==1 && (flags&VFS_WRITE) && !framebuffer_claim())return -K_EBUSY;
+        if(k==3 && !input_open())return -K_EBUSY;
+        dev_handles[i].kind=(unsigned)k;dev_handles[i].flags=flags;dev_handles[i].offset=0;
+        return (int)i;
+    }
+    return -K_ENFILE;
+}
+static bool dev_valid(int fd){return fd>=0 && fd<DEV_HANDLES && dev_handles[fd].kind;}
+static int dev_close(int fd) {
+    if(!dev_valid(fd))return -K_EBADF;
+    if(dev_handles[fd].kind==1 && (dev_handles[fd].flags&VFS_WRITE))framebuffer_release();
+    if(dev_handles[fd].kind==3)input_close();
+    dev_handles[fd].kind=0;return 0;
+}
+static int dev_read(int fd,void *p,size_t n) {
+    if(!dev_valid(fd))return -K_EBADF;
+    int rc=dev_handles[fd].kind==1?framebuffer_read(dev_handles[fd].offset,p,n):input_read(p,n);
+    if(rc>0 && dev_handles[fd].kind==1)dev_handles[fd].offset+=(size_t)rc;
+    return rc;
+}
+static int dev_write(int fd,const void *p,size_t n) {
+    if(!dev_valid(fd) || dev_handles[fd].kind!=1)return -K_EBADF;
+    int rc=framebuffer_write(dev_handles[fd].offset,p,n);
+    if(rc>0)dev_handles[fd].offset+=(size_t)rc;
+    return rc;
+}
+static int dev_seek(int fd,size_t offset) {
+    if(!dev_valid(fd))return -K_EBADF;
+    if(dev_handles[fd].kind!=1)return -K_ESPIPE;
+    if(offset>framebuffer_size())return -K_EINVAL;
+    dev_handles[fd].offset=offset;return 0;
+}
+static int dev_fstat(int fd,struct ramfs_info *out) {
+    if(!dev_valid(fd))return -K_EBADF;
+    return dev_stat(dev_handles[fd].kind==1?"fb0":"input/event0",out);
+}
+static int dev_readdir(const char *p,unsigned i,struct ramfs_dirent *out) {
+    int k=dev_kind(p);const char *name=NULL;
+    if(k==0)name=i==0?"fb0":i==1?"input":NULL;
+    if(k==2)name=i==0?"event0":NULL;
+    if(!name)return 0;
+    unsigned n=0;while(name[n]){out->name[n]=name[n];n++;}out->name[n]=0;
+    out->is_dir=k==0 && i==1;return 1;
+}
+static const struct fs_ops dev_ops={5,dev_open,dev_close,dev_read,dev_write,dev_seek,
+    0,0,0,0,0,0,dev_fstat,dev_stat,dev_readdir,0,0};
 static int same(const char *a, const char *b) {
     while (*a && *b && *a == *b) { a++; b++; }
     return *a == *b;
@@ -396,6 +492,10 @@ int vfs_resolve_path(const char *path,char out[256]) {
     VFS_GUARD;
     return checked(path,out,0,0);
 }
+int vfs_resolve_from(struct vfs_base base,const char *path,char out[256]) {
+    VFS_GUARD;
+    return walk_at(base,path,out,0,0,FOLLOW);
+}
 int vfs_readlink_from(struct vfs_base base,const char *path,char *buf,size_t size) {
     VFS_GUARD;
     char full[256];
@@ -444,10 +544,9 @@ int vfs_mount_fat32(const char *path,int block_id) {
     cache_invalidate();last_errno=0;return 0;
 }
 static int slot(int fd) { return fd>=3 && fd<3+FD_COUNT && fds[fd-3].refs; }
-/* Only a named kilofs filesystem image may be mounted. Physical disks are
- * always read-only. RW testing is restricted to block device 0 (RAM disk).
- * This does not add a userspace mount syscall. */
-int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk){
+/* Normal mounts are read-only. Tests may use the registered RAM disk;
+ * persistent writes require the explicit boot path and a flushable device. */
+static int mount_kilofs(const char *path,int block_id,int writable,int persistent){
     VFS_GUARD;
     char full[256];struct ramfs_info info;
     if(cred_uid!=0)return fail(K_EACCES);
@@ -455,30 +554,54 @@ int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk){
     int rc=raw_stat(full,&info);if(rc<0)return fail(backend_errno(rc,K_ENOENT));
     if(!info.is_dir)return fail(K_ENOTDIR);
     if(kilofs_mount_path[0])return fail(K_EEXIST);
-    if(rw_test_ramdisk && block_id!=0)return fail(K_EROFS);
+    if(writable && !persistent && !block_is_test_ramdisk(block_id))return fail(K_EROFS);
     struct kfs_device dev;
-    rc=kfs_bind_block(&dev,&diskctx,block_id,rw_test_ramdisk);
+    rc=kfs_bind_block(&dev,&diskctx,block_id,writable);
     if(rc<0)return fail(backend_errno(rc,K_EIO));
-    rc=kfs_mount(&diskfs,dev,!rw_test_ramdisk);
+    /* Verify device durability before allowing a writable mount. */
+    if(writable && !block_flush(block_id))return fail(K_EIO);
+    rc=kfs_mount(&diskfs,dev,!writable);
     if(rc<0)return fail(backend_errno(rc,K_EIO));
     copy_path(kilofs_mount_path,full);
     if(mount_fs(kilofs_mount_path,&kfs_ops)<0){
         kilofs_mount_path[0]=0;
-        diskfs.mounted=0;
+        (void)kfs_unmount(&diskfs);
         return fail(K_ENOSPC);
     }
     for(int i=0;i<MOUNT_COUNT;i++)if(mounts[i].active&&mounts[i].ops==&kfs_ops)
-        mounts[i].readonly=!rw_test_ramdisk;
+        mounts[i].readonly=!writable;
+    persistent_boot_allowed=persistent && writable;
     cache_invalidate();last_errno=0;return 0;
+}
+int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk) {
+    return mount_kilofs(path,block_id,!!rw_test_ramdisk,0);
+}
+int vfs_mount_kilofs_persistent(const char *path,int block_id) {
+    return mount_kilofs(path,block_id,1,1);
+}
+/* Reject missing or incompatible boot programs before changing either
+ * mount. The ELF loader still validates every segment before execution. */
+static int boot_program(const char *path) {
+    struct kfs_info info;
+    unsigned char h[24];
+    if(kfs_stat(&diskfs,path,&info)<0 || info.kind!=KFS_KIND_FILE ||
+       !(info.mode&0111) || info.size<64)return 0;
+    int fd=kfs_open(&diskfs,path,KFS_READ,0,0);
+    if(fd<0)return 0;
+    int n=kfs_read(&diskfs,fd,h,sizeof h);
+    if(kfs_close(&diskfs,fd)<0 || n!=(int)sizeof h)return 0;
+    return h[0]==127 && h[1]=='E' && h[2]=='L' && h[3]=='F' &&
+           h[4]==2 && h[5]==1 && h[6]==1 && h[16]==2 && !h[17] &&
+           h[18]==62 && !h[19] && h[20]==1 && !h[21] && !h[22] && !h[23];
 }
 /* Called once before userspace. Keep the module accessible at its original
  * mount, and retain the RAMFS /tmp subtree for volatile files. */
 int vfs_use_boot_root(void) {
     VFS_GUARD;
-    struct kfs_info init,tmp;
-    if(!diskfs.mounted || !diskfs.readonly ||
-       kfs_stat(&diskfs,"sbin/init",&init)<0 || init.kind!=KFS_KIND_FILE ||
-       !(init.mode&0111) || kfs_stat(&diskfs,"tmp",&tmp)<0 || tmp.kind!=KFS_KIND_DIR)
+    struct kfs_info tmp;
+    if(!diskfs.mounted || (!diskfs.readonly && !persistent_boot_allowed) ||
+       !boot_program("sbin/init") || !boot_program("bin/sh") ||
+       kfs_stat(&diskfs,"tmp",&tmp)<0 || tmp.kind!=KFS_KIND_DIR)
         return fail(K_EINVAL);
     if(mount_fs("/tmp",&ram_ops)<0)return fail(K_ENOSPC);
     for(unsigned i=0;i<MOUNT_COUNT;i++){
@@ -486,7 +609,7 @@ int vfs_use_boot_root(void) {
         if(same(mounts[i].path,"/tmp"))mounts[i].keep_prefix=1;
         if(same(mounts[i].path,"/")){
             mounts[i].ops=&kfs_ops;
-            mounts[i].readonly=1;
+            mounts[i].readonly=diskfs.readonly;
         }
     }
     cache_invalidate();return 0;
@@ -520,6 +643,14 @@ int vfs_get_append(int fd){
     if(!slot(fd)){(void)fail(K_EBADF);return -1;}
     last_errno=0;return !!fds[fd-3].append;
 }
+int vfs_sync_all(void){
+    VFS_GUARD;
+    if(diskfs.mounted) {
+        int rc=kfs_sync(&diskfs);
+        if(rc<0)return fail(backend_errno(rc,K_EIO));
+    }
+    last_errno=0;return 0;
+}
 int vfs_fsync(int fd){
     VFS_GUARD;
     if(!slot(fd))return fail(K_EBADF);
@@ -529,14 +660,32 @@ int vfs_fsync(int fd){
     last_errno=0;return 0;
 }
 
+int vfs_shutdown(void){
+    VFS_GUARD;
+    /* The dispatcher has stopped userspace. Release open descriptions,
+     * including unlinked files, before publishing the clean superblock. */
+    for(int i=0;i<FD_COUNT;i++)if(fds[i].refs && fds[i].ops==&kfs_ops){
+        struct descriptor *d=&fds[i];
+        d->refs=1;d->cwd_refs=0;
+        if(close_ref(i+3)<0)return -1;
+    }
+    if(diskfs.mounted){
+        int rc=kfs_unmount(&diskfs);
+        if(rc<0)return fail(backend_errno(rc,K_EIO));
+    }
+    for(int i=0;i<MOUNT_COUNT;i++)mounts[i].active=0;
+    last_errno=0;return 0;
+}
+
 void vfs_init(void) {
     VFS_GUARD;
     for(int i=0;i<FD_COUNT;i++) fds[i]=(struct descriptor){0};
     for(int i=0;i<MOUNT_COUNT;i++) mounts[i].active=0;
-    inode_hand=0;dentry_hand=0;last_errno=0;fat_mount_path[0]=0;kilofs_mount_path[0]=0;cache_invalidate();vfs_set_credentials(0,0);
-    /* Early root filesystem: one RAMFS instance with real directories. */
+    persistent_boot_allowed=0;inode_hand=0;dentry_hand=0;last_errno=0;fat_mount_path[0]=0;kilofs_mount_path[0]=0;cache_invalidate();vfs_set_credentials(0,0);
+    /* The device namespace is independent of the root filesystem. */
+    for(unsigned i=0;i<DEV_HANDLES;i++)dev_handles[i].kind=0;
     (void)mount_fs("/", &ram_ops);
-    /* ISO9660/ATAPI probe suspended; keep driver source for future work. */
+    (void)mount_fs("/dev", &dev_ops);
 }
 int vfs_open(const char *path, unsigned flags, int create) {
     return vfs_open_mode(path,flags,create,0644U);
@@ -558,8 +707,9 @@ int vfs_open_mode_from(struct vfs_base base,const char *path,unsigned flags,int 
     if(exists) {
         int stat_rc=raw_stat(full,&info);
         if(stat_rc<0)return fail(backend_errno(stat_rc,K_ENOENT));
+        if((info.mode&0170000U)==0140000U)return fail(6);
         if(nofollow && (info.mode&0170000U)==0120000U)return fail(K_ELOOP);
-        if(exec && !directory && info.is_dir)return fail(K_EACCES);
+        if(exec && !directory && (info.is_dir || (info.mode&0170000U)==0010000U))return fail(K_EACCES);
         if(directory && !info.is_dir)return fail(K_ENOTDIR);
         if(info.is_dir && (flags&VFS_WRITE))return fail(K_EISDIR);
         unsigned required=exec?1U:(((flags&VFS_READ)?4U:0U)|((flags&VFS_WRITE)?2U:0U));
@@ -586,16 +736,22 @@ int vfs_open_mode_from(struct vfs_base base,const char *path,unsigned flags,int 
             return fail(backend_errno(stat_rc,K_EIO));
         }
     }
-    fds[free_slot]=(struct descriptor){.refs=1,.inode=info.ino,.backend_fd=backend,.flags=flags,.ops=mnt->ops};
+    fds[free_slot]=(struct descriptor){.refs=1,.inode=info.ino,.fifo=(info.mode&0170000U)==0010000U,.backend_fd=backend,.flags=flags,.ops=mnt->ops};
     if(!exists)cache_invalidate();
     last_errno=0;return free_slot+3;
 }
 int vfs_open_mode(const char *path,unsigned flags,int create,unsigned mode) {
     return vfs_open_mode_from((struct vfs_base){0},path,flags,create,mode);
 }
+/* Only the volatile mount currently implements FIFO nodes. Each open
+ * retains its inode through the normal descriptor, even after unlink. */
+uint64_t vfs_fifo_inode(int fd) {
+    return slot(fd) && fds[fd-3].fifo?
+        ((uint64_t)fds[fd-3].ops->dev<<56)|fds[fd-3].inode:0;
+}
 int vfs_lock_file(int fd,struct lock_file *file) {
     VFS_GUARD;
-    if(!slot(fd) || fds[fd-3].directory.is_dir)return 0;
+    if(!slot(fd) || fds[fd-3].directory.is_dir || fds[fd-3].fifo)return 0;
     const struct descriptor *d=&fds[fd-3];
     /* Each backend currently owns one filesystem instance. Boot root can
      * expose the same kilofs instance through two different mounts. */
@@ -703,7 +859,7 @@ int vfs_read(int fd,void *buf,size_t n) {
     if(!d->ops->read)return fail(K_EISDIR);
     int rc=d->ops->read(d->backend_fd,buf,n);
     if(rc<0)return fail(backend_errno(rc,K_EIO));
-    if(n)cache_invalidate();
+    if(n && d->ops!=&dev_ops)cache_invalidate();
     d->offset+=(size_t)rc;last_errno=0;return rc;
 }
 int vfs_write(int fd, const void *buf, size_t n) {
@@ -726,15 +882,24 @@ int vfs_write(int fd, const void *buf, size_t n) {
     int rc=d->ops->write(d->backend_fd,buf,n);
     if(rc<0 || (!rc && n))return fail(rc<0?backend_errno(rc,K_ENOSPC):K_ENOSPC);
     d->offset+=(size_t)rc;
-    if(rc)cache_invalidate();
+    if(rc && d->ops!=&dev_ops)cache_invalidate();
     if(d->sync_flags && vfs_fsync(fd)<0)return -1;
     last_errno=0;return rc;
+}
+int vfs_device_kind(int fd) {
+    if(!slot(fd) || fds[fd-3].ops!=&dev_ops)return 0;
+    int h=fds[fd-3].backend_fd;
+    return dev_valid(h)?(int)dev_handles[h].kind:0;
+}
+int vfs_framebuffer_info(int fd,unsigned long request,void *out) {
+    if(vfs_device_kind(fd)!=1)return -K_ENOTTY;
+    return framebuffer_info(request,out)?0:-K_EINVAL;
 }
 int vfs_seek(int fd, size_t offset) {
     VFS_GUARD;
     if(!slot(fd))return fail(K_EBADF);
     struct descriptor *d=&fds[fd-3];
-    if(d->directory.is_dir || !d->ops->seek)return fail(K_ESPIPE);
+    if(d->directory.is_dir || d->fifo || !d->ops->seek)return fail(K_ESPIPE);
     int rc=d->ops->seek(d->backend_fd,offset);
     if(rc<0)return fail(backend_errno(rc,K_EINVAL));
     d->offset=offset;last_errno=0;return 0;
@@ -762,6 +927,35 @@ int vfs_unlink_from(struct vfs_base base,const char *path) {
 }
 int vfs_unlink(const char *path) {
     return vfs_unlink_from((struct vfs_base){0},path);
+}
+int vfs_mkfifo_from(struct vfs_base base,const char *path,unsigned mode) {
+    VFS_GUARD;
+    char full[256];const char *relative;int exists;
+    if(walk_at(base,path,full,1,&exists,ENTRY)<0)return -1;
+    if(exists)return fail(K_EEXIST);
+    if(!parent_permission(full,2U))return fail(K_EACCES);
+    const struct mount *mnt=resolve(full,&relative);
+    if(!mnt || mnt->readonly)return fail(K_EROFS);
+    if(mnt->ops!=&ram_ops && mnt->ops!=&kfs_ops)return fail(K_ENOTSUP);
+    int rc=mnt->ops==&ram_ops?ramfs_mkfifo(relative,mode&07777U):
+        kfs_mknod(&diskfs,relative,mode,KFS_KIND_FIFO);
+    if(rc<0)return fail(backend_errno(rc,K_ENOSPC));
+    cache_invalidate();last_errno=0;return 0;
+}
+/* The socket layer owns the live endpoint; the filesystem owns its name. */
+int vfs_mksocket_from(struct vfs_base base,const char *path,unsigned mode) {
+    VFS_GUARD;
+    char full[256];const char *relative;int exists;
+    if(walk_at(base,path,full,1,&exists,ENTRY)<0)return -1;
+    if(exists)return fail(K_EEXIST);
+    if(!parent_permission(full,2U))return fail(K_EACCES);
+    const struct mount *mnt=resolve(full,&relative);
+    if(!mnt || mnt->readonly)return fail(K_EROFS);
+    if(mnt->ops!=&ram_ops && mnt->ops!=&kfs_ops)return fail(K_ENOTSUP);
+    int rc=mnt->ops==&ram_ops?ramfs_mksocket(relative,mode&07777U):
+        kfs_mknod(&diskfs,relative,mode,KFS_KIND_SOCKET);
+    if(rc<0)return fail(backend_errno(rc,K_ENOSPC));
+    cache_invalidate();last_errno=0;return 0;
 }
 int vfs_mkdir(const char *path) {
     return vfs_mkdir_mode(path,0755U);
@@ -952,12 +1146,36 @@ const char *vfs_directory_path(int fd) {
 }
 /* The dispatcher serializes filesystem operations; restore the shared
  * open description before returning, including on short reads/errors. */
+/* Read an executable without retaining a whole ELF image in kernel memory.
+ * The descriptor position is restored even when the read fails. */
+int vfs_exec_read_at(int fd,size_t offset,void *buffer,size_t count) {
+    VFS_GUARD;
+    if(!slot(fd) || (!buffer && count))return -K_EBADF;
+    struct descriptor *d=&fds[fd-3];
+    struct ramfs_info info;
+    if(d->directory.is_dir || d->fifo || !(d->flags&VFS_READ) ||
+       !d->ops->fstat || !d->ops->seek || !d->ops->read)return -K_EACCES;
+    int rc=d->ops->fstat(d->backend_fd,&info);
+    if(rc<0)return -backend_errno(rc,K_EIO);
+    if(!permitted(&info,1U))return -K_EACCES;
+    if(offset>info.size || count>info.size-offset)return -8;
+    size_t saved=d->offset;
+    if(vfs_seek(fd,offset)<0)return -vfs_errno();
+    size_t done=0;int error=0;
+    while(done<count) {
+        int n=vfs_read(fd,(char *)buffer+done,count-done);
+        if(n<=0){error=n<0?-vfs_errno():-8;break;}
+        done+=(size_t)n;
+    }
+    if(vfs_seek(fd,saved)<0 && !error)error=-vfs_errno();
+    return error?error:(int)done;
+}
 int vfs_exec_image(int fd,void *buffer,size_t capacity) {
     VFS_GUARD;
     if(!slot(fd))return -K_EBADF;
     if(!buffer&&capacity)return -K_EFAULT;
     struct descriptor *d=&fds[fd-3];
-    if(d->directory.is_dir || !(d->flags&VFS_READ))return -K_EACCES;
+    if(d->directory.is_dir || d->fifo || !(d->flags&VFS_READ))return -K_EACCES;
     struct ramfs_info info;
     if(!d->ops->fstat)return -K_EIO;
     int rc=d->ops->fstat(d->backend_fd,&info);
@@ -995,6 +1213,39 @@ int vfs_fstat(int fd,struct vfs_info *info) {
     int rc=d->ops->fstat(d->backend_fd,&result);
     if(rc<0)return fail(backend_errno(rc,K_EIO));
     *info=(struct vfs_info){result.is_dir,result.size,result.mode,result.uid,result.gid,result.ino,result.links,d->ops->dev,result.times,result.blocks};last_errno=0;return 0;
+}
+/* Filesystem statistics follow the same mount selection as pathname and
+ * descriptor operations. Unsupported read-only drivers return ENOTSUP. */
+static int mount_space(const struct fs_ops *ops,int readonly,struct kilons_statvfs *out) {
+    if(!out)return fail(K_EFAULT);
+    struct kilons_statvfs info={0};
+    if(ops==&ram_ops)ramfs_space(&info);
+    else if(ops==&kfs_ops){
+        int rc=kfs_space(&diskfs,&info);
+        if(rc<0)return fail(backend_errno(rc,K_EIO));
+    } else return fail(K_ENOTSUP);
+    info.fsid=ops->dev;
+    if(readonly)info.flag|=KILONS_ST_RDONLY;
+    *out=info;last_errno=0;return 0;
+}
+int vfs_statvfs_from(struct vfs_base base,const char *path,struct kilons_statvfs *out) {
+    VFS_GUARD;
+    char full[256];const char *relative;
+    if(!out)return fail(K_EFAULT);
+    if(walk_at(base,path,full,0,0,FOLLOW)<0)return -1;
+    const struct mount *mnt=resolve(full,&relative);
+    if(!mnt)return fail(K_ENOENT);
+    return mount_space(mnt->ops,mnt->readonly,out);
+}
+int vfs_fstatvfs(int fd,struct kilons_statvfs *out) {
+    VFS_GUARD;
+    if(!slot(fd))return fail(K_EBADF);
+    struct descriptor *d=&fds[fd-3];
+    /* A descriptor retains its filesystem even if its pathname was renamed. */
+    int readonly=0;
+    for(unsigned i=0;i<MOUNT_COUNT;i++)
+        if(mounts[i].active && mounts[i].ops==d->ops)readonly|=mounts[i].readonly;
+    return mount_space(d->ops,readonly,out);
 }
 static int stat_resolved(const char *full,struct vfs_info *info) {
     struct ramfs_info backend;
@@ -1170,7 +1421,7 @@ int64_t vfs_lseek(int fd,int64_t offset,unsigned whence) {
         d->offset=(size_t)offset;
         return offset;
     }
-    if(!d->ops->seek)return -(int64_t)K_ESPIPE;
+    if(d->fifo || !d->ops->seek)return -(int64_t)K_ESPIPE;
     if(whence==3 || whence==4) {
         if(offset<0)return -K_EINVAL;
         struct vfs_info st;
@@ -1207,7 +1458,10 @@ int64_t vfs_lseek(int fd,int64_t offset,unsigned whence) {
 int vfs_mount_info(unsigned index, struct vfs_mount_info *out) {
     VFS_GUARD;
     if(!out) return -1;
-    for(int i=0;i<MOUNT_COUNT;i++) if(mounts[i].active) {
+    /* Present the synthetic device namespace after filesystem mounts. */
+    for(int pass=0;pass<2;pass++)
+    for(int i=0;i<MOUNT_COUNT;i++) if(mounts[i].active &&
+        (same(mounts[i].path,"/dev")?1:0)==pass) {
         if(index) { index--; continue; }
         const char *p=mounts[i].path;
         size_t j=0;
@@ -1294,10 +1548,10 @@ int vfs_selftest(void) {
         if(vfs_rename("/tmp/vfs-move","/tmp/vfs-moved")!=0) TEST_FAIL();
         if(vfs_stat("/tmp/vfs-moved/after",&info)!=0) TEST_FAIL();
         if(vfs_rename("/tmp/vfs-moved","/tmp/vfs-moved/child")!=-1) TEST_FAIL();
-        if(vfs_rename("/tmp/vfs-moved/after","/dev/vfs-move")!=0) TEST_FAIL();
+        if(vfs_rename("/tmp/vfs-moved/after","/tmp/vfs-move-back")!=0) TEST_FAIL();
         if(vfs_seek(moved,0)!=0 || vfs_read(moved,readback,sizeof(readback))!=(int)sizeof(readback)) TEST_FAIL();
         if(vfs_close(moved)!=0) TEST_FAIL();
-        if(vfs_unlink("/dev/vfs-move")!=0) TEST_FAIL();
+        if(vfs_unlink("/tmp/vfs-move-back")!=0) TEST_FAIL();
     }
     if(vfs_rmdir("/tmp/vfs-moved")!=0) TEST_FAIL();
     /* Seeking beyond EOF must produce a zero-filled hole on write. */

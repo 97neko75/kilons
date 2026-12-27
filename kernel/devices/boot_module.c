@@ -23,13 +23,31 @@ static bool exact(const char *value,const char *expected) {
     return *value == 0 && *expected == 0;
 }
 
+bool boot_module_persistent_requested(void) {
+    const struct limine_module_response *response=limine_modules();
+    if(!response || response->module_count>1024 || !response->modules)return false;
+    for(uint64_t i=0;i<response->module_count;i++) {
+        const struct limine_file *module=response->modules[i];
+        if(module && exact(module->string,"rootfs-ata-rw") && module->address &&
+           module->size && module->size<=MAX_MODULE_BYTES &&
+           module->size%BLOCK_SECTOR_SIZE==0)return true;
+    }
+    return false;
+}
+bool boot_module_desktop_requested(void) {
+    const struct limine_module_response *r=limine_modules();
+    if(!r || r->module_count>1024 || !r->modules)return false;
+    for(uint64_t i=0;i<r->module_count;i++)
+        if(r->modules[i] && exact(r->modules[i]->string,"rootfs-desktop"))return true;
+    return false;
+}
 int boot_module_register_rootfs(void) {
     const struct limine_module_response *response=limine_modules();
     if(!response || response->module_count>1024 ||
        (response->module_count && !response->modules))return -1;
     for(uint64_t i=0;i<response->module_count;i++) {
         const struct limine_file *module=response->modules[i];
-        if(!module || !exact(module->string,"rootfs"))continue;
+        if(!module || (!exact(module->string,"rootfs") && !exact(module->string,"rootfs-desktop")))continue;
         if(!module->address || !module->size || module->size>MAX_MODULE_BYTES ||
            module->size%BLOCK_SECTOR_SIZE)return -1;
         rootfs.data=(const uint8_t *)module->address;

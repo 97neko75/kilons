@@ -1,10 +1,21 @@
 #include <unistd.h>
-int main(void){
+
+int main(void)
+{
     static const char help[]=
-        "cd DIR, export NAME=value, exit [STATUS], reap\n"
-        "shutdown   power off from the boot console\n"
-        "ls /bin    list installed programs\n"
-        "kregress   run process and fault checks (stress, test19, preempt also available)\n"
-        "Use | for pipelines and <, >, >> for redirection.\n";
-    return write(1,help,sizeof help-1)!=(long)(sizeof help-1);
+        "PKS shell    cd, export, unset, read, printf, umask, jobs, fg, bg, wait, trap, exit\n"
+        "Scripts      command -v, type, getopts, set --, shift, eval, return\n"
+        "Files        ls, pwd, stat, mkdir, rmdir, cp, mv, ln, touch, chmod, mkfifo, rm\n"
+        "Text         cat, head, tail, wc, cut, sort, uniq, tee, cmp, cksum\n"
+        "System       uname, id, env, date, getconf, sleep, kill\n"
+        "Example      printf 'b\\na\\na\\n' | sort | uniq -c\n"
+        "Scripts      sh -c 'for f in /bin/c*; do echo \"$f\"; done'\n"
+        "Console      clear, reap, shutdown\n"
+        "Run ls /bin for all installed programs.\n";
+    if(write(1,help,sizeof help-1)!=(long)(sizeof help-1))return 1;
+    if(access("/bin/test19",X_OK)==0) {
+        static const char checks[]="Checks       test19, usercheck, stress, kregress\n";
+        if(write(1,checks,sizeof checks-1)!=(long)(sizeof checks-1))return 1;
+    }
+    return 0;
 }

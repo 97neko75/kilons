@@ -26,7 +26,7 @@ int kfs_open(struct kilofs *fs,const char *path,unsigned flags,int create,unsign
         rc=kfs_parent(fs,path,&parent,name);if(rc<0)return rc;
         struct kfs_node pnode;rc=kfs_inode_load(fs,parent,&pnode);if(rc<0)return rc;
         if(pnode.kind!=KFS_KIND_DIR)return -K_ENOTDIR;
-        rc=kfs_inode_allocate(fs,&ino);if(rc<0)return rc;
+        rc=kfs_inode_allocate_near(fs,parent,&ino);if(rc<0)return rc;
         node=(struct kfs_node){0};node.kind=KFS_KIND_FILE;node.times=file_created();
         node.mode=(uint16_t)(mode&0777U);node.links=1;node.parent=parent;
         node.uid=fs->uid;node.gid=fs->gid;
@@ -35,7 +35,7 @@ int kfs_open(struct kilofs *fs,const char *path,unsigned flags,int create,unsign
         rc=kfs_dir_add(fs,parent,name,ino,KFS_KIND_FILE);
         if(rc<0){(void)kfs_drop_inode(fs,ino,&node);return rc;}
     } else if(rc<0)return rc;
-    if(node.kind!=KFS_KIND_FILE)return -K_EISDIR;
+    if(node.kind!=KFS_KIND_FILE && node.kind!=KFS_KIND_FIFO)return -K_EISDIR;
     fs->handles[slot]=(struct kfs_handle){ino,0,flags,1};
     return (int)slot;
 }
@@ -58,6 +58,7 @@ int kfs_read(struct kilofs *fs,int fd,void *buf,size_t count){
     struct kfs_handle *h=&fs->handles[fd];
     if(!(h->flags&KFS_READ))return -K_EBADF;
     struct kfs_node n;int rc=kfs_inode_load(fs,h->ino,&n);if(rc<0)return rc;
+    if(n.kind!=KFS_KIND_FILE)return -K_ENOTSUP;
     rc=kfs_read_bytes(fs,&n,h->offset,buf,count);
     if(rc>=0 && count && !fs->readonly) {
         n.times.access=file_now();
@@ -73,6 +74,7 @@ int kfs_write(struct kilofs *fs,int fd,const void *buf,size_t count){
     struct kfs_handle *h=&fs->handles[fd];
     if(!(h->flags&KFS_WRITE))return -K_EBADF;
     struct kfs_node n;int rc=kfs_inode_load(fs,h->ino,&n);if(rc<0)return rc;
+    if(n.kind!=KFS_KIND_FILE)return -K_ENOTSUP;
     rc=kfs_write_bytes(fs,&n,h->offset,buf,count);
     if(rc>=0){
         if(rc && fs->uid)n.mode&=~06000U;
@@ -118,7 +120,7 @@ int kfs_readdir(struct kilofs *fs,const char *path,unsigned idx,struct kfs_diren
     return kfs_dir_index(fs,ino,idx,out);
 }
 /* Publish the directory entry only after all inode data exists. */
-static int create_node(struct kilofs *fs,const char *path,unsigned mode,const char *target){
+static int create_node(struct kilofs *fs,const char *path,unsigned mode,const char *target,unsigned kind){
     size_t size=0;
     if(target) {
         while(target[size])if(++size>=256)return -K_ENAMETOOLONG;
@@ -132,8 +134,8 @@ static int create_node(struct kilofs *fs,const char *path,unsigned mode,const ch
     if(rc!=-K_ENOENT)return rc;
     struct kfs_node pn;rc=kfs_inode_load(fs,parent,&pn);if(rc<0)return rc;
     if(pn.kind!=KFS_KIND_DIR)return -K_ENOTDIR;
-    uint32_t ino;rc=kfs_inode_allocate(fs,&ino);if(rc<0)return rc;
-    struct kfs_node n={0};n.kind=target?KFS_KIND_SYMLINK:KFS_KIND_DIR;n.mode=(uint16_t)(mode&07777U);
+    uint32_t ino;rc=kfs_inode_allocate_near(fs,parent,&ino);if(rc<0)return rc;
+    struct kfs_node n={0};n.kind=(uint16_t)kind;n.mode=(uint16_t)(mode&07777U);
     n.times=file_created();n.links=1;n.parent=parent;n.uid=fs->uid;n.gid=fs->gid;
     if(target) {
         rc=kfs_write_bytes(fs,&n,0,target,size);
@@ -150,12 +152,17 @@ static int create_node(struct kilofs *fs,const char *path,unsigned mode,const ch
 }
 int kfs_mkdir(struct kilofs *fs,const char *path,unsigned mode) {
     KFS_GUARD(fs);
-    return create_node(fs,path,mode,0);
+    return create_node(fs,path,mode,0,KFS_KIND_DIR);
 }
 int kfs_symlink(struct kilofs *fs,const char *target,const char *path) {
     KFS_GUARD(fs);
     if(!target)return -K_EFAULT;
-    return create_node(fs,path,0777,target);
+    return create_node(fs,path,0777,target,KFS_KIND_SYMLINK);
+}
+int kfs_mknod(struct kilofs *fs,const char *path,unsigned mode,unsigned kind) {
+    KFS_GUARD(fs);
+    if(kind!=KFS_KIND_FIFO && kind!=KFS_KIND_SOCKET)return -K_EINVAL;
+    return create_node(fs,path,mode,0,kind);
 }
 int kfs_readlink(struct kilofs *fs,const char *path,char *buf,size_t size) {
     KFS_GUARD(fs);
@@ -245,14 +252,14 @@ int kfs_rename(struct kilofs *fs,const char *oldpath,const char *newpath){
     if(kind==KFS_KIND_DIR){
         uint32_t p=newparent;
         unsigned depth;
-        for(depth=0;depth<KFS_INODES;depth++){
+        for(depth=0;depth<fs->inode_count;depth++){
             if(p==ino)return -K_EINVAL;
             if(p==KFS_ROOT)break;
             struct kfs_node parent_node;rc=kfs_inode_load(fs,p,&parent_node);if(rc<0)return rc;
             if(parent_node.kind!=KFS_KIND_DIR || parent_node.parent==p)return -K_EIO;
             p=parent_node.parent;
         }
-        if(depth==KFS_INODES)return -K_EIO;
+        if(depth==fs->inode_count)return -K_EIO;
     }
     if(replacing) {
         rc=kfs_dir_remove(fs,newparent,newname);

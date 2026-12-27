@@ -1,3 +1,6 @@
+#ifdef __cplusplus
+extern "C" {
+#endif
 #ifndef KILONS_PUBLIC_UNISTD_H
 #define KILONS_PUBLIC_UNISTD_H
 #include <stddef.h>
@@ -14,7 +17,12 @@ ssize_t read(int,void *,size_t);
 ssize_t write(int,const void *,size_t);
 ssize_t pread(int,void *,size_t,off_t);
 ssize_t pwrite(int,const void *,size_t,off_t);
+extern char **environ;
+extern char *optarg;
+extern int opterr,optind,optopt;
+int getopt(int,char *const [],const char *);
 int close(int);
+void sync(void);
 int fsync(int);
 int fdatasync(int);
 #define F_ULOCK 0
@@ -56,6 +64,7 @@ uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+int getgroups(int,gid_t []);
 #define F_OK 0
 #define R_OK 4
 #define W_OK 2
@@ -79,4 +88,25 @@ int execlp(const char *,const char *,...);
 int execvp(const char *,char *const []);
 void _exit(int) __attribute__((noreturn));
 int pause(void);
+unsigned sleep(unsigned);
+unsigned alarm(unsigned);
+
+/* Names accepted by the runtime configuration queries. */
+enum { _SC_ARG_MAX=1,_SC_CHILD_MAX,_SC_CLK_TCK,_SC_OPEN_MAX,_SC_PAGESIZE,
+       _SC_HOST_NAME_MAX,_SC_IOV_MAX,_SC_VERSION,_SC_THREAD_THREADS_MAX,
+       _SC_THREADS,_SC_JOB_CONTROL,_SC_SAVED_IDS,_SC_MAPPED_FILES,_SC_MONOTONIC_CLOCK,
+       _SC_NGROUPS_MAX,_SC_ATEXIT_MAX };
+#define _SC_PAGE_SIZE _SC_PAGESIZE
+enum { _PC_LINK_MAX=1,_PC_MAX_CANON,_PC_MAX_INPUT,_PC_NAME_MAX,_PC_PATH_MAX,
+       _PC_PIPE_BUF,_PC_CHOWN_RESTRICTED,_PC_NO_TRUNC,_PC_VDISABLE };
+enum { _CS_PATH=1 };
+long sysconf(int);
+long pathconf(const char *,int);
+long fpathconf(int,int);
+size_t confstr(int,char *,size_t);
+int gethostname(char *,size_t);
+#endif
+
+#ifdef __cplusplus
+}
 #endif

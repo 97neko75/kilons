@@ -167,6 +167,22 @@ int ramfs_open_mode(const char *name,unsigned flags,int create,unsigned mode) {
     }
     return -1;
 }
+int ramfs_mkfifo(const char *name,unsigned mode) {
+    if(!valid_name(name))return -K_ENAMETOOLONG;
+    if(dir_exists(name) || lookup(name)>=0)return -K_EEXIST;
+    int fd=ramfs_open_mode(name,RAMFS_WRITE,1,mode);
+    if(fd<0)return -K_ENOSPC;
+    files[handles[fd].file].mode|=0010000U;
+    return ramfs_close(fd);
+}
+int ramfs_mksocket(const char *name,unsigned mode) {
+    if(!valid_name(name))return -K_ENAMETOOLONG;
+    if(dir_exists(name) || lookup(name)>=0)return -K_EEXIST;
+    int fd=ramfs_open_mode(name,RAMFS_WRITE,1,mode);
+    if(fd<0)return -K_ENOSPC;
+    files[handles[fd].file].mode|=0140000U;
+    return ramfs_close(fd);
+}
 int ramfs_symlink(const char *target,const char *name) {
     if(!target)return -K_EFAULT;
     if(!valid_name(name))return -K_ENAMETOOLONG;
@@ -203,6 +219,7 @@ int ramfs_close(int fd) {
 int ramfs_read(int fd,void *buffer,size_t count) {
     if(fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used || !(handles[fd].flags&RAMFS_READ) || (!buffer && count)) return -1;
     struct handle *h=&handles[fd]; struct file *f=&files[h->file];
+    if((f->mode&0170000U)==0010000U)return -K_ESPIPE;
     if(count)f->times.access=file_now();
     if(h->offset>f->size) return 0;
     size_t n=f->size-h->offset; if(count<n) n=count;
@@ -213,6 +230,7 @@ int ramfs_read(int fd,void *buffer,size_t count) {
 int ramfs_write(int fd,const void *buffer,size_t count) {
     if(fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used || !(handles[fd].flags&RAMFS_WRITE) || (!buffer && count)) return -1;
     struct handle *h=&handles[fd]; struct file *f=&files[h->file];
+    if((f->mode&0170000U)==0010000U)return -K_ESPIPE;
     if(h->offset>RAMFS_FILE_CAPACITY) return -1;
     size_t n=RAMFS_FILE_CAPACITY-h->offset; if(count<n) n=count;
     if(n) {
@@ -242,6 +260,7 @@ int ramfs_unlink(const char *name) {
 static int resize_file(int idx, size_t size) {
     if(idx<0 || size>RAMFS_FILE_CAPACITY) return -1;
     struct file *f=&files[idx];
+    if((f->mode&0170000U)==0010000U)return -K_EINVAL;
     if(size>f->size) for(size_t i=f->size;i<size;i++) f->data[i]=0;
     if(current_uid)f->mode&=~06000U;
     f->size=size; f->times.modify=f->times.change=file_now();
@@ -375,7 +394,7 @@ int ramfs_fstat(int fd,struct ramfs_info *out) {
  * VFS owns owner checks and cache invalidation. */
 int ramfs_fchmod(int fd,unsigned mode) {
     if(fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used)return -K_EBADF;
-    files[handles[fd].file].mode=mode&07777U; files[handles[fd].file].times.change=file_now();
+    files[handles[fd].file].mode=(files[handles[fd].file].mode&0170000U)|(mode&07777U); files[handles[fd].file].times.change=file_now();
     return 0;
 }
 
@@ -408,7 +427,23 @@ int ramfs_chmod(const char *name,unsigned mode) {
     if(!name || mode>07777U)return -1;
     if(!*name){root_mode=mode;root_times.change=file_now();return 0;}
     int idx=lookup(name);
-    if(idx>=0) { files[idx].mode=mode;files[idx].times.change=file_now();return 0; }
+    if(idx>=0) { files[idx].mode=(files[idx].mode&0170000U)|mode;files[idx].times.change=file_now();return 0; }
     for(int i=0;i<DIR_CAP;i++) if(dirs[i].used && equal(dirs[i].name,name)) {dirs[i].mode=mode;dirs[i].times.change=file_now();return 0;}
     return -1;
+}
+
+/* RAMFS has fixed-size file slots. Only unused slots are available to
+ * arbitrary new files, so report their capacity as free. */
+void ramfs_space(struct kilons_statvfs *out) {
+    unsigned free_files=0,free_dirs=0;
+    for(unsigned i=0;i<RAMFS_MAX_FILES;i++)if(!files[i].used)free_files++;
+    for(unsigned i=0;i<DIR_CAP;i++)if(!dirs[i].used)free_dirs++;
+    *out=(struct kilons_statvfs){
+        .bsize=4096,.frsize=4096,
+        .blocks=RAMFS_MAX_FILES*(RAMFS_FILE_CAPACITY/4096),
+        .bfree=free_files*(RAMFS_FILE_CAPACITY/4096),
+        .bavail=free_files*(RAMFS_FILE_CAPACITY/4096),
+        .files=1+RAMFS_MAX_FILES+DIR_CAP,
+        .ffree=free_files+free_dirs,.favail=free_files+free_dirs,.namemax=NAME_CAP
+    };
 }

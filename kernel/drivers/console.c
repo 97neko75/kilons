@@ -4,23 +4,18 @@
 #include <kilons/console.h>
 #include <kilons/serial.h>
 #include <kilons/limine.h>
+#include <kilons/framebuffer.h>
 #include "console_font.h"
 #define WIDTH 80u
 #define HEIGHT 25u
 /* The Limine framebuffer address is already mapped in the higher half. */
-struct fb_view {
-    volatile uint8_t *address;
-    uint64_t width, height, pitch;
-    uint16_t bpp;
-    uint8_t model, red_size, red_shift, green_size, green_shift, blue_size, blue_shift;
-};
-struct fb_response { uint64_t revision, count; struct fb_view **buffers; };
+struct fb_response { uint64_t revision, count; struct framebuffer_view **buffers; };
 __attribute__((used, aligned(8), section(".limine_requests")))
 static volatile struct {
     uint64_t id[4], revision;
     struct fb_response *response;
 } fb_request = {{LIMINE_COMMON_MAGIC, 0x9d5827dcd881dd75ULL, 0xa3148604f6fab11bULL}, 0, 0};
-static struct fb_view fb;
+static struct framebuffer_view fb;
 static unsigned pixel_bytes;
 static uint32_t white;
 static size_t row, col, cursor;
@@ -28,6 +23,7 @@ static char cells[WIDTH * HEIGHT];
 static bool screen_ready;
 
 static void paint(size_t index, bool underline) {
+    if(framebuffer_owned())return;
     unsigned ch = (unsigned char)cells[index];
     if (ch < 32 || ch > 126) ch = '?';
     for (unsigned y = 0; y < 16; ++y) {
@@ -54,6 +50,7 @@ void console_clear(void) {
 }
 void console_init(void) {
     screen_ready = false;
+    framebuffer_configure(NULL);
     struct fb_response *reply = fb_request.response;
     if (!reply || !reply->count || !reply->buffers || !reply->buffers[0]) return;
     fb = *reply->buffers[0];
@@ -69,6 +66,7 @@ void console_init(void) {
     uint32_t blue = 255u << fb.blue_shift;
     if ((red & green) || (red & blue) || (green & blue)) return;
     if ((uintptr_t)fb.address > UINTPTR_MAX - fb.pitch * fb.height) return;
+    framebuffer_configure(&fb);
     screen_ready = true;
     console_clear();
 }
@@ -113,7 +111,18 @@ static void cursor_right_n(unsigned n) {
     }
     cursor_update();
 }
+static bool was_graphics;
+static void restore_text_screen(void) {
+    if(!was_graphics || framebuffer_owned())return;
+    was_graphics=false;
+    if(screen_ready) {
+        for(size_t i=0;i<WIDTH*HEIGHT;i++)paint(i,false);
+        cursor_update();
+    }
+}
 void console_putc(char ch) {
+    if(framebuffer_owned())was_graphics=true;
+    else {if(framebuffer_take_text_restore())was_graphics=true;restore_text_screen();}
     /* Serial receives complete ANSI escapes for a standard terminal. */
     if (ch == '\b') serial_write("\b \b");
     else { char s[2] = {ch, 0}; serial_write(s); }

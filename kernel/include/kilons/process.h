@@ -28,6 +28,7 @@ int process_collect_selected(uint32_t parent,int selector,int *status);
 int process_collect_group(uint32_t parent,uint32_t group,int *status);
 void process_mark_exec(uint32_t pid);
 int process_group_id(uint32_t caller,int pid,bool session);
+int process_group_session(uint32_t pgid);
 int process_set_group(uint32_t caller,int pid,int pgid);
 int process_new_session(uint32_t caller);
 int process_collect_any(uint32_t parent,int *status);
@@ -37,6 +38,11 @@ unsigned process_zombie_count(void);
 unsigned process_ready_count(void);
 unsigned process_blocked_count(void);
 void process_set_reaper(uint32_t pid);
+/* CPU time is sampled at the timer interrupt. Child totals are added
+ * exactly once when an exited child is reaped. */
+void process_account_tick(uint32_t pid,bool system);
+bool process_cpu_times(uint32_t pid,uint64_t *user,uint64_t *system,
+                       uint64_t *children_user,uint64_t *children_system);
 /* Check PID uniqueness, reparenting, zombies and record integrity. */
 bool process_validate(void);
 #endif

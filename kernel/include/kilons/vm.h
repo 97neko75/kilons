@@ -5,16 +5,36 @@
 #include <stdbool.h>
 /* Bootstrap-only kernel mappings in the first GiB. */
 #define VM_TEST_BASE 0x30000000ULL
-#define VM_HEAP_BASE 0x31000000ULL
+#define VM_HEAP_BASE 0x2c000000ULL
+#ifdef KILONS_HOST_TEST
+#define VM_HEAP_PAGES 16U
+#else
+#define VM_HEAP_PAGES 16384U
+#endif
+#define VM_HEAP_SIZE ((uint64_t)VM_HEAP_PAGES * PAGE_SIZE)
 bool vm_init(void);
 #define VM_USER_BASE 0x32000000ULL
-#define VM_USER_PAGES 32U
+#define VM_IMAGE_PAGES 16384U
+#define VM_ANON_FIRST VM_IMAGE_PAGES
+#define VM_ANON_PAGES 8192U
+#define VM_ANON_BITMAP_WORDS ((VM_ANON_PAGES+63U)/64U)
+#define VM_STACK_FIRST (VM_ANON_FIRST+VM_ANON_PAGES+1U)
+#define VM_STACK_PAGES 32U
+#define VM_USER_PAGES (VM_STACK_FIRST+VM_STACK_PAGES)
+#define VM_PT_COUNT ((VM_USER_PAGES+511U)/512U)
+#define VM_USER_PROGRAM_BYTES (65536U*1024U)
 /* owned[] is the authoritative frame ledger: a forged/corrupted PTE is
  * never sufficient grounds for releasing another address space's frame. */
 struct vm_space {
-    uint64_t pml4, pdpt, pd, pt;
+    uint64_t pml4, pdpt, pd;
+    union { uint64_t pt; uint64_t pts[VM_PT_COUNT]; };
     uint64_t owned[VM_USER_PAGES];
-    uint16_t anon_pages;
+    uint64_t anon_pages[VM_ANON_BITMAP_WORDS];
+    uint16_t shared[VM_ANON_PAGES]; /* MAP_SHARED pages */
+    /* Private fork pages share a frame until a write. The bitmap records
+     * logical write permission while the hardware PTE remains read-only. */
+    uint16_t cow[VM_USER_PAGES];
+    uint64_t cow_write[(VM_USER_PAGES+63U)/64U];
 };
 bool vm_user_init(void);
 #ifdef KILONS_HOST_TEST
@@ -25,13 +45,27 @@ void vm_host_fail_phys_access_for(uint64_t phys);
 #endif
 bool vm_space_selftest(void);
 bool vm_space_create(struct vm_space *space);
-bool vm_space_clone(struct vm_space *dst,const struct vm_space *src);
+bool vm_space_clone(struct vm_space *dst,struct vm_space *src);
+/* Resolve a user-mode write-protection fault or prepare a checked kernel
+ * write to a private copy-on-write mapping. */
+bool vm_handle_cow_fault(uint64_t address,uint64_t error);
+bool vm_space_prepare_write(struct vm_space *,uint64_t,uint64_t);
 /* Bounded page-table/PTE ownership and W^X audit; useful before fork. */
 bool vm_space_validate(const struct vm_space *space);
-/* Up to eight private anonymous pages at VA user-base+16*PAGE. */
+typedef int (*vm_populate_fn)(void *,unsigned,void *);
+int64_t vm_space_map_region(struct vm_space *,unsigned,uint64_t,bool,bool,unsigned,vm_populate_fn,void *);
+int64_t vm_space_map_shared_region(struct vm_space *,unsigned,uint64_t,bool,unsigned,
+                                   const uint64_t *,const uint16_t *);
+unsigned vm_shared_cache_create(uint64_t);
+unsigned vm_shared_cache_references(unsigned,uint64_t);
+bool vm_shared_cache_release(unsigned,uint64_t);
 uint64_t vm_space_anonymous(struct vm_space *space,unsigned pages);
+uint64_t vm_space_anonymous_hint(struct vm_space *,unsigned,uint64_t);
 bool vm_space_unmap_anonymous(struct vm_space *space,uint64_t addr,unsigned pages);
+bool vm_space_anon_range_mapped(struct vm_space *space,uint64_t addr,unsigned pages);
+bool vm_space_mapping_read(const struct vm_space *space,uint64_t addr,void *dst,size_t length);
 bool vm_space_protect_anonymous(struct vm_space *space,uint64_t addr,unsigned pages,bool writable);
+int vm_space_anon_protection(struct vm_space *,uint64_t,unsigned,unsigned);
 void vm_space_destroy(struct vm_space *space);
 void vm_space_activate(struct vm_space *space);
 uint64_t vm_space_cr3(const struct vm_space *space);

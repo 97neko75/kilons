@@ -12,11 +12,12 @@ static int read_slot(struct kilofs *fs,struct kfs_node *dir,uint32_t slot,struct
     const uint8_t *p=fs->scratch+offset;
     out->ino=kfs_u32(p);out->kind=p[4];
     unsigned len=p[5];if(len>KFS_NAME_MAX)return -K_EIO;
-    if(out->ino>=KFS_INODES)return -K_EIO;
+    if(out->ino>=fs->inode_count)return -K_EIO;
     if(!out->ino) {
         if(out->kind||len)return -K_EIO;
     } else if((out->kind!=KFS_KIND_FILE&&out->kind!=KFS_KIND_DIR&&
-               out->kind!=KFS_KIND_SYMLINK) ||
+               out->kind!=KFS_KIND_SYMLINK && out->kind!=KFS_KIND_FIFO &&
+               out->kind!=KFS_KIND_SOCKET) ||
               !kfs_name_bytes_valid(p+6,len))return -K_EIO;
     for(unsigned j=0;j<len;j++)out->name[j]=(char)p[6+j];
     out->name[len]=0;
@@ -51,7 +52,7 @@ static int write_slot(struct kilofs *fs,uint32_t dir_ino,struct kfs_node *dir,
     uint8_t *p=fs->scratch+offset;kfs_zero(p,KFS_DIRENT_BYTES);
     kfs_p32(p,entry->ino);p[4]=entry->kind;
     p[5]=(uint8_t)len;kfs_copy(p+6,entry->name,len);
-    rc=kfs_cache_write(fs,block,fs->scratch);
+    rc=kfs_cache_write_rank(fs,block,fs->scratch,4);
     if(rc<0){if(allocated)(void)kfs_data_block_release(fs,dir,index);return rc;}
     uint64_t end=(uint64_t)(slot+1)*KFS_DIRENT_BYTES;
     if(dir->size<end)dir->size=end;
@@ -62,7 +63,7 @@ static int write_slot(struct kilofs *fs,uint32_t dir_ino,struct kfs_node *dir,
             (void)kfs_data_block_release(fs,dir,index);
         } else if(kfs_cache_read(fs,old_block,fs->scratch)==0) {
             kfs_copy(fs->scratch+offset,old_entry,KFS_DIRENT_BYTES);
-            (void)kfs_cache_write(fs,old_block,fs->scratch);
+            (void)kfs_cache_write_rank(fs,old_block,fs->scratch,4);
         }
         *dir=old_node;dir->size=old_size;dir->times=old_times;
     }
@@ -85,8 +86,9 @@ int kfs_dir_find(struct kilofs *fs,uint32_t parent,const char *name,
     return -K_ENOENT;
 }
 int kfs_dir_add(struct kilofs *fs,uint32_t parent,const char *name,uint32_t ino,uint8_t kind){
-    if(!fs||!name||!ino||ino>=KFS_INODES)return -K_EINVAL;
-    if(kind!=KFS_KIND_FILE&&kind!=KFS_KIND_DIR&&kind!=KFS_KIND_SYMLINK)return -K_EINVAL;
+    if(!fs||!name||!ino||ino>=fs->inode_count)return -K_EINVAL;
+    if(kind!=KFS_KIND_FILE&&kind!=KFS_KIND_DIR&&kind!=KFS_KIND_SYMLINK&&
+       kind!=KFS_KIND_FIFO&&kind!=KFS_KIND_SOCKET)return -K_EINVAL;
     unsigned len=0;while(len<=KFS_NAME_MAX&&name[len])len++;
     if(!len||len>KFS_NAME_MAX)return -K_ENAMETOOLONG;
     if(!kfs_name_bytes_valid((const uint8_t *)name,len))return -K_EINVAL;

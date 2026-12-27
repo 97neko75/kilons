@@ -3,9 +3,10 @@
 #include <stddef.h>
 #include <kilons/file_time.h>
 #include <stdint.h>
+#include "../../../include/statvfs_abi.h"
 /* Experimental in-memory file API. Not a POSIX implementation yet. */
 #define RAMFS_MAX_FILES 24
-#define RAMFS_MAX_OPEN 48
+#define RAMFS_MAX_OPEN 256
 #define RAMFS_FILE_CAPACITY 32768
 #define RAMFS_READ 1
 #define RAMFS_WRITE 2
@@ -19,6 +20,8 @@ int ramfs_chmod(const char *name,unsigned mode);
 int ramfs_readdir(const char *name, unsigned index, struct ramfs_dirent *entry);
 void ramfs_init(void);
 int ramfs_mkdir(const char *name);
+int ramfs_mkfifo(const char *name,unsigned mode);
+int ramfs_mksocket(const char *name,unsigned mode);
 int ramfs_mkdir_mode(const char *name,unsigned mode);
 int ramfs_open_mode(const char *name,unsigned flags,int create,unsigned mode);
 int ramfs_rmdir(const char *name);
@@ -38,5 +41,6 @@ int ramfs_ftruncate(int fd, size_t size);
 int ramfs_fstat(int fd,struct ramfs_info *out);
 size_t ramfs_size(const char *name);
 unsigned ramfs_file_count(void);
+void ramfs_space(struct kilons_statvfs *);
 int ramfs_selftest(void);
 #endif

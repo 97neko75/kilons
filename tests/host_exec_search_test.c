@@ -48,4 +48,18 @@ int main(void){
     assert(setenv("TAIL","tail",1)==0);
     assert(unsetenv("EXTERNAL")==0);
     assert(!strcmp(getenv("OWNED"),"new") && !strcmp(getenv("TAIL"),"tail"));
+    char value[512],key[]="K00";
+    memset(value,'v',sizeof value-1);value[sizeof value-1]=0;
+    for(int i=0;i<50;i++) {
+        key[1]='0'+i/10;key[2]='0'+i%10;
+        assert(setenv(key,value,1)==0);
+    }
+    assert(!strcmp(getenv("K31"),value));
+    assert(setenv("K31",getenv("K31")+1,1)==0);
+    assert(strlen(getenv("K31"))==sizeof value-2);
+    char borrowed[]="TAIL=yes";
+    assert(putenv(borrowed)==0);
+    borrowed[5]='Y';
+    assert(!strcmp(getenv("TAIL"),"Yes"));
+    assert(unsetenv("TAIL")==0 && !getenv("TAIL"));
 }

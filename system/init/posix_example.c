@@ -3,7 +3,7 @@
 #include "../libc/env.h"
 #include "../libc/time.h"
 static void fail(int code){_exit(code);}
-void _start(void){
+int main(void){
     int fd=open("/tmp/posix-example",O_CREAT|O_RDWR,0644);
     if(fd<3)fail(1);
     if(write(fd,"kilons",6)!=6)fail(2);

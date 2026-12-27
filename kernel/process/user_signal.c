@@ -91,6 +91,11 @@ long signal_suspend(struct user_signals *s,const struct vm_space *vm,uint64_t ad
     s->mask=blockable(mask);
     return 0;
 }
+void signal_cancel_suspend(struct user_signals *s) {
+    if(!s->suspended)return;
+    s->mask=s->suspend_mask;
+    s->suspended=false;
+}
 bool signal_enter(struct user_signals *s,const struct vm_space *vm,struct user_context *r,int sig) {
     if(!s||!vm||!r||!signal_valid(sig)||r->rsp<136U)return false;
     struct user_action action=s->actions[sig];

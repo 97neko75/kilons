@@ -10,6 +10,7 @@ size_t heap_used_bytes(void);
 size_t heap_capacity_bytes(void);
 /* Full metadata/payload accounting audit; false before initialization. */
 bool heap_validate(void);
-/* 64 KiB bootstrap arena; capacity includes allocator metadata.
+/* Kernel arena grows with process and task allocations; capacity includes
+ * allocator metadata. Hosted fault tests use a smaller emulated arena.
  * heap_used_bytes() reports currently allocated aligned payload. */
 #endif

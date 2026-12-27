@@ -1,6 +1,12 @@
 #ifndef KILONS_IO_H
 #define KILONS_IO_H
 #include <stdint.h>
+#ifdef KILONS_IO_TEST
+void outb(uint16_t,uint8_t);
+uint8_t inb(uint16_t);
+void outw(uint16_t,uint16_t);
+uint16_t inw(uint16_t);
+#else
 static inline void outb(uint16_t port, uint8_t value) {
     __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
 }
@@ -17,4 +23,5 @@ static inline uint16_t inw(uint16_t port) {
     __asm__ volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
     return value;
 }
+#endif /* KILONS_IO_TEST */
 #endif

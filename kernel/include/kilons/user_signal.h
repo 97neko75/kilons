@@ -30,6 +30,7 @@ void signal_after_exec(struct user_signals *);
 long signal_action(struct user_signals *,const struct vm_space *,const struct user_context *);
 long signal_mask(struct user_signals *,const struct vm_space *,const struct user_context *);
 long signal_suspend(struct user_signals *,const struct vm_space *,uint64_t);
+void signal_cancel_suspend(struct user_signals *);
 bool signal_enter(struct user_signals *,const struct vm_space *,struct user_context *,int);
 bool signal_return(struct user_signals *,struct user_context *);
 #endif

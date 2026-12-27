@@ -2,7 +2,7 @@
 /* Distinct ELF64 binary: verifies a new PID, fresh user stack/data and VFS. */
 static char scratch[80];
 static const char msg[]="Ring 3 second ELF64: independent image and PID PASS\n";
-void _start(void) {
+int main(void) {
     if(getpid()<2 || getppid()<1) _exit(41);
     for(unsigned i=0;i<sizeof(scratch);i++) if(scratch[i]) _exit(42);
     scratch[0]='S';

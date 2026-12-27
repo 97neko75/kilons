@@ -1,235 +1,287 @@
 #include "internal.h"
 
-static int valid_data_block(const struct kilofs *fs,uint32_t block){
-    return block>=fs->data_start&&block<fs->dev.total_blocks;
+/* Check the reachable tree independently of the allocation maps. The work
+ * arrays live in the filesystem object so a large volume cannot exhaust the
+ * kernel stack. No disk writes are performed by the check pass. */
+static int mark(struct kilofs *fs,uint32_t block){
+    if(!kfs_data_valid(fs,block)||kfs_bit(fs->audit_seen,block))return -K_EIO;
+    kfs_setbit(fs->audit_seen,block);return 0;
 }
-static int mark_block(const struct kilofs *fs,uint8_t *expected,uint32_t block){
-    if(!valid_data_block(fs,block))return -K_EIO;
-    if(expected[block/8]&(uint8_t)(1U<<(block%8)))return -K_EIO;
-    expected[block/8]|=(uint8_t)(1U<<(block%8));return 0;
-}
-static int read_pointer_table(struct kilofs *fs,uint32_t block){
-    if(!valid_data_block(fs,block))return -K_EIO;
-    return kfs_cache_read(fs,block,fs->scratch);
-}
-
-/* Mark every block reachable from an inode, including the pointer blocks.
- * The logical EOF check is important: an indirect entry beyond EOF is an
- * allocation leak even when the data itself looks otherwise valid. */
-static int mark_node_blocks(struct kilofs *fs,const struct kfs_node *node,
-                            uint8_t *expected){
+static int mark_node(struct kilofs *fs,const struct kfs_node *node){
     uint32_t used=(uint32_t)((node->size+KFS_BLOCK-1U)/KFS_BLOCK);
-    if(used>kfs_file_block_limit(fs))return -K_EIO;
     for(unsigned i=0;i<KFS_DIRECT_BLOCKS;i++)if(node->direct[i]){
-        if(i>=used)return -K_EIO;
-        int rc=mark_block(fs,expected,node->direct[i]);if(rc<0)return rc;
+        if(i>=used||mark(fs,node->direct[i])<0)return -K_EIO;
     }
     if(node->indirect){
-        int rc=mark_block(fs,expected,node->indirect);if(rc<0)return rc;
-        rc=read_pointer_table(fs,node->indirect);if(rc<0)return rc;
-        unsigned present=0;
+        if(used<=KFS_DIRECT_BLOCKS||mark(fs,node->indirect)<0)return -K_EIO;
+        int rc=kfs_cache_read(fs,node->indirect,fs->scratch);if(rc<0)return rc;
+        int found=0;
         for(unsigned i=0;i<KFS_POINTERS_PER_BLOCK;i++){
-            uint32_t block=kfs_u32(fs->scratch+i*4U);
-            if(!block)continue;
-            present=1;
-            if(KFS_DIRECT_BLOCKS+i>=used)return -K_EIO;
-            rc=mark_block(fs,expected,block);if(rc<0)return rc;
+            uint32_t b=kfs_u32(fs->scratch+4*i);if(!b)continue;
+            found=1;
+            if(KFS_DIRECT_BLOCKS+i>=used||mark(fs,b)<0)return -K_EIO;
         }
-        if(!present)return -K_EIO;
+        if(!found)return -K_EIO;
     }
     if(node->double_indirect){
-        int rc=mark_block(fs,expected,node->double_indirect);if(rc<0)return rc;
-        unsigned root_present=0;
+        if(used<=KFS_DIRECT_BLOCKS+KFS_POINTERS_PER_BLOCK||
+           mark(fs,node->double_indirect)<0)return -K_EIO;
+        int found=0;
         for(unsigned outer=0;outer<KFS_POINTERS_PER_BLOCK;outer++){
-            rc=read_pointer_table(fs,node->double_indirect);if(rc<0)return rc;
-            uint32_t level=kfs_u32(fs->scratch+outer*4U);
-            if(!level)continue;
-            root_present=1;
-            uint32_t base=KFS_DIRECT_BLOCKS+KFS_POINTERS_PER_BLOCK+
-                          outer*KFS_POINTERS_PER_BLOCK;
-            if(base>=used)return -K_EIO;
-            rc=mark_block(fs,expected,level);if(rc<0)return rc;
-            rc=read_pointer_table(fs,level);if(rc<0)return rc;
-            unsigned level_present=0;
-            for(unsigned inner=0;inner<KFS_POINTERS_PER_BLOCK;inner++){
-                uint32_t block=kfs_u32(fs->scratch+inner*4U);
-                if(!block)continue;
-                level_present=1;
-                if(base+inner>=used)return -K_EIO;
-                rc=mark_block(fs,expected,block);if(rc<0)return rc;
+            int rc=kfs_cache_read(fs,node->double_indirect,fs->scratch);if(rc<0)return rc;
+            uint32_t level=kfs_u32(fs->scratch+4*outer);if(!level)continue;
+            found=1;
+            uint32_t base=KFS_DIRECT_BLOCKS+KFS_POINTERS_PER_BLOCK+outer*KFS_POINTERS_PER_BLOCK;
+            if(base>=used||mark(fs,level)<0)return -K_EIO;
+            rc=kfs_cache_read(fs,level,fs->scratch);if(rc<0)return rc;
+            int populated=0;
+            for(unsigned i=0;i<KFS_POINTERS_PER_BLOCK;i++){
+                uint32_t b=kfs_u32(fs->scratch+4*i);if(!b)continue;
+                populated=1;
+                if(base+i>=used||mark(fs,b)<0)return -K_EIO;
             }
-            if(!level_present)return -K_EIO;
+            if(!populated)return -K_EIO;
         }
-        if(!root_present)return -K_EIO;
+        if(!found)return -K_EIO;
     }
     return 0;
 }
-
-/* Diagnostic checker. Mount replays committed journal records before this is
- * called, so a cleanly recovered image is checked in its post-transaction
- * state. This entry point is read-only; repair is deliberately narrower. */
-int kfs_fsck(struct kilofs *fs,unsigned *errors){
-    KFS_GUARD(fs);
-    if(!fs||!errors||!fs->mounted)return -K_EINVAL;
-    unsigned bad=0;uint8_t *blocks=fs->audit_blocks,*inodes=fs->audit_inodes;
-    uint8_t *seen=fs->audit_seen;
-    uint32_t refs[KFS_INODES]={0},links[KFS_INODES]={0};
-    uint32_t directory_parent[KFS_INODES]={0},inode_parent[KFS_INODES]={0};
-    uint8_t inode_kind[KFS_INODES]={0},entry_kind[KFS_INODES]={0};
-    int rc=kfs_cache_read(fs,1,blocks);if(rc<0)return rc;
-    rc=kfs_cache_read(fs,2,inodes);if(rc<0)return rc;
-    kfs_zero(seen,KFS_BLOCK);
-    for(unsigned b=0;b<fs->data_start;b++)seen[b/8]|=(uint8_t)(1U<<(b%8));
-    for(unsigned ino=1;ino<KFS_INODES;ino++){
-        int allocated=(inodes[ino/8]>>(ino%8))&1;
-        if(!allocated)continue;
-        struct kfs_node n;rc=kfs_inode_load(fs,ino,&n);
-        if(rc<0){bad++;continue;}
-        inode_kind[ino]=(uint8_t)n.kind;inode_parent[ino]=n.parent;
-        links[ino]=n.links;
-        if(n.kind==KFS_KIND_DIR&&n.size%KFS_DIRENT_BYTES)bad++;
-        rc=mark_node_blocks(fs,&n,seen);if(rc<0){bad++;continue;}
-        if(n.kind==KFS_KIND_DIR){
-            unsigned slots=(unsigned)(n.size/KFS_DIRENT_BYTES);
-            for(unsigned j=0;j<slots;j++){
-                uint32_t block;rc=kfs_data_block_get(fs,&n,j/32,0,&block);
-                if(rc<0||!block){bad++;continue;}
-                rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
-                uint8_t *p=fs->scratch+(j%32)*KFS_DIRENT_BYTES;
-                uint32_t target=kfs_u32(p);
-                if(!target){
-                    if(p[4]||p[5])bad++;
-                    continue;
-                }
-                if(target>=KFS_INODES||!(inodes[target/8]&(1U<<(target%8)))){
-                    bad++;continue;
-                }
-                if(p[4]!=KFS_KIND_FILE&&p[4]!=KFS_KIND_DIR&&p[4]!=KFS_KIND_SYMLINK)
-                    bad++;
-                if(!kfs_name_bytes_valid(p+6,p[5]))bad++;
-                if(target==KFS_ROOT||(refs[target]&&entry_kind[target]!=p[4]))bad++;
-                refs[target]++;directory_parent[target]=ino;entry_kind[target]=p[4];
-                if(p[5]==0||p[5]>KFS_NAME_MAX)bad++;
+/* Compare against a prior directory slot. The caller keeps the current
+ * name in a local buffer because the block cache uses fs->scratch. */
+static int same_name(struct kilofs *fs,struct kfs_node *dir,unsigned slot,
+                     const uint8_t *name,unsigned len) {
+    uint32_t block;
+    int rc=kfs_data_block_get(fs,dir,slot/32,0,&block);
+    if(rc<0 || !block)return rc<0?rc:-K_EIO;
+    rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
+    const uint8_t *p=fs->scratch+(slot%32)*KFS_DIRENT_BYTES;
+    if(!kfs_u32(p) || p[5]!=len)return 0;
+    for(unsigned i=0;i<len;i++)if(p[6+i]!=name[i])return 0;
+    return 1;
+}
+/* Hash slots hold directory slot + 1. If the bounded table fills, scan
+ * earlier slots to retain correctness for very large directories. */
+static int duplicate_name(struct kilofs *fs,struct kfs_node *dir,unsigned slot,
+                          const uint8_t *name,unsigned len) {
+    uint32_t hash=2166136261U;
+    for(unsigned i=0;i<len;i++)hash=(hash^name[i])*16777619U;
+    const unsigned capacity=sizeof fs->audit_names/sizeof fs->audit_names[0];
+    for(unsigned n=0;n<capacity;n++) {
+        unsigned bucket=(hash+n)%capacity,prior=fs->audit_names[bucket];
+        if(!prior){fs->audit_names[bucket]=slot+1;return 0;}
+        int rc=same_name(fs,dir,prior-1,name,len);
+        if(rc)return rc;
+    }
+    for(unsigned prior=0;prior<slot;prior++) {
+        int rc=same_name(fs,dir,prior,name,len);
+        if(rc)return rc;
+    }
+    return 0;
+}
+static int inspect(struct kilofs *fs,unsigned *errors,int *structural){
+    unsigned bad=0;*structural=0;
+    kfs_zero(fs->audit_seen,sizeof fs->audit_seen);
+    kfs_zero(fs->audit_kind,sizeof fs->audit_kind);
+    kfs_zero(fs->audit_entry_kind,sizeof fs->audit_entry_kind);
+    kfs_zero(fs->audit_refs,sizeof fs->audit_refs);
+    kfs_zero(fs->audit_links,sizeof fs->audit_links);
+    kfs_zero(fs->audit_parent,sizeof fs->audit_parent);
+    kfs_zero(fs->audit_owner,sizeof fs->audit_owner);
+    kfs_zero(fs->audit_blocks,sizeof fs->audit_blocks);
+    kfs_zero(fs->audit_inodes,sizeof fs->audit_inodes);
+    for(unsigned g=0;g<fs->groups;g++){
+        int rc=kfs_cache_read(fs,kfs_bitmap_block(g,0),fs->scratch);if(rc<0)return rc;
+        kfs_copy(fs->audit_blocks+g*(KFS_GROUP_BLOCKS/8),fs->scratch,KFS_GROUP_BLOCKS/8);
+        rc=kfs_cache_read(fs,kfs_bitmap_block(g,1),fs->scratch);if(rc<0)return rc;
+        kfs_copy(fs->audit_inodes+g*(KFS_GROUP_INODES/8),fs->scratch,KFS_GROUP_INODES/8);
+        uint32_t base=kfs_group_base(g),len=fs->dev.total_blocks-base;
+        if(len>KFS_GROUP_BLOCKS)len=KFS_GROUP_BLOCKS;
+        for(unsigned i=0;i<KFS_GROUP_META;i++)kfs_setbit(fs->audit_seen,base+i);
+        for(unsigned i=len;i<KFS_GROUP_BLOCKS;i++){
+            kfs_setbit(fs->audit_seen,base+i);
+            if(!kfs_bit(fs->audit_blocks,base+i)){bad++;*structural=1;}
+        }
+        for(unsigned i=KFS_GROUP_INODES;i<KFS_BLOCK*8U;i++)
+            if(kfs_bit(fs->scratch,i)){bad++;*structural=1;}
+    }
+    if(!kfs_bit(fs->audit_inodes,0)){bad++;*structural=1;}
+    unsigned head=0,tail=0;
+    struct kfs_node root;int rc=kfs_inode_load(fs,KFS_ROOT,&root);
+    if(rc<0||root.kind!=KFS_KIND_DIR||root.parent!=KFS_ROOT){
+        *errors=1;*structural=1;return 0;
+    }
+    fs->audit_kind[KFS_ROOT]=KFS_KIND_DIR;
+    fs->audit_links[KFS_ROOT]=root.links;
+    if(root.links!=1)bad++;
+    fs->audit_queue[tail++]=KFS_ROOT;
+    rc=mark_node(fs,&root);
+    if(rc<0){bad++;*structural=1;}
+    while(head<tail){
+        uint32_t ino=fs->audit_queue[head++];
+        struct kfs_node dir;rc=kfs_inode_load(fs,ino,&dir);
+        if(rc<0||dir.kind!=KFS_KIND_DIR){bad++;*structural=1;continue;}
+        unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES);
+        kfs_zero(fs->audit_names,sizeof fs->audit_names);
+        for(unsigned j=0;j<slots;j++){
+            uint32_t block;rc=kfs_data_block_get(fs,&dir,j/32,0,&block);
+            if(rc<0||!block){bad++;*structural=1;continue;}
+            rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
+            const uint8_t *p=fs->scratch+(j%32)*KFS_DIRENT_BYTES;
+            uint32_t target=kfs_u32(p);unsigned kind=p[4],len=p[5];
+            if(!target){if(kind||len){bad++;*structural=1;}continue;}
+            if(target>=fs->inode_count||target==KFS_ROOT||
+               kind<KFS_KIND_FILE||kind>KFS_KIND_SOCKET||!kfs_name_bytes_valid(p+6,len)){
+                bad++;*structural=1;continue;
+            }
+            uint8_t name[KFS_NAME_MAX];
+            kfs_copy(name,p+6,len);
+            rc=duplicate_name(fs,&dir,j,name,len);
+            if(rc<0)return rc;
+            if(rc){bad++;*structural=1;continue;}
+            fs->audit_refs[target]++;
+            if(fs->audit_kind[target]){
+                if(fs->audit_kind[target]!=kind||kind==KFS_KIND_DIR){bad++;*structural=1;}
+                continue;
+            }
+            struct kfs_node child;rc=kfs_inode_load(fs,target,&child);
+            if(rc<0||child.kind!=kind){bad++;*structural=1;continue;}
+            fs->audit_kind[target]=(uint8_t)kind;fs->audit_links[target]=child.links;
+            fs->audit_parent[target]=child.parent;fs->audit_owner[target]=ino;
+            rc=mark_node(fs,&child);
+            if(rc<0){bad++;*structural=1;}
+            if(kind==KFS_KIND_DIR){
+                if(child.parent!=ino||tail>=fs->inode_count){bad++;*structural=1;continue;}
+                fs->audit_queue[tail++]=target;
             }
         }
     }
-    if(inode_kind[KFS_ROOT]!=KFS_KIND_DIR||inode_parent[KFS_ROOT]!=KFS_ROOT)bad++;
-    for(unsigned ino=KFS_ROOT+1;ino<KFS_INODES;ino++){
-        if(!inode_kind[ino])continue;
-        if(!directory_parent[ino]){
-            int opened=0;
-            for(unsigned j=0;j<KFS_HANDLES;j++)
-                if(fs->handles[j].used&&fs->handles[j].ino==ino)opened=1;
+    for(uint32_t ino=2;ino<fs->inode_count;ino++){
+        if(fs->audit_kind[ino]){
+            /* A coherent directory tree determines the correct link count.
+             * Directory hard links and cycles were already rejected above. */
+            if(fs->audit_refs[ino]!=fs->audit_links[ino])bad++;
+        }else if(kfs_bit(fs->audit_inodes,ino)&&!kfs_bit(fs->pending_inodes,ino)){
+            /* An unlinked open file is live until the last close. */
+            int open=0;
+            for(unsigned h=0;h<KFS_HANDLES;h++)
+                if(fs->handles[h].used&&fs->handles[h].ino==ino){open=1;break;}
             struct kfs_node n;
-            if(!opened||kfs_inode_load(fs,ino,&n)<0||n.links!=0)bad++;
-            continue;
+            rc=kfs_inode_load(fs,ino,&n);
+            if(rc<0 || mark_node(fs,&n)<0){
+                bad++;*structural=1;
+            }else if(open){
+                if(n.links){bad++;*structural=1;}
+            }else if(n.kind!=KFS_KIND_DIR){
+                /* Preserve orphaned files, symlinks and special nodes.
+                 * Repair can attach them under lost+found. */
+                fs->audit_entry_kind[ino]=(uint8_t)n.kind;
+                bad++;
+            }else {
+                /* A disconnected directory may contain a second tree.
+                 * Do not guess how to splice it into the root. */
+                bad++;*structural=1;
+            }
         }
-        if(refs[ino]!=links[ino]||entry_kind[ino]!=inode_kind[ino])bad++;
-        if(inode_kind[ino]==KFS_KIND_DIR&&
-           (refs[ino]!=1||directory_parent[ino]!=inode_parent[ino]))bad++;
-        unsigned parent=ino;
-        for(unsigned hops=0;parent>KFS_ROOT&&hops<KFS_INODES;hops++)
-            parent=directory_parent[parent];
-        if(parent!=KFS_ROOT)bad++;
     }
-    if(!(inodes[KFS_ROOT/8]&(1U<<(KFS_ROOT%8))))bad++;
-    for(unsigned b=0;b<fs->dev.total_blocks;b++){
-        int actual=(blocks[b/8]>>(b%8))&1;
-        int expected=(seen[b/8]>>(b%8))&1;
-        if(actual!=expected)bad++;
+    for(uint32_t ino=1;ino<fs->inode_count;ino++)
+        if(fs->audit_kind[ino]&&!kfs_bit(fs->audit_inodes,ino))bad++;
+    for(uint32_t b=0;b<fs->dev.total_blocks;b++){
+        int actual=kfs_bit(fs->audit_blocks,b),expected=kfs_bit(fs->audit_seen,b);
+        if(actual&&!expected&&kfs_bit(fs->pending_blocks,b))continue;
+        if(actual!=expected){bad++;if(actual)*structural=1;}
     }
-    for(unsigned b=fs->dev.total_blocks;b<KFS_MAX_BLOCKS;b++)
-        if((blocks[b/8]>>(b%8))&1)bad++;
-    for(unsigned ino=KFS_INODES;ino<KFS_BLOCK*8U;ino++)
-        if((inodes[ino/8]>>(ino%8))&1)bad++;
     *errors=bad;return 0;
 }
-
-/* Repair only restores allocation bits proven by the reachable tree. Extra
- * bits, malformed pointers, duplicate blocks and orphan inodes are refused;
- * repair never guesses how to destroy potentially live data. */
+int kfs_fsck_assess(struct kilofs *fs,unsigned *errors,int *structural){
+    KFS_GUARD(fs);
+    if(!fs||!errors||!structural||!fs->mounted)return -K_EINVAL;
+    return inspect(fs,errors,structural);
+}
+int kfs_fsck(struct kilofs *fs,unsigned *errors){
+    int structural;
+    return kfs_fsck_assess(fs,errors,&structural);
+}
+/* Use decimal inode numbers for recovery names without depending on libc. */
+static void recovery_name(uint32_t ino,char name[32]){
+    static const char prefix[]="lost+found/inode-";
+    unsigned n=0;while(prefix[n]){name[n]=prefix[n];n++;}
+    char digits[10];unsigned count=0;
+    do{digits[count++]=(char)('0'+ino%10);ino/=10;}while(ino);
+    while(count)name[n++]=digits[--count];
+    name[n]=0;
+}
+static int recover_orphans(struct kilofs *fs){
+    int needed=0;
+    for(uint32_t ino=2;ino<fs->inode_count;ino++)
+        if(fs->audit_entry_kind[ino]){needed=1;break;}
+    if(!needed)return 0;
+    uint32_t parent;struct kfs_node dir;
+    int rc=kfs_path(fs,"lost+found",&parent);
+    if(rc==-K_ENOENT){
+        rc=kfs_mkdir(fs,"lost+found",0700);if(rc<0)return rc;
+        rc=kfs_path(fs,"lost+found",&parent);
+    }
+    if(rc<0)return rc;
+    rc=kfs_inode_load(fs,parent,&dir);
+    if(rc<0 || dir.kind!=KFS_KIND_DIR)return -K_EIO;
+    for(uint32_t ino=2;ino<fs->inode_count;ino++){
+        if(!fs->audit_entry_kind[ino])continue;
+        char path[32];recovery_name(ino,path);
+        const char *name=path+sizeof("lost+found/")-1;
+        uint32_t existing;
+        rc=kfs_dir_find(fs,parent,name,&existing,NULL);
+        if(rc==0)return -K_EEXIST;
+        if(rc!=-K_ENOENT)return rc;
+        struct kfs_node node;
+        rc=kfs_inode_load(fs,ino,&node);if(rc<0)return rc;
+        struct kfs_node original=node;
+        node.parent=parent;node.links=1;node.times.change=file_now();
+        rc=kfs_inode_save(fs,ino,&node);if(rc<0)return rc;
+        rc=kfs_dir_add(fs,parent,name,ino,(uint8_t)node.kind);
+        if(rc<0){(void)kfs_inode_save(fs,ino,&original);return rc;}
+    }
+    return 0;
+}
+/* Repair missing allocation bits and link counts proven by a coherent
+ * tree. Preserve recoverable orphan non-directories in lost+found.
+ * Duplicate pointers and malformed directories require manual recovery. */
 int kfs_fsck_repair(struct kilofs *fs,unsigned *errors){
     KFS_GUARD(fs);
     if(!fs||!errors||!fs->mounted)return -K_EINVAL;
-    *errors=0;
     if(fs->readonly)return -K_EROFS;
-    for(unsigned i=0;i<KFS_HANDLES;i++)if(fs->handles[i].used)return -K_EBUSY;
-    int rc=kfs_cache_flush(fs);if(rc<0)return rc;
-    uint8_t *actual_blocks=fs->audit_blocks,*actual_inodes=fs->audit_inodes;
-    uint8_t *expected_blocks=fs->audit_seen;
-    uint8_t reachable[KFS_INODES]={0},kind[KFS_INODES]={0};
-    uint32_t refs[KFS_INODES]={0},links[KFS_INODES]={0},parents[KFS_INODES]={0};
-    uint32_t queue[KFS_INODES];unsigned head=0,tail=0;
-    uint8_t dir_block[KFS_BLOCK];
-    rc=kfs_cache_read(fs,1,actual_blocks);if(rc<0)return rc;
-    rc=kfs_cache_read(fs,2,actual_inodes);if(rc<0)return rc;
-    kfs_zero(expected_blocks,KFS_BLOCK);
-    for(unsigned b=0;b<fs->data_start;b++)expected_blocks[b/8]|=(uint8_t)(1U<<(b%8));
-    struct kfs_node root;
-    rc=kfs_inode_load(fs,KFS_ROOT,&root);
-    if(rc<0||root.kind!=KFS_KIND_DIR||root.parent!=KFS_ROOT){*errors=1;return -K_EIO;}
-    reachable[KFS_ROOT]=1;kind[KFS_ROOT]=KFS_KIND_DIR;
-    links[KFS_ROOT]=root.links;queue[tail++]=KFS_ROOT;
-    rc=mark_node_blocks(fs,&root,expected_blocks);
-    if(rc<0){*errors=1;return rc;}
-    while(head<tail){
-        uint32_t dir_ino=queue[head++];struct kfs_node dir;
-        rc=kfs_inode_load(fs,dir_ino,&dir);
-        if(rc<0||dir.kind!=KFS_KIND_DIR||dir.size%KFS_DIRENT_BYTES){*errors=1;return -K_EIO;}
-        unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES);
-        for(unsigned slot=0;slot<slots;slot++){
-            uint32_t block;rc=kfs_data_block_get(fs,&dir,slot/32,0,&block);
-            if(rc<0||!block){*errors=1;return -K_EIO;}
-            rc=kfs_cache_read(fs,block,dir_block);if(rc<0)return rc;
-            const uint8_t *p=dir_block+(slot%32)*KFS_DIRENT_BYTES;
-            uint32_t target=kfs_u32(p);if(!target)continue;
-            unsigned name_len=p[5];uint8_t entry_kind=p[4];
-            if(target>=KFS_INODES||target==KFS_ROOT||!name_len||name_len>KFS_NAME_MAX||
-               (entry_kind!=KFS_KIND_FILE&&entry_kind!=KFS_KIND_DIR&&entry_kind!=KFS_KIND_SYMLINK)||
-               !kfs_name_bytes_valid(p+6,name_len)){
-                *errors=1;return -K_EIO;
-            }
-            struct kfs_node child;rc=kfs_inode_load(fs,target,&child);
-            if(rc<0||child.kind!=entry_kind){*errors=1;return -K_EIO;}
-            if(!reachable[target]){
-                reachable[target]=1;kind[target]=(uint8_t)child.kind;links[target]=child.links;
-                parents[target]=dir_ino;
-                if(tail>=KFS_INODES){*errors=1;return -K_EIO;}
-                if(child.kind==KFS_KIND_DIR){
-                    if(child.parent!=dir_ino){*errors=1;return -K_EIO;}
-                    queue[tail++]=target;
-                }
-                rc=mark_node_blocks(fs,&child,expected_blocks);
-                if(rc<0){*errors=1;return rc;}
-            }else if(child.kind==KFS_KIND_DIR){
-                *errors=1;return -K_EIO;
-            }
-            refs[target]++;
-        }
+    for(unsigned h=0;h<KFS_HANDLES;h++)if(fs->handles[h].used)return -K_EBUSY;
+    int rc=kfs_sync(fs);if(rc<0)return rc;
+    int structural=0;rc=inspect(fs,errors,&structural);if(rc<0)return rc;
+    if(structural)return -K_EIO;
+    if(!*errors)return 0;
+    if(fs->audit_links[KFS_ROOT]!=1){
+        struct kfs_node root;
+        rc=kfs_inode_load(fs,KFS_ROOT,&root);if(rc<0)return rc;
+        root.links=1;
+        rc=kfs_inode_save(fs,KFS_ROOT,&root);if(rc<0)return rc;
     }
-    int changed=0;
-    for(unsigned ino=1;ino<KFS_INODES;ino++){
-        int actual=(actual_inodes[ino/8]>>(ino%8))&1;
-        if(reachable[ino]){
-            if(ino!=KFS_ROOT&&(refs[ino]!=links[ino]||
-               (kind[ino]==KFS_KIND_DIR&&parents[ino]==0))){*errors=1;return -K_EIO;}
-            if(!actual){actual_inodes[ino/8]|=(uint8_t)(1U<<(ino%8));changed=1;}
-        }else if(actual){*errors=1;return -K_EIO;}
+    for(uint32_t ino=2;ino<fs->inode_count;ino++){
+        if(!fs->audit_kind[ino] || fs->audit_refs[ino]==fs->audit_links[ino])continue;
+        struct kfs_node node;
+        rc=kfs_inode_load(fs,ino,&node);if(rc<0)return rc;
+        node.links=fs->audit_refs[ino];
+        rc=kfs_inode_save(fs,ino,&node);if(rc<0)return rc;
     }
-    for(unsigned ino=KFS_INODES;ino<KFS_BLOCK*8U;ino++)
-        if((actual_inodes[ino/8]>>(ino%8))&1){*errors=1;return -K_EIO;}
-    for(unsigned b=0;b<fs->dev.total_blocks;b++){
-        int actual=(actual_blocks[b/8]>>(b%8))&1;
-        int expected=(expected_blocks[b/8]>>(b%8))&1;
-        if(actual&&!expected){*errors=1;return -K_EIO;}
-        if(expected&&!actual){actual_blocks[b/8]|=(uint8_t)(1U<<(b%8));changed=1;}
+    for(unsigned g=0;g<fs->groups;g++){
+        uint32_t base=kfs_group_base(g);
+        kfs_zero(fs->scratch,KFS_BLOCK);
+        kfs_copy(fs->scratch,fs->audit_seen+g*(KFS_GROUP_BLOCKS/8),KFS_GROUP_BLOCKS/8);
+        rc=kfs_cache_write(fs,kfs_bitmap_block(g,0),fs->scratch);if(rc<0)return rc;
+        kfs_zero(fs->scratch,KFS_BLOCK);
+        kfs_copy(fs->scratch,fs->audit_inodes+g*(KFS_GROUP_INODES/8),KFS_GROUP_INODES/8);
+        for(unsigned i=0;i<KFS_GROUP_INODES;i++)
+            if(fs->audit_kind[g*KFS_GROUP_INODES+i] ||
+               fs->audit_entry_kind[g*KFS_GROUP_INODES+i])kfs_setbit(fs->scratch,i);
+        (void)base;
+        rc=kfs_cache_write(fs,kfs_bitmap_block(g,1),fs->scratch);if(rc<0)return rc;
     }
-    for(unsigned b=fs->dev.total_blocks;b<KFS_MAX_BLOCKS;b++)
-        if((actual_blocks[b/8]>>(b%8))&1){*errors=1;return -K_EIO;}
-    if(changed){
-        rc=kfs_cache_write(fs,1,actual_blocks);if(rc<0)return rc;
-        rc=kfs_cache_write(fs,2,actual_inodes);if(rc<0)return rc;
-        rc=kfs_sync(fs);if(rc<0)return rc;
-    }
+    rc=kfs_sync(fs);if(rc<0)return rc;
+    rc=recover_orphans(fs);if(rc<0)return rc;
+    rc=kfs_sync(fs);if(rc<0)return rc;
     return kfs_fsck(fs,errors);
 }

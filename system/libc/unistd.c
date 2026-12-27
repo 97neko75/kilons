@@ -1,6 +1,7 @@
 #include "syscall_internal.h"
 #include <stdarg.h>
 #include "unistd.h"
+#include "bits/posix_io.h"
 long k_syscall3(long nr,long a,long b,long c) {
     register long ax __asm__("rax")=nr;
     register long di __asm__("rdi")=a;
@@ -26,10 +27,11 @@ long k_syscall6(long nr,long a,long b,long c,long d,long e,long f) {
     return ax;
 }
 int errno;
-static long posix_result(long value) {
+long k_posix_result(long value) {
     if(value<0 && value>=-4095) {errno=(int)-value;return -1;}
     return value;
 }
+#define posix_result k_posix_result
 long write(int fd,const void *buf,size_t n) {return posix_result(k_syscall3(1,fd,(long)buf,(long)n));}
 long read(int fd,void *buf,size_t n) {return posix_result(k_syscall3(0,fd,(long)buf,(long)n));}
 int open(const char *path,int flags,...) {
@@ -118,6 +120,7 @@ int lockf(int fd,int action,off_t length) {
         return -1;
     }
 }
+void sync(void){(void)k_syscall3(162,0,0,0);}
 int fdatasync(int fd){return fsync(fd);}
 int fsync(int fd){return (int)posix_result(k_syscall3(74,fd,0,0));}
 int isatty(int fd){
@@ -166,6 +169,10 @@ int fchmodat(int dirfd,const char *path,mode_t mode,int flags) {
 }
 int fchmod(int fd,mode_t mode) {return (int)posix_result(k_syscall3(91,fd,mode,0));}
 int access(const char *path,int mode) {return faccessat(AT_FDCWD,path,mode,0);}
+int mkfifoat(int fd,const char *path,mode_t mode) {
+    return (int)posix_result(k_syscall3(KILONS_SYS_MKFIFOAT,fd,(long)path,mode));
+}
+int mkfifo(const char *path,mode_t mode) {return mkfifoat(AT_FDCWD,path,mode);}
 int mkdirat(int fd,const char *path,mode_t mode) {return (int)posix_result(k_syscall3(258,fd,(long)path,mode));}
 int unlinkat(int fd,const char *path,int flags) {return (int)posix_result(k_syscall3(263,fd,(long)path,flags));}
 int fchdir(int fd) {return (int)posix_result(k_syscall3(81,fd,0,0));}
@@ -222,7 +229,6 @@ char *getcwd(char *buffer,size_t length) {
     return posix_result(k_syscall3(79,(long)buffer,(long)length,0))<0?0:buffer;
 }
 void *mmap(void *addr,size_t length,int prot,int flags,int fd,long offset) {
-    if(flags!=(MAP_PRIVATE|MAP_ANONYMOUS) || fd!=-1 || offset!=0){errno=22;return (void *)-1;}
     return (void *)posix_result(k_syscall6(9,(long)addr,(long)length,prot,flags,fd,offset));
 }
 int munmap(void *addr,size_t length) {return (int)posix_result(k_syscall3(11,(long)addr,(long)length,0));}
@@ -241,4 +247,14 @@ int waitpid(int pid,int *status,int options) {
     }
     /* The kernel blocks this user task until the child exits. */
     return (int)posix_result(k_syscall3(61,pid,(long)status,options));
+}
+
+#include <sys/statvfs.h>
+#include <stddef.h>
+_Static_assert(sizeof(struct statvfs)==11*sizeof(unsigned long),"statvfs ABI");
+int statvfs(const char *restrict path,struct statvfs *restrict out) {
+    return (int)posix_result(k_syscall3(137,(long)path,(long)out,0));
+}
+int fstatvfs(int fd,struct statvfs *out) {
+    return (int)posix_result(k_syscall3(138,fd,(long)out,0));
 }

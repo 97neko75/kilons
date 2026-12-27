@@ -16,10 +16,12 @@
 #define K_ENOTDIR 20
 #define K_EISDIR 21
 #define K_EINVAL 22
+#define K_ENOTTY 25
 #define K_ENFILE 23
 #define K_ENOSPC 28
 #define K_ESPIPE 29
 #define K_EROFS 30
+#define K_ERANGE 34
 #define K_ENAMETOOLONG 36
 #define K_ENOTEMPTY 39
 #define K_ELOOP 40

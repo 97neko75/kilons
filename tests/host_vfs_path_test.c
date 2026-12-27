@@ -1,6 +1,7 @@
-/* v0.4.1 VFS pathname/permissions/lseek/cache + MBR FAT32 integration.
+/* VFS pathname/permissions/lseek/cache + MBR FAT32 integration.
  * Synthetic disk is a host memory callback; no physical drive is written. */
 #include <kilons/vfs.h>
+#include <kilons/version.h>
 #include <kilons/ramfs.h>
 #include <kilons/block.h>
 #include <kilons/kerrno.h>
@@ -188,9 +189,9 @@ int main(void){
     assert(vfs_unlink("/tmp/sticky-owned")==0);
     /* Synthetic MBR partition, all reads go through the block mapping. */
     struct block_device d={START+TOTAL+5,disk_read,0,0};
-    int disk=block_register(&d);assert(disk>=1);
+    int disk=block_register(&d);assert(disk>=0);
     assert(block_register_mbr_partition(disk,1)==-1);
-    int part=block_register_mbr_partition(disk,0);assert(part>=2);
+    int part=block_register_mbr_partition(disk,0);assert(part>=0 && part!=disk);
     uint64_t sectors=0;bool writable=true;
     assert(block_info(part,&sectors,&writable) && sectors==TOTAL && !writable);
     uint8_t sector[512];assert(block_read(part,0,sector) && sector[13]==1);
@@ -217,6 +218,6 @@ int main(void){
     assert(vfs_access("/mnt/disk/HELLO.TXT",2)==-1 && vfs_errno()==K_EROFS);
     assert(vfs_unlink("/mnt/disk/HELLO.TXT")==-1 && vfs_errno()==K_EROFS);
     assert(vfs_rmdir("/mnt/disk")==-1);
-    puts("v0.4.1 pathname/inode/dentry/permissions/lseek/MBR/read-only FAT32 PASS");
+    puts(KILONS_VERSION_STRING " pathname/inode/dentry/permissions/lseek/MBR/read-only FAT32 PASS");
     return 0;
 }

@@ -5,8 +5,10 @@
 #include <kilons/console.h>
 #include <kilons/interrupt.h>
 #include <kilons/keyboard.h>
+#include <kilons/input.h>
 #include <kilons/ring3.h>
 #include <kilons/irq_guard.h>
+#include <kilons/vm.h>
 
 /*2026\11\9彩蛋！这是开发者的话！
  * 这个操作系统。。。。。。
@@ -38,7 +40,10 @@ int interrupt_dispatch(const struct frame *f) {
     if (n < 32) {
         if ((f->cs & 3U)==3U) {
             uint64_t address=0;
-            if(n==14) __asm__ volatile("mov %%cr2,%0":"=r"(address));
+            if(n==14) {
+                __asm__ volatile("mov %%cr2,%0":"=r"(address));
+                if(vm_handle_cow_fault(address,f->error))return 0;
+            }
             (void)ring3_preempt(f->regs,f->rip,f->cs,f->flags,f->rsp,f->ss);
             ring3_on_fault(n,f->error,f->rip,address);
             return 1; /* abandon faulting user frame, restore kernel launcher */
@@ -57,10 +62,12 @@ int interrupt_dispatch(const struct frame *f) {
         if(pit_polled_periods) --pit_polled_periods;
         else ++ticks;
         if (ticks/5!=old_ticks/5) keyboard_service(); /* Recover buffered input after a missed IRQ1. */
+        input_set_ticks(ticks);
+        ring3_account_tick((f->cs&3U)!=3U);
         /* Time slice: 5 PIT ticks = ~50ms. Never preempt a CPL0 handler. */
         if ((f->cs&3U)==3U && ticks/5!=old_ticks/5)
             switch_user=ring3_preempt(f->regs,f->rip,f->cs,f->flags,f->rsp,f->ss);
-    } else if (n == 33) keyboard_service();
+    } else if (n == 33 || n == 44) keyboard_service();
     /* IRQ 32..47: slave must be acknowledged before master. */
     if (n >= 40 && n < 48) outb(0xa0, 0x20);
     if (n >= 32 && n < 48) outb(0x20, 0x20);
@@ -144,7 +151,8 @@ void interrupt_init(void) {
     console_write("kilons: i8042: ");
     console_write(keyboard_error ? keyboard_error : "port 1 ready (translated set 2)");
     console_write("\n");
-    outb(0x21,keyboard_error ? 0xfe : 0xfc);
+    outb(0x21,keyboard_error ? 0xfe : (keyboard_mouse_ready()?0xf8:0xfc));
+    if(keyboard_mouse_ready())outb(0xa1,0xef);
     /* PIT channel 0, mode 2, approximately 100 Hz. Its counter reloads once
      * per IRQ period, which lets the idle poll detect missed timer delivery. */
     uint16_t divisor=PIT_DIVISOR;

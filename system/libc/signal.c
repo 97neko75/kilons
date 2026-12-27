@@ -50,3 +50,12 @@ int sigpending(sigset_t *set) { return result(k_syscall3(127,(long)set,0,0)); }
 int sigsuspend(const sigset_t *set) { return result(k_syscall3(130,(long)set,0,0)); }
 int pause(void) { return result(k_syscall3(34,0,0,0)); }
 int raise(int sig) { return kill(getpid(),sig); }
+
+int sigwait(const sigset_t *restrict set,int *restrict sig)
+{
+    if(!sig)return EINVAL;
+    long rc=k_syscall3(128,(long)set,0,0);
+    if(rc<0)return (int)-rc;
+    *sig=(int)rc;
+    return 0;
+}

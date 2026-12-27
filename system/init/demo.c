@@ -2,7 +2,7 @@
 static const char hello[]="Ring 3 ELF64: user libc write() works\n";
 static const char content[]="kilons user process file I/O\n";
 static char buffer[sizeof(content)];
-void _start(void) {
+int main(void) {
     if(write(1,hello,sizeof(hello)-1)!=(long)sizeof(hello)-1) _exit(1);
     if(getpid()<2 || getppid()<1) _exit(2);
     /* A second process may now execute at the same user virtual addresses.

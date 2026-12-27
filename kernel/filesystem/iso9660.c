@@ -6,7 +6,7 @@
 /* QEMU's -cdrom normally exposes an IDE ATAPI device on secondary master.
  * Probe both channels and both devices, using bounded polling, no DMA/IRQ. */
 #define BLOCK 2048U
-#define HANDLES 8
+#define HANDLES 64
 static uint8_t block[BLOCK];
 static uint16_t port;
 static uint8_t drive;

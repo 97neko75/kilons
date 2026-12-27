@@ -2,7 +2,7 @@
 /* Independent image instances intentionally use identical virtual addresses.
  * Each child must retain private writable data through repeated context switches. */
 static volatile unsigned long marker;
-void _start(void) {
+int main(void) {
     unsigned long own=(unsigned long)getpid();
     if(own<2 || getppid()<1)_exit(51);
     marker=own^0x4b494c4fUL;

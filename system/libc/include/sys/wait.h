@@ -1,3 +1,6 @@
+#ifdef __cplusplus
+extern "C" {
+#endif
 #ifndef KILONS_SYS_WAIT_H
 #define KILONS_SYS_WAIT_H
 #include "../signal.h"
@@ -18,4 +21,8 @@ int waitid(idtype_t,id_t,siginfo_t *,int);
 #define WTERMSIG(s) ((s)&127)
 int wait(int *);
 int waitpid(int,int *,int);
+#endif
+
+#ifdef __cplusplus
+}
 #endif

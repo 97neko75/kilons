@@ -1,8 +1,8 @@
 #include "../libc/unistd.h"
-/* Eager fork copy: the child's data and register state are independent, but
+/* Private fork memory: the child's data and register state are independent, but
  * inherited file descriptors share an open description and its offset. */
 static volatile unsigned marker;
-void _start(void) {
+int main(void) {
     marker=0x12345678u;
     int fd=open("/tmp/fork-shared",O_CREAT|O_RDWR,0644);
     if(fd<3 || write(fd,"AB",2)!=2 || lseek(fd,0,SEEK_SET)!=0)_exit(71);
@@ -20,7 +20,7 @@ void _start(void) {
        read(fd,&c,1)!=1 || c!='B')_exit(74);
     (void)close(fd);
     if(unlink("/tmp/fork-shared")!=0)_exit(75);
-    static const char ok[]="forkprobe: eager copy + inherited open-file offset PASS\n";
+    static const char ok[]="forkprobe: private memory + inherited open-file offset PASS\n";
     (void)write(1,ok,sizeof(ok)-1);
     _exit(0);
 }

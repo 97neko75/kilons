@@ -1,3 +1,6 @@
+#ifdef __cplusplus
+extern "C" {
+#endif
 #ifndef KILONS_SYS_STAT_H
 #define KILONS_SYS_STAT_H
 #ifndef _STRUCT_TIMESPEC
@@ -39,6 +42,8 @@ unsigned umask(unsigned);
 int fchmod(int,unsigned);
 int fchmodat(int,const char *,unsigned,int);
 int mkdirat(int,const char *,unsigned);
+int mkfifo(const char *,unsigned);
+int mkfifoat(int,const char *,unsigned);
 #define S_IRUSR 0400
 #define S_IWUSR 0200
 #define S_IXUSR 0100
@@ -53,4 +58,8 @@ int mkdirat(int,const char *,unsigned);
 #define S_IRWXO 0007
 int chmod(const char *,unsigned);
 int mkdir(const char *,unsigned);
+#endif
+
+#ifdef __cplusplus
+}
 #endif

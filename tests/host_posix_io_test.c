@@ -1,3 +1,4 @@
+#include <kilons/process.h>
 /* Hosted syscall/descriptor regression. User-pointer validation is mocked;
  * QEMU must separately validate real page-table user access. */
 #include <kilons/posix.h>
@@ -23,9 +24,6 @@ void console_clear(void) {}
 int keyboard_available(void){return 0;}
 char keyboard_poll(void) {return 0;}
 int ring3_wait_status(uint32_t parent,int child,int *status) {(void)parent;(void)child;(void)status;return -10;}
-uint32_t process_parent_of(uint32_t pid) {return pid==2?1:0;}
-unsigned process_live_count(void) {return 2;}
-unsigned process_zombie_count(void) {return 0;}
 uint32_t memory_free_pages(void) {return 1000;}
 static long call(long nr,long a,long b,long c) {
     return posix_dispatch((uint64_t)nr,(uint64_t)a,(uint64_t)b,(uint64_t)c);
@@ -250,6 +248,9 @@ static void relative_io_test(void) {
     assert(call(3,18,0,0)==-9 && call(3,pf[0],0,0)==-9 && call(3,pf[1],0,0)==-9);
 }
 int main(void) {
+    assert(process_create_child(1,0) && process_start(1));
+    process_set_reaper(1);
+    assert(process_create_child(2,1));
     ramfs_init();vfs_init();
     posix_task_begin(1);
     assert(call(105,0,0,0)==-1 && call(106,0,0,0)==-1);

@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stdio.h>
 /* Run from an isolated process: waitpid(-1) only observes this test's children. */
 static int start(char *name){
     int pid=fork();
@@ -17,9 +18,12 @@ static int start(char *name){
     }
     return pid;
 }
+static int last_child_status=-1;
 static int collect(int pid,int signal){
     int status;
+    last_child_status=-1;
     if(pid<1 || waitpid(pid,&status,0)!=pid)return 0;
+    last_child_status=status;
     return signal?(WIFSIGNALED(status) && WTERMSIG(status)==signal):
                   (WIFEXITED(status) && WEXITSTATUS(status)==0);
 }
@@ -335,8 +339,8 @@ int main(int argc,char **argv){
     int signals[]={0,0,0,0,0,SIGSEGV,SIGILL,SIGFPE};
     for(unsigned i=0;!stress_only && i<(integration_only?5:sizeof images/sizeof images[0]);i++){
         if(!collect(start(images[i]),signals[i])){
-            size_t n=0;while(images[i][n])n++;
-            write(2,"failed: ",8);write(2,images[i],n);write(2,"\n",1);return 1;
+            dprintf(2,"failed: %s (wait status %d)\n",images[i],last_child_status);
+            return 1;
         }
     }
     for(unsigned i=0;!integration_only && i<20;i++){

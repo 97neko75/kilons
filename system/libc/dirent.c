@@ -1,7 +1,7 @@
 #include "dirent.h"
 #include "unistd.h"
 struct directory_stream {int used,fd;struct dirent entry;};
-static DIR streams[4];
+static DIR streams[24];
 DIR *fdopendir(int fd) {
     struct stat st;
     if(fstat(fd,&st)<0)return 0;

@@ -74,7 +74,7 @@ int main(void){
     assert(kfs_unlink(&fs,"link")==0);
     /* Fill remaining inode namespace, checking ENOSPC and no corruption. */
     char name[32];unsigned created=0;
-    for(int i=0;i<200;i++){
+    for(int i=0;i<300;i++){
         snprintf(name,sizeof(name),"f%03d",i);
         int h=kfs_open(&fs,name,KFS_WRITE,1,0644);
         if(h<0){assert(h==-K_ENOSPC);break;}
@@ -84,8 +84,8 @@ int main(void){
     assert(kfs_sync(&fs)==0);
     assert(kfs_fsck(&fs,&errors)==0&&errors==0);
     /* Lose one root directory entry while keeping both allocation maps intact. */
-    unsigned root_data=media[3][128+32]; /* small fixture, first direct block <256 */
-    assert(root_data>=7);
+    unsigned root_data=media[4][128+32]; /* small fixture, first direct block <256 */
+    assert(root_data>=KFS_DATA_START);
     uint8_t saved[4];memcpy(saved,media[root_data],sizeof saved);
     memset(media[root_data],0,sizeof saved);
     assert(kfs_mount(&fs,dev,1)==0);
@@ -93,8 +93,8 @@ int main(void){
     memcpy(media[root_data],saved,sizeof saved);
     /* A data pointer into the block bitmap must be rejected on open. */
     unsigned ino=saved[0];
-    assert(ino>1 && ino<128);
-    uint8_t *direct=media[3+ino/32]+(ino%32)*128+32;
+    assert(ino>1 && ino<KFS_GROUP_INODES);
+    uint8_t *direct=media[(ino/KFS_GROUP_INODES)*KFS_GROUP_BLOCKS+4+(ino%KFS_GROUP_INODES)/32]+(ino%32)*128+32;
     direct[0]=1;
     assert(kfs_mount(&fs,dev,1)==0);
     assert(kfs_open(&fs,"f000",KFS_READ,0,0)==-K_EIO);
@@ -103,7 +103,7 @@ int main(void){
     assert(kfs_mount(&fs,dev,1)==0);
     assert(kfs_fsck(&fs,&errors)==0 && errors==0);
     /* Corruption injection: mark live root inode unallocated. */
-    media[2][0]&=(uint8_t)~2U;
+    media[3][0]&=(uint8_t)~2U;
     assert(kfs_mount(&fs,dev,1)==0);
     assert(kfs_fsck(&fs,&errors)==0&&errors>0);
     puts("host_kilofs_test: PASS");return 0;

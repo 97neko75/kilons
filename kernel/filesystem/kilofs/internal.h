@@ -4,11 +4,20 @@
 #include <kilons/kerrno.h>
 #include <kilons/irq_guard.h>
 #define KFS_MAGIC 0x3153464bU /* 'KFS1' little endian */
-#define KFS_JOURNAL_MAGIC 0x314c4e4aU /* 'JNL1' little endian */
-#define KFS_JOURNAL_VERSION 2U
 #define KFS_ROOT 1U
 #define KFS_INODE_BYTES 128U
 #define KFS_DIRENT_BYTES 128U
+static inline uint32_t kfs_group_base(unsigned group){return group*KFS_GROUP_BLOCKS;}
+static inline int kfs_data_valid(const struct kilofs *fs,uint32_t block){
+    return fs && block<fs->dev.total_blocks && block%KFS_GROUP_BLOCKS>=KFS_GROUP_META;
+}
+static inline uint32_t kfs_inode_block(uint32_t ino){
+    return kfs_group_base(ino/KFS_GROUP_INODES)+4U+(ino%KFS_GROUP_INODES)/32U;
+}
+static inline uint32_t kfs_inode_offset(uint32_t ino){return (ino%32U)*128U;}
+static inline uint32_t kfs_bitmap_block(unsigned group,int inode){
+    return kfs_group_base(group)+(inode?3U:2U);
+}
 static inline uint32_t kfs_file_block_limit(const struct kilofs *fs){
     if(!fs||fs->dev.total_blocks<=fs->data_start)return 0;
     uint32_t available=fs->dev.total_blocks-fs->data_start;
@@ -56,13 +65,20 @@ static inline void kfs_guard_leave(struct kfs_guard *guard){
         kfs_guard_enter(fs)
 int kfs_cache_read(struct kilofs *,uint32_t,uint8_t *);
 int kfs_cache_write(struct kilofs *,uint32_t,const uint8_t *);
+int kfs_cache_write_rank(struct kilofs *,uint32_t,const uint8_t *,unsigned);
 int kfs_cache_flush(struct kilofs *);
-int kfs_journal_recover(struct kilofs *);
+int kfs_release_pending(struct kilofs *);
+int kfs_write_home(struct kilofs *,uint32_t,const uint8_t *);
+static inline int kfs_bit(const uint8_t *p,uint32_t n){return (p[n/8]>>(n%8))&1;}
+static inline void kfs_setbit(uint8_t *p,uint32_t n){p[n/8]|=(uint8_t)(1U<<(n%8));}
+static inline void kfs_clearbit(uint8_t *p,uint32_t n){p[n/8]&=(uint8_t)~(1U<<(n%8));}
 int kfs_inode_load(struct kilofs *,uint32_t,struct kfs_node *);
 int kfs_inode_save(struct kilofs *,uint32_t,const struct kfs_node *);
 int kfs_inode_allocate(struct kilofs *,uint32_t *);
+int kfs_inode_allocate_near(struct kilofs *,uint32_t,uint32_t *);
 int kfs_inode_free(struct kilofs *,uint32_t);
 int kfs_block_allocate(struct kilofs *,uint32_t *);
+int kfs_block_allocate_near(struct kilofs *,uint32_t,uint32_t *);
 int kfs_block_free(struct kilofs *,uint32_t);
 int kfs_dir_find(struct kilofs *,uint32_t,const char *,uint32_t *,uint8_t *);
 int kfs_dir_add(struct kilofs *,uint32_t,const char *,uint32_t,uint8_t);

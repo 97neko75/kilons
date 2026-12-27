@@ -5,7 +5,7 @@
 /* FAT32 volume driver: read-only, bounded chain walks, DOS 8.3 names.
  * This deliberately does NOT pretend to implement LFN, FAT writes, or ext4. */
 #define SECTOR 512U
-#define HANDLES 12U
+#define HANDLES 64U
 #define MAX_WALK 700000U
 struct fat_volume {
     int device,ready;

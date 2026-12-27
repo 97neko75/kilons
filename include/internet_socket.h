@@ -1,0 +1,12 @@
+#ifndef KILONS_INTERNET_SOCKET_H
+#define KILONS_INTERNET_SOCKET_H
+#define AF_INET 2
+#define PF_INET AF_INET
+#define SOCK_DGRAM 2
+#define IPPROTO_IP 0
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+#define INADDR_ANY 0U
+#define INADDR_LOOPBACK 0x7f000001U
+#define INADDR_BROADCAST 0xffffffffU
+#endif

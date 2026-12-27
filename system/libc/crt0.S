@@ -9,6 +9,6 @@ _start:
     and $-16,%rsp
     call main
     mov %eax,%edi
-    call _exit
+    call exit
 .size _start,.-_start
 .section .note.GNU-stack,"",@progbits

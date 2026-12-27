@@ -28,6 +28,10 @@ int main(void){
         assert(kfs_write(&fs,fd,block,sizeof block)==(int)sizeof block);
     assert(kfs_seek(&fs,fd,(uint64_t)(KFS_DIRECT_BLOCKS+KFS_POINTERS_PER_BLOCK)*KFS_BLOCK+123U)==0);
     assert(kfs_write(&fs,fd,"double-a",8)==8);
+    /* Two entries in the first double-indirect leaf and a second leaf.
+     * Validation must not confuse the leaf buffer with the root table. */
+    assert(kfs_seek(&fs,fd,(uint64_t)(KFS_DIRECT_BLOCKS+KFS_POINTERS_PER_BLOCK+1U)*KFS_BLOCK)==0);
+    assert(kfs_write(&fs,fd,"next",4)==4);
     assert(kfs_seek(&fs,fd,(uint64_t)(KFS_DIRECT_BLOCKS+KFS_POINTERS_PER_BLOCK*2U)*KFS_BLOCK+321U)==0);
     assert(kfs_write(&fs,fd,"double-b",8)==8);
     struct kfs_info info;assert(kfs_fstat(&fs,fd,&info)==0);
@@ -57,16 +61,16 @@ int main(void){
     assert(kfs_fsck(&fs,&errors)==0&&errors==0);
     assert(kfs_truncate(&fs,"large",0)==0);
     assert(kfs_fsck(&fs,&errors)==0&&errors==0);
-    assert(kfs_sync(&fs)==0);
+    assert(kfs_sync(&fs)==0 && kfs_unmount(&fs)==0);
     /* A stale indirect root is malformed even when the file size is zero;
      * mount must not make ordinary stat/open paths trust it. */
-    medium[3][256U+120U]=(uint8_t)KFS_DATA_START;
-    medium[3][256U+121U]=medium[3][256U+122U]=medium[3][256U+123U]=0;
-    assert(kfs_mount(&fs,dev,0)==0);
+    medium[4][256U+120U]=(uint8_t)KFS_DATA_START;
+    medium[4][256U+121U]=medium[4][256U+122U]=medium[4][256U+123U]=0;
+    assert(kfs_mount(&fs,dev,1)==0);
     assert(kfs_stat(&fs,"large",&info)==-K_EIO);
-    medium[3][256U+120U]=medium[3][256U+121U]=
-        medium[3][256U+122U]=medium[3][256U+123U]=0;
-    assert(kfs_mount(&fs,dev,0)==0);
+    medium[4][256U+120U]=medium[4][256U+121U]=
+        medium[4][256U+122U]=medium[4][256U+123U]=0;
+    assert(kfs_mount(&fs,dev,1)==0);
     assert(kfs_stat(&fs,"large",&info)==0&&info.size==0);
     puts("host_kilofs_indirect_test: PASS (direct/single/double indirect, sparse read, truncate, remount)");
     return 0;

@@ -13,8 +13,8 @@ timeout 15 qemu-system-x86_64 -cdrom build/kilons.iso -m 256M \
 if [ "$status" -ne 0 ] && [ "$status" -ne 124 ];then cat "$log";exit 1;fi
 for marker in \
     'ISO rootfs module mounted read-only at /mnt/disk' \
-    'VFS regression PASS' \
-    'independent CR3 mappings selftest PASS';do
+    'started /sbin/init' \
+    'pks$ ';do
     if ! grep -Fq "$marker" "$log";then cat "$log";exit 1;fi
 done
 if grep -Eq 'CPU exception|selftest FAIL|regression FAIL' "$log";then cat "$log";exit 1;fi

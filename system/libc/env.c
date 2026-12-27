@@ -1,82 +1,123 @@
 #include "unistd.h"
 #include "env.h"
-/* envp strings supplied at exec remain valid on the initial user stack.
- * Keep them by reference until a caller replaces the corresponding entry. */
-#define SLOTS 16
-static char *table[SLOTS+1];
-static char owned[SLOTS][192];
-char **environ=table;
-static unsigned key_size(const char *name){
-    unsigned n=0;
-    if(name)while(name[n] && name[n]!='=')n++;
-    return name && !name[n]?n:0;
+#include "include/stdlib.h"
+#include "include/string.h"
+#include <stdint.h>
+
+/* Initial entries live on the exec stack, putenv strings belong to the
+ * caller, and only setenv strings may be freed by this implementation. */
+struct string_entry {struct string_entry *next; char text[];};
+static struct string_entry *allocated;
+static char *empty[1];
+static char **table;
+static size_t capacity;
+char **environ=empty;
+
+static size_t key_size(const char *key)
+{
+    if(!key || strchr(key,'='))return 0;
+    return strlen(key);
 }
-static int matches(const char *entry,const char *key,unsigned n){
-    unsigned i=0;
-    while(i<n && entry[i]==key[i])i++;
-    return i==n && entry[i]=='=';
+
+static int matches(const char *entry,const char *key,size_t n)
+{
+    return !strncmp(entry,key,n) && entry[n]=='=';
 }
-char *getenv(const char *key){
-    unsigned n=key_size(key);
-    if(n && environ)for(unsigned i=0;environ[i];i++)
+
+char *getenv(const char *key)
+{
+    size_t n=key_size(key);
+    if(n && environ)for(size_t i=0;environ[i];i++)
         if(matches(environ[i],key,n))return environ[i]+n+1;
+    return NULL;
+}
+
+static void release_entry(char *old)
+{
+    if(!old)return;
+    struct string_entry **link=&allocated;
+    while(*link) {
+        struct string_entry *entry=*link;
+        if(entry->text==old) {
+            for(size_t i=0;environ && environ[i];i++)if(environ[i]==old)return;
+            *link=entry->next;
+            free(entry);
+            return;
+        }
+        link=&entry->next;
+    }
+}
+
+static int reserve(size_t n)
+{
+    if(n>(SIZE_MAX/sizeof(char *)-2)/2){errno=ENOMEM;return -1;}
+    if(environ==table && n+2<=capacity)return 0;
+    size_t slots=n<7?16:(n+2)*2;
+    char **next=malloc(slots*sizeof *next);
+    if(!next)return -1;
+    if(n)memcpy(next,environ,n*sizeof *next);
+    next[n]=NULL;
+    free(table);
+    table=environ=next;
+    capacity=slots;
     return 0;
 }
-static int import(void){
-    if(environ==table)return 0;
-    unsigned i=0;
-    while(environ && i<SLOTS && environ[i]){
-        table[i]=environ[i];i++;
+
+static int install(const char *key,size_t n,const char *value,int overwrite,char *borrowed)
+{
+    size_t count=0,index=SIZE_MAX;
+    while(environ && environ[count]) {
+        if(index==SIZE_MAX && matches(environ[count],key,n))index=count;
+        count++;
     }
-    if(environ && i==SLOTS && environ[i]){errno=12;return -1;}
-    table[i]=0;environ=table;return 0;
+    if(index!=SIZE_MAX && !overwrite)return 0;
+    if(index==SIZE_MAX)index=count;
+    struct string_entry *entry=NULL;
+    if(!borrowed) {
+        size_t len=strlen(value);
+        if(len>SIZE_MAX-n-sizeof *entry-2){errno=ENOMEM;return -1;}
+        entry=malloc(sizeof *entry+n+len+2);
+        if(!entry)return -1;
+        memcpy(entry->text,key,n);
+        entry->text[n]='=';
+        memcpy(entry->text+n+1,value,len+1);
+    }
+    if(reserve(count)<0){free(entry);return -1;}
+    char *old=table[index];
+    if(entry){entry->next=allocated;allocated=entry;}
+    table[index]=entry?entry->text:borrowed;
+    table[count+(index==count)]=NULL;
+    release_entry(old);
+    return 0;
 }
-int setenv(const char *key,const char *value,int overwrite){
-    unsigned n=key_size(key),i=0,v=0;
-    if(!n||!value){errno=22;return -1;}
-    if(import()<0)return -1;
-    while(table[i] && !matches(table[i],key,n))i++;
-    if(table[i] && !overwrite)return 0;
-    while(value[v])v++;
-    if(i==SLOTS || n+v+2>sizeof owned[0]){errno=12;return -1;}
-    char tmp[sizeof owned[0]];
-    for(unsigned j=0;j<n;j++)tmp[j]=key[j];
-    tmp[n]='=';
-    for(unsigned j=0;j<=v;j++)tmp[n+1+j]=value[j];
-    for(unsigned j=0;j<n+v+2;j++)owned[i][j]=tmp[j];
-    table[i]=owned[i];return 0;
+
+int setenv(const char *key,const char *value,int overwrite)
+{
+    size_t n=key_size(key);
+    if(!n || !value){errno=EINVAL;return -1;}
+    return install(key,n,value,overwrite,NULL);
 }
-int unsetenv(const char *key){
-    unsigned n=key_size(key);
-    if(!n){errno=22;return -1;}
-    if(import()<0)return -1;
-    /* Ownership is stored in a position-parallel array.  Snapshot kept
-     * entries before compacting: a move to a lower slot must not overwrite
-     * an owned string which is still the source of a later entry. */
-    char saved[SLOTS][sizeof owned[0]];
-    char *external[SLOTS];
-    unsigned dst=0;
-    for(unsigned i=0;table[i];i++){
-        if(matches(table[i],key,n))continue;
-        int owned_slot=-1;
-        for(unsigned j=0;j<SLOTS;j++)
-            if(table[i]==owned[j]){owned_slot=(int)j;break;}
-        if(owned_slot>=0){
-            unsigned j=0;
-            while(j+1<sizeof saved[0] && owned[owned_slot][j]){
-                saved[dst][j]=owned[owned_slot][j];j++;
-            }
-            saved[dst][j]=0;external[dst]=0;
-        } else external[dst]=table[i];
-        dst++;
+
+int putenv(char *text)
+{
+    char *equal=text?strchr(text,'='):NULL;
+    if(!equal || equal==text){errno=EINVAL;return -1;}
+    return install(text,(size_t)(equal-text),NULL,1,text);
+}
+
+int unsetenv(const char *key)
+{
+    size_t n=key_size(key),count=0;
+    if(!n){errno=EINVAL;return -1;}
+    while(environ && environ[count])count++;
+    if(!count)return 0;
+    if(reserve(count)<0)return -1;
+    for(size_t i=0;i<count;) {
+        if(!matches(table[i],key,n)){i++;continue;}
+        char *old=table[i];
+        memmove(table+i,table+i+1,(count-i)*sizeof *table);
+        count--;
+        release_entry(old);
     }
-    for(unsigned i=0;i<dst;i++){
-        if(external[i])table[i]=external[i];
-        else{
-            unsigned j=0;
-            do {owned[i][j]=saved[i][j];}while(saved[i][j++]);
-            table[i]=owned[i];
-        }
-    }
-    table[dst]=0;return 0;
+    return 0;
 }

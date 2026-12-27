@@ -1,3 +1,6 @@
+#ifdef __cplusplus
+extern "C" {
+#endif
 #ifndef KILONS_SYS_MMAN_H
 #define KILONS_SYS_MMAN_H
 #include <stddef.h>
@@ -13,10 +16,18 @@
 #define MAP_FIXED 16
 #define MAP_ANONYMOUS 32
 #define MAP_ANON MAP_ANONYMOUS
+#define MS_ASYNC 1
+#define MS_INVALIDATE 2
+#define MS_SYNC 4
 #define MAP_FAILED ((void *)-1)
 
 void *mmap(void *,size_t,int,int,int,off_t);
 int munmap(void *,size_t);
 int mprotect(void *,size_t,int);
+int msync(void *,size_t,int);
 
+#endif
+
+#ifdef __cplusplus
+}
 #endif

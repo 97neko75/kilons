@@ -9,12 +9,17 @@ static bool readonly_read(void *ctx,uint64_t lba,uint8_t *out) {
     (void)ctx;(void)lba;memset(out,0,BLOCK_SECTOR_SIZE);return true;
 }
 int main(void) {
-    block_init();assert(block_selftest());
+    block_init();assert(!block_selftest() && !block_is_test_ramdisk(-1));
     struct block_device ro={4,readonly_read,0,0};
     int ro_id=block_register(&ro);
     uint8_t sector[512]={0};
-    assert(ro_id==1 && block_read(ro_id,0,sector));
+    assert(ro_id==0 && !block_is_test_ramdisk(ro_id) && block_read(ro_id,0,sector));
     assert(!block_write(ro_id,0,sector) && !block_read(ro_id,4,sector));
+    int ram=block_register_test_ramdisk();
+    assert(ram==1 && block_is_test_ramdisk(ram) && block_selftest());
+    assert(block_register_test_ramdisk()==ram);
+    block_init();
+    assert(!block_is_test_ramdisk(ram) && !block_selftest());
     ramfs_init();vfs_init();
     assert(ramfs_symlink(NULL,"invalid")==-K_EFAULT);
     assert(vfs_selftest());

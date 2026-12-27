@@ -3,10 +3,10 @@
 /* KILOFS uses the classic small-file layout: direct data blocks followed by
  * one single-indirect and one double-indirect tree. The pointer blocks are
  * ordinary KILOFS blocks and are covered by the allocation bitmap and
- * journal. This is an original layout, not an ext2 or Minix compatibility
+ * ordered writeback. This is an original layout, not an ext2 or Minix compatibility
  * implementation. */
 static int valid_data_block(const struct kilofs *fs,uint32_t block){
-    return block>=fs->data_start&&block<fs->dev.total_blocks;
+    return kfs_data_valid(fs,block);
 }
 static int pointer_read(struct kilofs *fs,uint32_t block,unsigned index,uint32_t *out){
     if(!valid_data_block(fs,block)||index>=KFS_POINTERS_PER_BLOCK)return -K_EIO;
@@ -20,7 +20,7 @@ static int pointer_write(struct kilofs *fs,uint32_t block,unsigned index,uint32_
        (value&&!valid_data_block(fs,value)))return -K_EIO;
     int rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
     kfs_p32(fs->scratch+index*4U,value);
-    return kfs_cache_write(fs,block,fs->scratch);
+    return kfs_cache_write_rank(fs,block,fs->scratch,2);
 }
 static int pointer_table_empty(struct kilofs *fs,uint32_t block){
     if(!valid_data_block(fs,block))return -K_EIO;
@@ -50,6 +50,17 @@ static void discard_double_roots(struct kilofs *fs,struct kfs_node *node,
     }
 }
 
+/* Keep sequential data near its previous block, falling back to the
+ * parent directory's inode group for a new or sparse file. */
+static uint32_t allocation_hint(struct kilofs *fs,const struct kfs_node *node,
+                                uint32_t index){
+    if(index && index<=KFS_DIRECT_BLOCKS && node->direct[index-1])
+        return node->direct[index-1];
+    unsigned group=node->parent/KFS_GROUP_INODES;
+    if(group>=fs->groups)group=0;
+    return kfs_group_base(group);
+}
+
 /* Resolve a logical file block. With allocate==0, a zero result is a sparse
  * hole. With allocate!=0, all missing pointer and data blocks are allocated
  * and zero-initialized. */
@@ -57,12 +68,13 @@ int kfs_data_block_get(struct kilofs *fs,struct kfs_node *node,uint32_t index,
                        int allocate,uint32_t *out){
     if(!fs||!node||!out)return -K_EFAULT;
     *out=0;
+    uint32_t hint=allocation_hint(fs,node,index);
     if(index>=kfs_file_block_limit(fs))return allocate?-K_ENOSPC:-K_EIO;
     if(index<KFS_DIRECT_BLOCKS){
         uint32_t block=node->direct[index];
         if(block&&!valid_data_block(fs,block))return -K_EIO;
         if(!block&&allocate){
-            int rc=kfs_block_allocate(fs,&block);if(rc<0)return rc;
+            int rc=kfs_block_allocate_near(fs,hint,&block);if(rc<0)return rc;
             node->direct[index]=block;
         }
         *out=block;return 0;
@@ -73,13 +85,13 @@ int kfs_data_block_get(struct kilofs *fs,struct kfs_node *node,uint32_t index,
         unsigned slot=index;uint32_t root=node->indirect;int own_root=0;
         if(!root){
             if(!allocate)return 0;
-            int rc=kfs_block_allocate(fs,&root);if(rc<0)return rc;
+            int rc=kfs_block_allocate_near(fs,hint,&root);if(rc<0)return rc;
             node->indirect=root;own_root=1;
         }
         uint32_t block;int rc=pointer_read(fs,root,slot,&block);
         if(rc<0){discard_single_root(fs,node,root,own_root);return rc;}
         if(!block&&allocate){
-            rc=kfs_block_allocate(fs,&block);
+            rc=kfs_block_allocate_near(fs,hint,&block);
             if(rc<0){discard_single_root(fs,node,root,own_root);return rc;}
             rc=pointer_write(fs,root,slot,block);
             if(rc<0){(void)kfs_block_free(fs,block);
@@ -96,14 +108,14 @@ int kfs_data_block_get(struct kilofs *fs,struct kfs_node *node,uint32_t index,
     uint32_t root=node->double_indirect,level=0;int own_root=0,own_level=0;
     if(!root){
         if(!allocate)return 0;
-        int rc=kfs_block_allocate(fs,&root);if(rc<0)return rc;
+        int rc=kfs_block_allocate_near(fs,hint,&root);if(rc<0)return rc;
         node->double_indirect=root;own_root=1;
     }
     int rc=pointer_read(fs,root,outer,&level);
     if(rc<0){discard_double_roots(fs,node,root,outer,level,own_root,own_level);return rc;}
     if(!level){
         if(!allocate)return 0;
-        rc=kfs_block_allocate(fs,&level);
+        rc=kfs_block_allocate_near(fs,hint,&level);
         if(rc<0){discard_double_roots(fs,node,root,outer,level,own_root,own_level);return rc;}
         own_level=1;
         rc=pointer_write(fs,root,outer,level);
@@ -113,7 +125,7 @@ int kfs_data_block_get(struct kilofs *fs,struct kfs_node *node,uint32_t index,
     uint32_t block;rc=pointer_read(fs,level,inner,&block);
     if(rc<0){discard_double_roots(fs,node,root,outer,level,own_root,own_level);return rc;}
     if(!block&&allocate){
-        rc=kfs_block_allocate(fs,&block);
+        rc=kfs_block_allocate_near(fs,hint,&block);
         if(rc<0){discard_double_roots(fs,node,root,outer,level,own_root,own_level);return rc;}
         rc=pointer_write(fs,level,inner,block);
         if(rc<0){(void)kfs_block_free(fs,block);
