@@ -5,7 +5,6 @@
 #include <kilons/ramfs.h>
 #include <kilons/block.h>
 #include "../../../include/install_marker.h"
-#include <kilons/iso9660.h>
 #include <kilons/kerrno.h>
 #include <kilons/fat32_vfs.h>
 #include <kilons/kilofs.h>
@@ -61,29 +60,10 @@ static const struct fs_ops ram_ops = {
     1,
     ramfs_open_mode, ramfs_close, ramfs_read, ramfs_write, ramfs_seek, ramfs_unlink, ramfs_mkdir_mode, ramfs_rmdir, ramfs_rename, ramfs_truncate, ramfs_ftruncate, ramfs_fstat, ramfs_stat, ramfs_readdir, ramfs_symlink, ramfs_readlink
 };
-static int iso_stat_adapter(const char *p,struct ramfs_info *out) {
-    struct vfs_info v; if(iso9660_stat(p,&v)<0)return -1;
-    out->is_dir=v.is_dir;out->size=v.size;out->mode=v.is_dir?0555U:0444U;out->uid=0;out->gid=0;
-    uint64_t hash=1469598103934665603ULL;while(*p){hash^=(unsigned char)*p++;hash*=1099511628211ULL;}out->times=(struct file_times){0};out->blocks=(out->size+511)/512;out->ino=hash;out->links=1;return 0;
-}
-static int iso_dir_adapter(const char *p,unsigned i,struct ramfs_dirent *out) {
-    struct vfs_dirent v;int rc=iso9660_readdir(p,i,&v);
-    if(rc!=1)return rc;
-    unsigned j=0;while(v.name[j]&&j<sizeof(out->name)-1){out->name[j]=v.name[j];j++;}
-    out->name[j]=0;out->is_dir=v.is_dir;return 1;
-}
-static int iso_open_adapter(const char *path,unsigned flags,int create,unsigned mode) {
-    (void)mode;
-    return iso9660_open(path,flags,create);
-}
 static int fat_open_adapter(const char *path,unsigned flags,int create,unsigned mode) {
     (void)mode;
     return fat32_vfs_open(path,flags,create);
 }
-static const struct fs_ops iso_ops __attribute__((unused))={
-    2,
-    iso_open_adapter,iso9660_close,iso9660_read,0,iso9660_seek,0,0,0,0,0,0,0,iso_stat_adapter,iso_dir_adapter,0,0
-};
 static const struct fs_ops fat_ops={
     3,
     fat_open_adapter,fat32_vfs_close,fat32_vfs_read,0,fat32_vfs_seek,
@@ -1772,14 +1752,14 @@ int vfs_selftest(void) {
         if(vfs_close(readonly)!=0) TEST_FAIL();
         if(vfs_unlink("/tmp/vfs-readonly")!=0) TEST_FAIL();
     }
-    /* Mount roots and ancestors cannot be removed even when empty. */
-    /* /mnt is an ordinary RAMFS directory when ISO9660 is not mounted.
-     * Never remove it just to test mount protection. */
-    struct vfs_mount_info cd_mount;
-    if(vfs_mount_info(1,&cd_mount)==1 && same(cd_mount.path,"/mnt/cdrom")) {
-        if(vfs_rmdir("/mnt")!=-1 || vfs_unlink("/mnt")!=-1) TEST_FAIL();
-        if(vfs_rmdir("/mnt/cdrom")!=-1 || vfs_unlink("/mnt/cdrom")!=-1) TEST_FAIL();
-    } else if(vfs_stat("/mnt",&info)!=0 || !info.is_dir) TEST_FAIL();
+    /* Every mounted root and its ancestors must remain reachable. */
+    struct vfs_mount_info protected_mount;
+    for(unsigned i=0;vfs_mount_info(i,&protected_mount)==1;i++) {
+        if(vfs_rmdir(protected_mount.path)!=-1 ||
+           vfs_unlink(protected_mount.path)!=-1) TEST_FAIL();
+        if(mount_match(protected_mount.path,"/mnt") &&
+           (vfs_rmdir("/mnt")!=-1 || vfs_unlink("/mnt")!=-1)) TEST_FAIL();
+    }
     struct vfs_mount_info mount_info;
     if(vfs_mount_info(0,&mount_info)!=1 || !same(mount_info.path,"/") || mount_info.read_only) TEST_FAIL();
     if(vfs_mount_info(MOUNT_COUNT,&mount_info)!=0 || vfs_mount_info(0,0)!=-1) TEST_FAIL();

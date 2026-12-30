@@ -19,6 +19,9 @@ int main(void){
     assert(kfs_format(&mkfs,dev)==0 && kfs_unmount(&mkfs)==0);
     assert(vfs_mkdir("/mnt/kfs")==0);
     assert(vfs_mount_kilofs("/mnt/kfs",ram,1)==0);
+    /* Exercise the same mount-protection selftest with a nested real mount. */
+    assert(vfs_selftest());
+    assert(vfs_rmdir("/mnt")==-1 && vfs_unlink("/mnt")==-1);
     struct vfs_mount_info m;
     assert(vfs_mount_info(1,&m)==1 && !strcmp(m.path,"/mnt/kfs") && !m.read_only);
     struct kilons_statvfs before,after;

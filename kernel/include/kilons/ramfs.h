@@ -4,7 +4,7 @@
 #include <kilons/file_time.h>
 #include <stdint.h>
 #include "../../../include/statvfs_abi.h"
-/* Experimental in-memory file API. Not a POSIX implementation yet. */
+/* In-memory filesystem backend for the VFS, including sparse files. */
 #define RAMFS_MAX_FILES 256
 #define RAMFS_MAX_OPEN 256
 /* Sparse file length and aggregate resident data limits are independent. */

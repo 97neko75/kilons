@@ -131,9 +131,15 @@ void kernel_main(void) {
     if(ac97_init())console_write("kilons: AC97 PCM output initialized\n");
     usb_host_init();
     int network=e1000_init(interrupt_ticks());
-    if(network<0)net_init_loopback(interrupt_ticks());
-    console_write(network<0?"kilons: e1000 unavailable; loopback enabled\n":
-                             "kilons: e1000 initialized, DHCP started\n");
+    if(network>=0)console_write("kilons: e1000 initialized, DHCP started\n");
+    else {
+        network=pcnet_init(interrupt_ticks());
+        if(network>=0)console_write("kilons: PCnet initialized, DHCP started\n");
+        else {
+            net_init_loopback(interrupt_ticks());
+            console_write("kilons: Ethernet unavailable; loopback enabled\n");
+        }
+    }
     block_init();
     console_boot_stage("Hardware discovery");
     /* Only an explicit boot entry can grant write access to a controller.
@@ -248,26 +254,26 @@ void kernel_main(void) {
         }
         console_write("kilons: persistent KILOFS mounted from primary ATA master\n");
     }
-    int iso_rootfs=(uuid_request==1 || boot_module_persistent_requested() || boot_module_ram_requested() || disk_kind!=BOOT_DISK_NONE)?0:boot_module_register_rootfs();
-    if(installer && (iso_rootfs<0 || boot_module_register_install_source()<0)) {
+    int boot_rootfs=(uuid_request==1 || boot_module_persistent_requested() || boot_module_ram_requested() || disk_kind!=BOOT_DISK_NONE)?0:boot_module_register_rootfs();
+    if(installer && (boot_rootfs<0 || boot_module_register_install_source()<0)) {
         console_write("kilons: ERROR installer payload unavailable\n");halt();
     }
-    if(iso_rootfs>=0 && uuid_request!=1 && !boot_module_persistent_requested() && !boot_module_ram_requested() && disk_kind==BOOT_DISK_NONE){
-        if(vfs_mkdir("/mnt/disk")==0 && vfs_mount_kilofs("/mnt/disk",iso_rootfs,0)==0)
-            console_write("kilons: ISO rootfs module mounted read-only at /mnt/disk\n");
-        else console_write("kilons: ERROR ISO rootfs mount failed\n");
+    if(boot_rootfs>=0 && uuid_request!=1 && !boot_module_persistent_requested() && !boot_module_ram_requested() && disk_kind==BOOT_DISK_NONE){
+        if(vfs_mkdir("/mnt/disk")==0 && vfs_mount_kilofs("/mnt/disk",boot_rootfs,0)==0)
+            console_write("kilons: boot KILOFS module mounted read-only at /mnt/disk\n");
+        else console_write("kilons: ERROR boot KILOFS module mount failed\n");
     }
     /* Discover the primary-master ATA disk even when booting from ISO.
      * Do not re-register an explicitly writable ATA root. */
     int ata=(boot_module_persistent_requested() || install_ata>=0) ? -1 : ata_pio_register_block();
     if(ata>=0) {
         console_write("kilons: ATA PIO disk registered (read-only)\n");
-        if(iso_rootfs>=0 || boot_module_ram_requested() || disk_kind!=BOOT_DISK_NONE) {
+        if(boot_rootfs>=0 || boot_module_ram_requested() || disk_kind!=BOOT_DISK_NONE) {
             (void)block_scan_partitions(ata);
         }
         /* Detect an explicitly formatted whole-disk kilofs test image first.
          * Mount only when no boot module already occupies /mnt/disk. */
-        if(iso_rootfs<0 && !boot_module_ram_requested() && disk_kind==BOOT_DISK_NONE &&
+        if(boot_rootfs<0 && !boot_module_ram_requested() && disk_kind==BOOT_DISK_NONE &&
            vfs_mkdir("/mnt/disk")==0){
             int mounted=vfs_mount_kilofs("/mnt/disk",ata,0)==0;
             if(mounted)console_write("kilons: kilofs whole disk mounted read-only at /mnt/disk\n");

@@ -5,6 +5,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from kilons_version import release_version
 
 def main(args):
     root = Path(__file__).resolve().parents[1]
@@ -25,7 +26,7 @@ def main(args):
         print("kilons-cc: no input files", file=sys.stderr)
         return 1
     if args == ["--version"]:
-        print("kilons-cc v0.6.21 (compiler adapter)", flush=True)
+        print(f"kilons-cc {release_version()} (compiler adapter)", flush=True)
         return subprocess.call(compiler + ["--version"])
     inc = sysroot / "usr/include"
     lib = sysroot / "usr/lib"

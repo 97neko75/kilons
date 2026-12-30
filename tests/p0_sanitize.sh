@@ -1,7 +1,7 @@
 #!/bin/sh
 # Hosted P0 sanitizers: exercises core C code, not CPU privilege transitions.
 set -eu
-CC=${SANITIZER_CC:-clang}
+CC=${SANITIZER_CC:-gcc}
 command -v "$CC" >/dev/null 2>&1 || { echo "Need $CC for P0 sanitizers" >&2; exit 77; }
 mkdir -p build/sanitize
 FLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie -DKILONS_HOST_TEST -Ikernel/include'

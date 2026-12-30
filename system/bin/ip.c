@@ -27,7 +27,7 @@ static const char *phase(unsigned value) {
     return value<sizeof names/sizeof *names?names[value]:"unknown";
 }
 static int usage_ip(void) {
-    return usage("ip [addr|route|link] [show] | ip -s link | ip dhcp | ip set ADDRESS/PREFIX [gateway ADDRESS] [dns ADDRESS] | ip save | ip load");
+    return usage("ip [-6] [addr|route|link|neigh] [show] | ip link set dev eth0 up|down | ip -6 addr add|del ADDRESS/PREFIX dev eth0 | ip -s link | ip dhcp | ip set ADDRESS/PREFIX [gateway ADDRESS] [dns ADDRESS] | ip save | ip load");
 }
 static int apply_static(int argc,char **argv) {
     struct kilons_net_static c={0};
@@ -96,7 +96,78 @@ static int load_config(void) {
     if(rc<0){if(rc==-1)errno=EINVAL;return complain(CONFIG_PATH);}
     return 0;
 }
+static const char *state6(unsigned state) {
+    static const char *const names[]={"unused","tentative","preferred","deprecated","duplicate"};
+    return state<sizeof names/sizeof *names?names[state]:"unknown";
+}
+static const char *neighbor6(unsigned state) {
+    static const char *const names[]={"none","INCOMPLETE","REACHABLE","STALE","DELAY","PROBE"};
+    return state<sizeof names/sizeof *names?names[state]:"UNKNOWN";
+}
+static int show6(const char *what) {
+    struct net6_info info;
+    if(net_control(KILONS_NET_INFO6,&info,sizeof info)<0)return complain("ip -6");
+    char a[INET6_ADDRSTRLEN];
+    if(!strcmp(what,"addr")) {
+        puts("1: lo: <LOOPBACK,UP> mtu 65535");
+        puts("    inet6 ::1/128 scope host");
+        if(info.flags&NET_LINK_PRESENT) {
+            printf("2: eth0: <%s> mtu %u\n",info.flags&NET_LINK_UP?"BROADCAST,UP":"BROADCAST,DOWN",info.mtu);
+            for(unsigned i=0;i<NET6_ADDR_SLOTS;i++) {
+                struct net6_address_info *p=&info.addresses[i];if(!p->state)continue;
+                printf("    inet6 %s/%u scope %s %s\n",net_address6(&p->address,a),p->prefix,
+                    p->address.bytes[0]==0xfe && (p->address.bytes[1]&0xc0)==0x80?"link":"global",state6(p->state));
+            }
+        }
+    } else if(!strcmp(what,"route")) {
+        puts("::1/128 dev lo");
+        if(info.prefix_length)printf("%s/%u dev eth0\n",net_address6(&info.prefix,a),info.prefix_length);
+        int empty=1;for(unsigned i=0;i<16;i++)if(info.router.bytes[i])empty=0;
+        if(!empty)printf("default via %s dev eth0\n",net_address6(&info.router,a));
+    } else if(!strcmp(what,"neigh")) {
+        for(unsigned i=0;i<NET6_NEIGH_SLOTS;i++) {
+            struct net6_neighbor_info *p=&info.neighbors[i];if(!p->state)continue;
+            printf("%s dev eth0 lladdr %02x:%02x:%02x:%02x:%02x:%02x %s\n",
+                net_address6(&p->address,a),p->mac[0],p->mac[1],p->mac[2],p->mac[3],p->mac[4],p->mac[5],
+                neighbor6(p->state));
+        }
+    } else return usage_ip();
+    return finish_output();
+}
+static int change6(int argc,char **argv) {
+    if(argc!=4 || strcmp(argv[2],"dev") || strcmp(argv[3],"eth0"))return usage_ip();
+    int add=!strcmp(argv[0],"add"),del=!strcmp(argv[0],"del");
+    if(!add && !del)return usage_ip();
+    char text[INET6_ADDRSTRLEN];size_t n=0;
+    while(argv[1][n] && argv[1][n]!='/' && n<sizeof text-1){text[n]=argv[1][n];n++;}
+    if(!n || argv[1][n]!='/')return usage_ip();
+    text[n]=0;struct kilons_net_addr6 a={0};
+    if(parse_ipv6(text,&a.address)<0)return usage_ip();
+    const char *p=argv[1]+n+1;if(!*p)return usage_ip();
+    unsigned bits=0;while(*p){if(*p<'0' || *p>'9' || bits>128)return usage_ip();bits=bits*10+(unsigned)(*p++-'0');}
+    if(bits>128)return usage_ip();
+    a.prefix=bits;
+    if(net_control(add?KILONS_NET_ADDR6_ADD:KILONS_NET_ADDR6_DEL,&a,sizeof a)<0)return complain("ip -6 addr");
+    return 0;
+}
 int main(int argc,char **argv) {
+    if(argc==5 && !strcmp(argv[1],"link") && !strcmp(argv[2],"set") &&
+       !strcmp(argv[3],"dev") && !strncmp(argv[4],"eth0:",5))return usage_ip();
+    if(argc==6 && !strcmp(argv[1],"link") && !strcmp(argv[2],"set") &&
+       !strcmp(argv[3],"dev") && !strcmp(argv[4],"eth0")) {
+        uint32_t up;
+        if(!strcmp(argv[5],"up"))up=1;
+        else if(!strcmp(argv[5],"down"))up=0;
+        else return usage_ip();
+        if(net_control(KILONS_NET_LINK,&up,sizeof up)<0)return complain("ip link");
+        return 0;
+    }
+    if(argc>=2 && !strcmp(argv[1],"-6")) {
+        if(argc>=3 && !strcmp(argv[2],"addr") && argc>3 && strcmp(argv[3],"show"))
+            return change6(argc-3,argv+3);
+        if(argc>4 || (argc==4 && strcmp(argv[3],"show")))return usage_ip();
+        return show6(argc>=3?argv[2]:"addr");
+    }
     if(argc>=2 && !strcmp(argv[1],"dhcp")) {
         if(argc!=2)return usage_ip();
         if(net_control(KILONS_NET_DHCP,NULL,0)<0)return complain("ip dhcp");
@@ -122,7 +193,7 @@ int main(int argc,char **argv) {
         puts("1: lo: <LOOPBACK,UP> mtu 65535");
         puts("    inet 127.0.0.1/8 scope host lo");
         if(info.flags&KILONS_NET_DEVICE) {
-            printf("2: eth0: <BROADCAST,UP> mtu %u\n",info.mtu);
+            printf("2: eth0: <%s> mtu %u\n",info.flags&KILONS_NET_UP?"BROADCAST,UP":"BROADCAST,DOWN",info.mtu);
             if(info.address)printf("    inet %s/%u scope global eth0\n",
                 net_address(info.address,a),mask_prefix(info.mask));
             printf("    dhcp %s\n",phase(info.dhcp_phase));
@@ -137,7 +208,7 @@ int main(int argc,char **argv) {
         }
     } else if(!strcmp(what,"link")) {
         puts("1: lo: <LOOPBACK,UP> mtu 65535");
-        if(info.flags&KILONS_NET_DEVICE)printf("2: eth0: <BROADCAST,UP> mtu %u\n",info.mtu);
+        if(info.flags&KILONS_NET_DEVICE)printf("2: eth0: <%s> mtu %u\n",info.flags&KILONS_NET_UP?"BROADCAST,UP":"BROADCAST,DOWN",info.mtu);
         if(stats) {
             puts("Stack totals (including loopback)");
             printf("    RX %llu frames %llu bytes\n",(unsigned long long)info.rx_frames,

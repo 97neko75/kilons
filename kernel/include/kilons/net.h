@@ -24,7 +24,29 @@ struct net_device {
 struct net_config {
     uint32_t address,mask,gateway,dns;
 };
-struct net_peer { uint32_t address; uint16_t port; };
+#include "../../../include/net6.h"
+struct net_peer {
+    uint32_t address;
+    uint16_t port;
+    bool ipv6;
+    struct net6_addr v6;
+};
+int net6_info_get(struct net6_info *);
+int net_link_set(bool up);
+bool net_link_up(void);
+int net6_address_add(const struct net6_addr *,unsigned prefix);
+int net6_address_del(const struct net6_addr *);
+int net6_source(const struct net6_addr *destination,struct net6_addr *source);
+bool net6_is_local(const struct net6_addr *);
+int net6_echo_start(const struct net6_addr *,unsigned timeout);
+int net6_echo_result(int handle,uint32_t *hop_limit,uint64_t *elapsed);
+void net6_echo_cancel(int handle);
+int net_udp6_bind(const struct net6_addr *,uint16_t);
+int net_udp6_connect(int,const struct net6_addr *,uint16_t);
+int net_udp6_sendto(int,const void *,size_t,const struct net6_addr *,uint16_t);
+int net_tcp6_open(void);
+int net_tcp6_bind(int,const struct net6_addr *,uint16_t);
+int net_tcp6_connect(int,const struct net6_addr *,uint16_t);
 #define NET_EVENT_READ  1U
 #define NET_EVENT_WRITE 2U
 #define NET_EVENT_ERROR 4U
@@ -105,10 +127,13 @@ void net_tcp_close(int handle);
 void net_dhcp_start(void);
 void net_dhcp_stop(void);
 int net_dns_start(const char *name);
+int net_dns6_start(const char *name);
+int net_dns6_result(int handle,struct net6_addr *address);
 int net_dns_result(int handle,uint32_t *address);
 void net_dns_cancel(int handle);
 
 /* Intel 82540EM PCI driver. Probe after physical memory/heap initialization.
  * A successful probe initializes the stack and starts DHCP. */
 int e1000_init(uint64_t ticks);
+int pcnet_init(uint64_t ticks);
 #endif

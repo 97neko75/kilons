@@ -37,6 +37,7 @@
 #define CTRL_RST (1U<<26)
 #define CTRL_SLU (1U<<6)
 #define RCTL_EN (1U<<1)
+#define RCTL_MPE (1U<<4)
 #define RCTL_BAM (1U<<15)
 #define RCTL_SECRC (1U<<26)
 #define TCTL_EN (1U<<1)
@@ -232,7 +233,7 @@ int e1000_init(uint64_t ticks) {
     reg_write(REG_TIPG,0x0060200aU);
     barrier();
     reg_write(REG_TCTL,TCTL_EN|TCTL_PSP|(0x10U<<4)|(0x40U<<12));
-    reg_write(REG_RCTL,RCTL_EN|RCTL_BAM|RCTL_SECRC);
+    reg_write(REG_RCTL,RCTL_EN|RCTL_MPE|RCTL_BAM|RCTL_SECRC);
     card.rx_next=card.tx_next=card.tx_clean=card.tx_used=0;card.discard=false;
     card.active=true;
     if(net_init(&dev,ticks)<0)goto fail;

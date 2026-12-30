@@ -23,7 +23,7 @@ struct tcp_segment {
     uint64_t sent_at;
 };
 struct tcp_socket {
-    bool used,detached,write_closed,peer_fin,ack_pending,tx_active,tx_sent;
+    bool used,detached,write_closed,peer_fin,ack_pending,tx_active,tx_sent,ipv6,fast_recovery;
     enum net_tcp_state state;
     int error,parent;
     struct net_peer local,remote;
@@ -39,8 +39,9 @@ struct tcp_socket {
     bool fin_pending;
     uint32_t fin_seq,window_seq,window_ack;
     struct tcp_segment flight[TCP_FLIGHT];
-    unsigned flight_head,flight_count,cwnd,ssthresh,dup_acks,path_mtu;
-    uint64_t rto,srtt8,rttvar4;
+    unsigned flight_head,flight_count,cwnd,ssthresh,dup_acks,path_mtu,ca_credit;
+    uint32_t recovery_end;
+    uint64_t rto,srtt8,rttvar4,retransmit_at;
 };
 static struct tcp_socket tcp[TCP_SOCKETS];
 static uint16_t ephemeral;
@@ -66,7 +67,7 @@ static bool port_used(uint32_t addr,uint16_t port,const struct tcp_socket *self)
     for(unsigned i=0;i<TCP_SOCKETS;i++) {
         struct tcp_socket *s=&tcp[i];
         if(!s->used || s==self || s->parent>=0 || s->state==NET_TCP_ERROR ||
-           s->state==NET_TCP_CLOSED || s->local.port!=port)continue;
+           s->state==NET_TCP_CLOSED || s->local.port!=port || s->ipv6)continue;
         if(!addr || !s->local.address || addr==s->local.address)return true;
     }
     return false;
@@ -83,6 +84,34 @@ static int bind_socket(struct tcp_socket *s,uint32_t addr,uint16_t port) {
         if(!port)return -N_EADDRINUSE;
     }
     s->local.address=addr;s->local.port=port;s->state=NET_TCP_BOUND;return 0;
+}
+static bool port6_used(const struct net6_addr *addr,uint16_t port,const struct tcp_socket *self) {
+    for(unsigned i=0;i<TCP_SOCKETS;i++) {
+        struct tcp_socket *s=&tcp[i];
+        if(!s->used || !s->ipv6 || s==self || s->parent>=0 || s->state==NET_TCP_ERROR ||
+           s->state==NET_TCP_CLOSED || s->local.port!=port)continue;
+        if(n6_zero(addr) || n6_zero(&s->local.v6) || n6_equal(addr,&s->local.v6))return true;
+    }
+    return false;
+}
+int net_tcp6_bind(int h,const struct net6_addr *addr,uint16_t port) {
+    struct tcp_socket *s=at(h);if(!s)return -N_EBADF;
+    if(!s->ipv6 || !addr || s->state!=NET_TCP_CLOSED || s->error)return -N_EINVAL;
+    if(!n6_zero(addr) && !net6_is_local(addr))return -N_EADDRNOTAVAIL;
+    if(port && port6_used(addr,port,s))return -N_EADDRINUSE;
+    if(!port) {
+        for(unsigned i=0;i<16384;i++) {
+            uint16_t candidate=ephemeral++;if(ephemeral<49152)ephemeral=49152;
+            if(!port6_used(addr,candidate,s)){port=candidate;break;}
+        }
+        if(!port)return -N_EADDRINUSE;
+    }
+    s->local.ipv6=true;s->local.v6=*addr;s->local.port=port;s->state=NET_TCP_BOUND;return 0;
+}
+int net_tcp6_open(void) {
+    int h=net_tcp_open();if(h>=0){tcp[h].ipv6=true;tcp[h].local.ipv6=true;tcp[h].remote.ipv6=true;
+        tcp[h].mss=1220;tcp[h].cwnd=2440;}
+    return h;
 }
 static bool seq_before(uint32_t a,uint32_t b) { return (int32_t)(a-b)<0; }
 static uint32_t new_isn(struct net_peer local,struct net_peer remote) {
@@ -101,10 +130,14 @@ static int emit(struct net_peer local,struct net_peer remote,uint32_t seq,uint32
     n_zero(p,h);n_put16(p,local.port);n_put16(p+2,remote.port);
     n_put32(p+4,seq);n_put32(p+8,ack);p[12]=(uint8_t)((h/4)<<4);p[13]=flags;
     n_put16(p+14,window);
-    if(h==24) { p[20]=2;p[21]=4;n_put16(p+22,TCP_MSS); }
+    if(h==24) { p[20]=2;p[21]=4;n_put16(p+22,local.ipv6?1440:TCP_MSS); }
     if(ring) {
         for(size_t i=0;i<length;i++)p[h+i]=ring->send[(ring->send_head+i)%TCP_BUFFER];
     } else if(length)n_copy(p+h,data,length);
+    if(local.ipv6) {
+        n_put16(p+16,n_transport6_sum(&local.v6,&remote.v6,6,p,h+length));
+        return n_ip6_send(&local.v6,6,&remote.v6,p,h+length);
+    }
     n_put16(p+16,n_transport_sum(local.address,remote.address,6,p,h+length));
     return n_ip_send_from(local.address,6,remote.address,p,h+length);
 }
@@ -138,7 +171,7 @@ static void transmit_pending(struct tcp_socket *s) {
     } else if(rc!=-N_EAGAIN && rc!=-N_ENOBUFS)fail(s,-rc);
 }
 static unsigned segment_size(const struct tcp_socket *s) {
-    unsigned limit=s->path_mtu-40U;
+    unsigned limit=s->path_mtu-(s->ipv6?60U:40U);
     return s->mss<limit?s->mss:limit;
 }
 static struct tcp_segment *flight_at(struct tcp_socket *s,unsigned i) {
@@ -174,15 +207,15 @@ static void kick(struct tcp_socket *s) {
     if(s->tx_active) { transmit_pending(s);return; } /* SYN or FIN */
     if(s->state!=NET_TCP_ESTABLISHED && s->state!=NET_TCP_CLOSE_WAIT)return;
     if(s->flight_count) {
-        struct tcp_segment *first=flight_at(s,0);
-        if(net_ticks-first->sent_at>=s->rto) {
+        if(net_ticks>=s->retransmit_at) {
             unsigned mss=segment_size(s),inflight=s->snd_nxt-s->snd_una;
             s->ssthresh=inflight/2U;
             if(s->ssthresh<2U*mss)s->ssthresh=2U*mss;
-            s->cwnd=mss;s->dup_acks=0;
+            s->cwnd=mss;s->dup_acks=0;s->fast_recovery=false;s->ca_credit=0;
             if(retransmit(s)<0)return;
             if(s->rto<TCP_RTO_MAX/2U)s->rto*=2U;
             else s->rto=TCP_RTO_MAX;
+            s->retransmit_at=net_ticks+s->rto;
         }
     }
     unsigned inflight=s->snd_nxt-s->snd_una;
@@ -198,6 +231,7 @@ static void kick(struct tcp_socket *s) {
             if(rc!=-N_EAGAIN && rc!=-N_ENOBUFS)fail(s,-rc);
             return;
         }
+        if(!s->flight_count)s->retransmit_at=net_ticks+s->rto;
         struct tcp_segment *seg=flight_at(s,s->flight_count++);
         *seg=(struct tcp_segment){.seq=s->snd_nxt,.length=(uint16_t)n,.sent_at=net_ticks};
         s->snd_nxt+=n;inflight+=n;
@@ -220,13 +254,14 @@ int net_tcp_open(void) {
 }
 int net_tcp_bind(int h,uint32_t addr,uint16_t port) {
     struct tcp_socket *s=at(h);if(!s)return -N_EBADF;
-    if(s->state!=NET_TCP_CLOSED || s->error)return -N_EINVAL;
+    if(s->ipv6 || s->state!=NET_TCP_CLOSED || s->error)return -N_EINVAL;
     return bind_socket(s,addr,port);
 }
 int net_tcp_listen(int h,unsigned backlog) {
     struct tcp_socket *s=at(h);if(!s)return -N_EBADF;
     if(s->state==NET_TCP_CLOSED) {
-        int rc=bind_socket(s,0,0);if(rc<0)return rc;
+        int rc=s->ipv6?net_tcp6_bind(h,&(struct net6_addr){{0}},0):bind_socket(s,0,0);
+        if(rc<0)return rc;
     }
     if(s->state!=NET_TCP_BOUND && s->state!=NET_TCP_LISTEN)return -N_EINVAL;
     s->state=NET_TCP_LISTEN;
@@ -236,6 +271,7 @@ int net_tcp_listen(int h,unsigned backlog) {
 }
 int net_tcp_connect(int h,uint32_t addr,uint16_t port) {
     struct tcp_socket *s=at(h);if(!s)return -N_EBADF;
+    if(s->ipv6)return -N_EINVAL;
     if(s->state==NET_TCP_SYN_SENT)return -N_EINPROGRESS;
     if(s->state==NET_TCP_ESTABLISHED)return -N_EISCONN;
     if(s->state!=NET_TCP_CLOSED && s->state!=NET_TCP_BOUND)return -N_EINVAL;
@@ -246,6 +282,22 @@ int net_tcp_connect(int h,uint32_t addr,uint16_t port) {
         int rc=bind_socket(s,0,0);if(rc<0)return rc;
     }
     s->local.address=source;s->remote.address=addr;s->remote.port=port;
+    s->snd_una=s->snd_nxt=new_isn(s->local,s->remote);
+    s->state=NET_TCP_SYN_SENT;s->activity=net_ticks;
+    schedule(s,TCP_SYN,0);transmit_pending(s);
+    return s->state==NET_TCP_ERROR?s->error:-N_EINPROGRESS;
+}
+int net_tcp6_connect(int h,const struct net6_addr *dst,uint16_t port) {
+    struct tcp_socket *s=at(h);if(!s)return -N_EBADF;
+    if(!s->ipv6 || !dst || !port || n6_zero(dst) || n6_multicast(dst))return -N_EINVAL;
+    if(s->state==NET_TCP_SYN_SENT)return -N_EINPROGRESS;
+    if(s->state==NET_TCP_ESTABLISHED)return -N_EISCONN;
+    if(s->state!=NET_TCP_CLOSED && s->state!=NET_TCP_BOUND)return -N_EINVAL;
+    struct net6_addr src=s->local.v6;
+    if(n6_zero(&src)){int rc=net6_source(dst,&src);if(rc<0)return rc;}
+    if(s->state==NET_TCP_CLOSED){int rc=net_tcp6_bind(h,&(struct net6_addr){{0}},0);if(rc<0)return rc;}
+    s->local.v6=src;s->remote.v6=*dst;s->remote.port=port;
+    s->mss=1440;s->cwnd=2880;
     s->snd_una=s->snd_nxt=new_isn(s->local,s->remote);
     s->state=NET_TCP_SYN_SENT;s->activity=net_ticks;
     schedule(s,TCP_SYN,0);transmit_pending(s);
@@ -405,7 +457,15 @@ static bool acknowledge(struct tcp_socket *s,uint32_t ack) {
     if(!s->flight_count)return false;
     unsigned amount=ack-s->snd_una;
     if(amount>s->send_count)return false;
+    unsigned newly_acked=amount;
     bool sampled=false,ambiguous=false;
+    /* Karn's rule applies to the whole cumulative acknowledgement. */
+    unsigned check=amount;
+    for(unsigned i=0;i<s->flight_count && check;i++) {
+        struct tcp_segment *seg=flight_at(s,i);
+        if(seg->retries)ambiguous=true;
+        check=check>seg->length?check-seg->length:0;
+    }
     while(amount && s->flight_count) {
         struct tcp_segment *seg=flight_at(s,0);
         unsigned n=amount<seg->length?amount:seg->length;
@@ -419,12 +479,24 @@ static bool acknowledge(struct tcp_socket *s,uint32_t ack) {
     }
     if(amount)return false;
     unsigned mss=segment_size(s);
-    if(s->cwnd<s->ssthresh) {
-        if(s->cwnd<TCP_BUFFER-mss)s->cwnd+=mss;else s->cwnd=TCP_BUFFER;
+    if(s->fast_recovery) {
+        if(!seq_before(ack,s->recovery_end)) {s->fast_recovery=false;s->cwnd=s->ssthresh;}
+        else {
+            s->cwnd=s->ssthresh+3U*mss;
+            if(s->cwnd>TCP_BUFFER)s->cwnd=TCP_BUFFER;
+            (void)retransmit(s);
+        }
+    } else if(s->cwnd<s->ssthresh) {
+        unsigned inc=newly_acked<mss?newly_acked:mss;
+        s->cwnd=s->cwnd+inc>TCP_BUFFER?TCP_BUFFER:s->cwnd+inc;
     } else {
-        unsigned increment=mss*mss/s->cwnd;if(!increment)increment=1;
-        if(s->cwnd<TCP_BUFFER-increment)s->cwnd+=increment;else s->cwnd=TCP_BUFFER;
+        s->ca_credit+=newly_acked;
+        if(s->ca_credit>=s->cwnd) {
+            s->ca_credit-=s->cwnd;
+            s->cwnd=s->cwnd+mss>TCP_BUFFER?TCP_BUFFER:s->cwnd+mss;
+        }
     }
+    if(s->flight_count)s->retransmit_at=net_ticks+s->rto;
     s->dup_acks=0;return true;
 }
 static void reset_reply(struct net_peer local,struct net_peer remote,uint32_t seq,
@@ -434,22 +506,26 @@ static void reset_reply(struct net_peer local,struct net_peer remote,uint32_t se
     else (void)emit(local,remote,0,seq+(uint32_t)length+((flags&TCP_SYN)?1U:0U)+
                     ((flags&TCP_FIN)?1U:0U),TCP_RST|TCP_ACK,0,NULL,0,NULL);
 }
-void n_tcp_input(uint32_t src,uint32_t dst,const uint8_t *p,size_t n) {
-    if(n<20 || n_transport_sum(src,dst,6,p,n))return;
+static void tcp_input(struct net_peer local,struct net_peer remote,const uint8_t *p,size_t n) {
+    if(n<20)return;
     size_t h=(size_t)(p[12]>>4)*4;
     if(h<20 || h>n)return;
     uint8_t flags=p[13];uint32_t seq=n_get32(p+4),ack=n_get32(p+8);
-    struct net_peer local={dst,n_get16(p+2)},remote={src,n_get16(p)};
+    local.port=n_get16(p+2);remote.port=n_get16(p);
     if(!local.port || !remote.port)return;
     uint16_t mss=parse_mss(p,h);
     if(!mss)return;
+    if(local.ipv6 && mss>1440)mss=1440;
     struct tcp_socket *s=NULL,*listener=NULL;
     for(unsigned i=0;i<TCP_SOCKETS;i++) {
         struct tcp_socket *t=&tcp[i];
-        if(!t->used || t->local.port!=local.port)continue;
-        if(t->state==NET_TCP_LISTEN && (!t->local.address || t->local.address==dst))listener=t;
+        if(!t->used || t->ipv6!=local.ipv6 || t->local.port!=local.port)continue;
+        bool local_match=local.ipv6?(n6_zero(&t->local.v6) || n6_equal(&t->local.v6,&local.v6)):
+                                       (!t->local.address || t->local.address==local.address);
+        bool remote_match=local.ipv6?n6_equal(&t->remote.v6,&remote.v6):t->remote.address==remote.address;
+        if(t->state==NET_TCP_LISTEN && local_match)listener=t;
         else if(t->state!=NET_TCP_CLOSED && t->state!=NET_TCP_BOUND && t->state!=NET_TCP_ERROR &&
-                t->local.address==dst && t->remote.address==src && t->remote.port==remote.port) {
+                local_match && remote_match && t->remote.port==remote.port) {
             s=t;break;
         }
     }
@@ -459,7 +535,7 @@ void n_tcp_input(uint32_t src,uint32_t dst,const uint8_t *p,size_t n) {
             for(unsigned i=0;i<TCP_SOCKETS;i++)if(tcp[i].used && tcp[i].parent==parent)children++;
             if(children>=listener->backlog)return;
             int id=allocate();if(id<0)return;
-            s=&tcp[id];s->parent=parent;s->local=local;s->remote=remote;
+            s=&tcp[id];s->parent=parent;s->local=local;s->remote=remote;s->ipv6=local.ipv6;
             s->state=NET_TCP_SYN_RECEIVED;s->rcv_nxt=seq+1;s->mss=mss;s->cwnd=2U*mss;
             s->peer_window=n_get16(p+14);s->window_seq=seq;s->window_ack=0;
             s->snd_una=s->snd_nxt=new_isn(local,remote);
@@ -517,13 +593,20 @@ void n_tcp_input(uint32_t src,uint32_t dst,const uint8_t *p,size_t n) {
         bool same_window=s->peer_window==advertised;
         s->peer_window=advertised;s->window_seq=seq;s->window_ack=ack;
         if(ack==old_una && !length && !(flags&TCP_FIN) && same_window && s->flight_count) {
-            if(++s->dup_acks==3) {
-                unsigned mss=segment_size(s),flight=s->snd_nxt-s->snd_una;
+            unsigned mss=segment_size(s);
+            if(s->dup_acks<1000)s->dup_acks++;
+            if(s->dup_acks==3 && !s->fast_recovery) {
+                unsigned flight=s->snd_nxt-s->snd_una;
                 s->ssthresh=flight/2U;if(s->ssthresh<2U*mss)s->ssthresh=2U*mss;
-                s->cwnd=s->ssthresh;
-                (void)retransmit(s);
+                s->cwnd=s->ssthresh+3U*mss;
+                if(s->cwnd>TCP_BUFFER)s->cwnd=TCP_BUFFER;
+                s->fast_recovery=true;s->recovery_end=s->snd_nxt;
+                (void)retransmit(s);s->retransmit_at=net_ticks+s->rto;
+            } else if(s->fast_recovery && s->cwnd<TCP_BUFFER) {
+                s->cwnd+=mss;if(s->cwnd>TCP_BUFFER)s->cwnd=TCP_BUFFER;
             }
         }
+
     }
     s->activity=net_ticks;
     if(!s->peer_fin) {
@@ -563,6 +646,14 @@ void n_tcp_input(uint32_t src,uint32_t dst,const uint8_t *p,size_t n) {
     if(length || (flags&TCP_FIN))ack_send(s);
     kick(s);
 }
+void n_tcp_input(uint32_t src,uint32_t dst,const uint8_t *p,size_t n) {
+    if(n<20 || n_transport_sum(src,dst,6,p,n))return;
+    tcp_input((struct net_peer){.address=dst},(struct net_peer){.address=src},p,n);
+}
+void n_tcp6_input(const struct net6_addr *src,const struct net6_addr *dst,const uint8_t *p,size_t n) {
+    if(n<20 || n_transport6_sum(src,dst,6,p,n))return;
+    tcp_input((struct net_peer){.ipv6=true,.v6=*dst},(struct net_peer){.ipv6=true,.v6=*src},p,n);
+}
 /* ICMP quotes the original IPv4 header and at least the first 8 TCP bytes.
  * Accept only a quote matching an outstanding connection and sequence. */
 void n_tcp_mtu(uint32_t local,uint32_t remote,const uint8_t *quote,unsigned mtu,unsigned quoted_size) {
@@ -574,13 +665,37 @@ void n_tcp_mtu(uint32_t local,uint32_t remote,const uint8_t *quote,unsigned mtu,
     if(mtu<576 || mtu>NET_MTU || mtu>=quoted_size)return;
     for(unsigned i=0;i<TCP_SOCKETS;i++) {
         struct tcp_socket *s=&tcp[i];
-        if(!s->used || s->local.address!=local || s->remote.address!=remote ||
+        if(!s->used || s->ipv6 || s->local.address!=local || s->remote.address!=remote ||
            s->local.port!=n_get16(quote) || s->remote.port!=n_get16(quote+2))continue;
         uint32_t seq=n_get32(quote+4);
         if(seq_before(seq,s->snd_una) || !seq_before(seq,s->snd_nxt) ||
            mtu>=s->path_mtu || !s->flight_count)continue;
         s->path_mtu=mtu;
         /* Retry immediately with the smaller MSS, without waiting for RTO. */
+        for(unsigned j=0;j<s->flight_count;j++) {
+            struct tcp_segment *seg=flight_at(s,j);
+            if(!seq_before(seq,seg->seq) && seq_before(seq,seg->seq+seg->length)) {
+                (void)retransmit_segment(s,seg);break;
+            }
+        }
+        return;
+    }
+}
+
+/* IPv6 Packet Too Big quotes must identify an outstanding segment. */
+void n_tcp6_mtu(const struct net6_addr *local,const struct net6_addr *remote,
+                const uint8_t *quote,unsigned mtu,unsigned quoted_size) {
+    if(mtu<1280)mtu=1280;
+    if(mtu>NET_MTU || mtu>=quoted_size)return;
+    for(unsigned i=0;i<TCP_SOCKETS;i++) {
+        struct tcp_socket *s=&tcp[i];
+        if(!s->used || !s->ipv6 || !n6_equal(&s->local.v6,local) ||
+           !n6_equal(&s->remote.v6,remote) || s->local.port!=n_get16(quote) ||
+           s->remote.port!=n_get16(quote+2))continue;
+        uint32_t seq=n_get32(quote+4);
+        if(seq_before(seq,s->snd_una) || !seq_before(seq,s->snd_nxt) ||
+           mtu>=s->path_mtu || !s->flight_count)continue;
+        s->path_mtu=mtu;
         for(unsigned j=0;j<s->flight_count;j++) {
             struct tcp_segment *seg=flight_at(s,j);
             if(!seq_before(seq,seg->seq) && seq_before(seq,seg->seq+seg->length)) {

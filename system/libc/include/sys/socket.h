@@ -13,7 +13,7 @@ struct ucred { int pid; unsigned uid,gid; };
 typedef unsigned socklen_t;
 typedef unsigned short sa_family_t;
 struct sockaddr {sa_family_t sa_family; char sa_data[14];};
-struct sockaddr_storage {sa_family_t ss_family; __attribute__((aligned(sizeof(long)))) char data[120];};
+struct sockaddr_storage {sa_family_t ss_family; char data[126];} __attribute__((aligned(sizeof(long))));
 struct msghdr {
     void *msg_name;
     socklen_t msg_namelen;

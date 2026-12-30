@@ -77,6 +77,10 @@ make check-desktop-guest
 
 别看见错误就直接认定是内核炸了。说不定只是你没装全工具呢？
 
+## 如何开发？
+
+请详见docx
+
 ## 开源许可证
 
 本项目使用 Mozilla Public License 2.0（MPL-2.0）。
@@ -90,7 +94,7 @@ make check-desktop-guest
 | 硬件 | 要求 |
 | --- | --- |
 | 处理器 | 1（AMD64） |
-| 系统内存 | 64MB以上 |
+| 系统内存 | 512MB以上 |
 | 显存 | 16MB以上 |
 
 仅供参考！！！

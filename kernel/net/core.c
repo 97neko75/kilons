@@ -34,10 +34,21 @@ struct reassembly {
 static struct reassembly fragments[REASSEMBLIES];
 static uint16_t next_ident;
 static unsigned local_head,local_count;
-static bool initialized,physical_device;
+static bool initialized,physical_device,link_up;
 static struct net_counters counters;
 bool net_is_loopback(uint32_t address) { return (address>>24)==127; }
 bool net_has_device(void) { return initialized && physical_device; }
+bool net_link_up(void) { return initialized && physical_device && link_up; }
+int net_link_set(bool up) {
+    if(!net_has_device())return -N_ENETDOWN;
+    if(link_up==up)return 0;
+    link_up=up;
+    n_zero(arp,sizeof arp);n_zero(pending,sizeof pending);
+    if(!up) {net_dhcp_stop();n_zero(&net_cfg,sizeof net_cfg);}
+    n_ip6_reset();
+    if(up)net_dhcp_start();
+    return 0;
+}
 struct net_counters net_counters_get(void) { return counters; }
 uint32_t n_source_address(uint32_t destination) {
     return net_is_loopback(destination)?NET_LOOPBACK:net_cfg.address;
@@ -76,7 +87,7 @@ int net_init(const struct net_device *device,uint64_t ticks) {
     local_head=local_count=0;
     n_udp_reset();n_tcp_reset();n_dhcp_reset();n_dns_reset();n_echo_reset();
     n_zero(&counters,sizeof counters);
-    physical_device=true;initialized=true;return 0;
+    physical_device=true;link_up=true;initialized=true;n_ip6_reset();return 0;
 }
 static int loopback_no_transmit(void *context,const uint8_t *frame,size_t length) {
     (void)context;(void)frame;(void)length;return -N_ENETDOWN;
@@ -84,7 +95,7 @@ static int loopback_no_transmit(void *context,const uint8_t *frame,size_t length
 void net_init_loopback(uint64_t ticks) {
     const struct net_device dev={.mac={2,0,0,0,0,1},.transmit=loopback_no_transmit};
     (void)net_init(&dev,ticks);
-    physical_device=false;
+    physical_device=false;link_up=false;n_ip6_reset();
 }
 static bool unicast_address(uint32_t ip) {
     return ip && ip!=NET_BROADCAST && !net_is_loopback(ip) && (ip>>28)<14 && (ip>>24)!=0;
@@ -114,7 +125,7 @@ void net_config_set(const struct net_config *config) {
 }
 struct net_config net_config_get(void) { return net_cfg; }
 
-static int frame_send(const uint8_t dst[6],uint16_t type,const void *data,size_t length) {
+int n_frame_send(const uint8_t dst[6],uint16_t type,const void *data,size_t length) {
     if(!initialized)return -N_ENETDOWN;
     if(length>NET_MTU)return -N_EMSGSIZE;
     uint8_t frame[NET_FRAME_MAX];
@@ -129,6 +140,7 @@ static int frame_send(const uint8_t dst[6],uint16_t type,const void *data,size_t
         counters.tx_frames++;counters.tx_bytes+=total;
         return 0;
     }
+    if(!net_link_up())return -N_ENETDOWN;
     int rc=net_dev.transmit(net_dev.context,frame,total);
     if(rc>=0) { counters.tx_frames++;counters.tx_bytes+=total; }
     return rc<0?rc:0;
@@ -139,7 +151,7 @@ static void arp_packet(uint16_t op,const uint8_t dest[6],uint32_t target) {
     n_copy(p+8,net_dev.mac,6);n_put32(p+14,net_cfg.address);
     if(op==2)n_copy(p+18,dest,6);
     n_put32(p+24,target);
-    (void)frame_send(dest,0x0806,p,sizeof p);
+    (void)n_frame_send(dest,0x0806,p,sizeof p);
 }
 static struct arp_entry *arp_find(uint32_t ip) {
     for(unsigned i=0;i<ARP_COUNT;i++)if(arp[i].used && arp[i].ip==ip)return &arp[i];
@@ -156,7 +168,7 @@ static struct arp_entry *arp_slot(uint32_t ip) {
     entry=&arp[oldest];n_zero(entry,sizeof *entry);
     entry->used=true;entry->ip=ip;entry->updated=net_ticks;return entry;
 }
-static bool mac_unicast(const uint8_t *mac) {
+bool n_mac_unicast(const uint8_t *mac) {
     if(mac[0]&1U)return false;
     for(unsigned i=0;i<6;i++)if(mac[i])return true;
     return false;
@@ -165,7 +177,7 @@ static void arp_input(const uint8_t *p,size_t n,const uint8_t srcmac[6]) {
     if(n<28 || n_get16(p)!=1 || n_get16(p+2)!=0x0800 || p[4]!=6 || p[5]!=4)return;
     unsigned op=n_get16(p+6);
     uint32_t src=n_get32(p+14),target=n_get32(p+24);
-    if((op!=1 && op!=2) || !mac_unicast(p+8) || !n_equal(srcmac,p+8,6))return;
+    if((op!=1 && op!=2) || !n_mac_unicast(p+8) || !n_equal(srcmac,p+8,6))return;
     if(!net_cfg.address || target!=net_cfg.address)return;
     if(src && src!=NET_BROADCAST && (src>>28)!=0xe) {
         struct arp_entry *entry=arp_slot(src);
@@ -211,7 +223,7 @@ static int ip_emit_part(const uint8_t mac[6],uint32_t src,uint8_t proto,uint32_t
     ip[8]=64;ip[9]=proto;n_put32(ip+12,src);n_put32(ip+16,dst);
     n_put16(ip+10,n_checksum(ip,20));
     if(length)n_copy(ip+20,payload,length);
-    return frame_send(mac,0x0800,ip,20+length);
+    return n_frame_send(mac,0x0800,ip,20+length);
 }
 static int ip_emit(const uint8_t mac[6],uint32_t src,uint8_t proto,uint32_t dst,const void *payload,size_t length) {
     return ip_emit_part(mac,src,proto,dst,payload,length,++next_ident,0,false,false);
@@ -354,11 +366,14 @@ static void ip_input(const uint8_t *p,size_t n,bool local) {
 static void receive_frame(const void *frame,size_t length,bool local) {
     if(!initialized || !frame || length<14 || length>NET_FRAME_MAX)return;
     const uint8_t *p=frame;
-    if(!n_equal(p,net_dev.mac,6) && !n_equal(p,broadcast_mac,6))return;
-    counters.rx_frames++;counters.rx_bytes+=length;
     uint16_t type=n_get16(p+12);
+    if(!local && !net_link_up())return;
+    if(!n_equal(p,net_dev.mac,6) && !n_equal(p,broadcast_mac,6) &&
+       !(type==0x86dd && n_ip6_mac_accept(p)))return;
+    counters.rx_frames++;counters.rx_bytes+=length;
     if(type==0x0806)arp_input(p+14,length-14,p+6);
     else if(type==0x0800)ip_input(p+14,length-14,local);
+    else if(type==0x86dd)n_ip6_input(p+14,length-14,local);
 }
 void net_receive(const void *frame,size_t length) { receive_frame(frame,length,false); }
 void net_poll(uint64_t ticks) {
@@ -366,7 +381,8 @@ void net_poll(uint64_t ticks) {
     net_ticks=ticks;
     for(unsigned i=0;i<REASSEMBLIES;i++)
         if(fragments[i].used && net_ticks-fragments[i].started>=REASSEMBLY_LIFE)fragments[i].used=false;
-    if(net_dev.poll)net_dev.poll(net_dev.context);
+    if(net_link_up() && net_dev.poll)net_dev.poll(net_dev.context);
+    n_ip6_tick();
     flush_pending();
     /* Bound work even if a local reply generates another frame. */
     for(unsigned n=0;n<LOCAL_QUEUE && local_count;n++) {

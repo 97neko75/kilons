@@ -1,5 +1,6 @@
 /* Session notification service. The public interface is
  * org.freedesktop.Notifications, with a native kilons popup window. */
+#include "../../kernel/include/kilons/version.h"
 #include "../kde/dbus_wire.h"
 #include "../kde/notification.h"
 #include "../gui/app.h"
@@ -100,7 +101,7 @@ static int handle(struct kw_message *m) {
     if(!strcmp(m->member,"GetServerInformation") && !*m->signature) {
         if(!reply_begin(m,"ssss",NULL,&body))return 0;
         kw_string(&output,"kilons notifications",0);kw_string(&output,"kilons",0);
-        kw_string(&output,"0.6.13",0);kw_string(&output,"1.3",0);return send_body(body);
+        kw_string(&output,KILONS_VERSION_STRING,0);kw_string(&output,"1.3",0);return send_body(body);
     }
     if(!strcmp(m->member,"CloseNotification") && !strcmp(m->signature,"u")) {
         uint32_t id;if(kw_read_u32(&m->body,&id)<0)return -1;

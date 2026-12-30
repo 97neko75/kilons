@@ -11,6 +11,7 @@ import sys
 import tempfile
 import uuid
 import zlib
+from kilons_version import release_version
 
 S = 512
 ALIGN = 2048
@@ -215,12 +216,13 @@ def create(args):
                                  ESP_START + ESP_SECTORS - 1, "kilons ESP")
         entries[256:384] = entry(ROOT_TYPE, root_id.bytes_le, ROOT_START,
                                  ROOT_START + root_sectors - 1, "kilons root")
-        cfg = (f"timeout: 3\ndefault_entry: 1\ninterface_branding: kilons v0.6.21\n"
-               f"/kilons v0.6.21\n    protocol: limine\n"
+        version = release_version()
+        cfg = (f"timeout: 3\ndefault_entry: 1\ninterface_branding: kilons {version}\n"
+               f"/kilons {version}\n    protocol: limine\n"
                f"    path: boot():/boot/kilons/kernel.elf\n"
                f"    module_path: boot():/boot/kilons/initrd.img\n"
                f"    module_string: rootfs-uuid-{root_id}-rw\n"
-               f"/kilons v0.6.21 recovery (read-only)\n"
+               f"/kilons {version} recovery (read-only)\n"
                f"    protocol: limine\n"
                f"    path: boot():/boot/kilons/kernel.elf\n"
                f"    module_path: boot():/boot/kilons/initrd.img\n"

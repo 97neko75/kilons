@@ -12,6 +12,8 @@ struct dns_query {
     int udp,tcp,result;
     uint16_t id;
     uint32_t address;
+    struct net6_addr address6;
+    bool ipv6;
     unsigned attempts,aliases;
     uint64_t sent,started;
     size_t query_len,written,received,expected;
@@ -60,7 +62,7 @@ static bool build_query(struct dns_query *q) {
         if(!q->name[i])break;
         start=i+1;
     }
-    q->query[pos++]=0;n_put16(q->query+pos,1);n_put16(q->query+pos+2,1);
+    q->query[pos++]=0;n_put16(q->query+pos,q->ipv6?28:1);n_put16(q->query+pos+2,1);
     q->query_len=pos+4;q->attempts=0;q->sent=0;return true;
 }
 static void close_io(struct dns_query *q) {
@@ -71,11 +73,11 @@ static void close_io(struct dns_query *q) {
 static void finish(struct dns_query *q,int result,uint32_t addr) {
     close_io(q);q->result=result;q->address=addr;q->state=DNS_DONE;
 }
-int net_dns_start(const char *name) {
+static int dns_start(const char *name,bool ipv6) {
     if(!net_ready() || !net_cfg.dns)return -N_ENETUNREACH;
     char normalized[DNS_NAME];if(!normalize(name,normalized))return -N_EINVAL;
     for(unsigned i=0;i<DNS_SLOTS;i++)if(queries[i].state==DNS_UNUSED) {
-        struct dns_query *q=&queries[i];n_zero(q,sizeof *q);q->udp=q->tcp=-1;
+        struct dns_query *q=&queries[i];n_zero(q,sizeof *q);q->udp=q->tcp=-1;q->ipv6=ipv6;
         size_t len=0;while(normalized[len])len++;
         n_copy(q->name,normalized,len+1);
         q->udp=net_udp_bind(0,0);
@@ -85,6 +87,15 @@ int net_dns_start(const char *name) {
         q->state=DNS_UDP;q->started=net_ticks;return (int)i;
     }
     return -N_ENOBUFS;
+}
+int net_dns_start(const char *name) {return dns_start(name,false);}
+int net_dns6_start(const char *name) {return dns_start(name,true);}
+int net_dns6_result(int h,struct net6_addr *address) {
+    if(h<0 || (unsigned)h>=DNS_SLOTS || queries[h].state==DNS_UNUSED)return -N_EBADF;
+    struct dns_query *q=&queries[h];if(!q->ipv6)return -N_EINVAL;
+    if(q->state!=DNS_DONE)return -N_EAGAIN;
+    if(!q->result && address)*address=q->address6;
+    return q->result;
 }
 int net_dns_result(int h,uint32_t *address) {
     if(h<0 || (unsigned)h>=DNS_SLOTS || queries[h].state==DNS_UNUSED)return -N_EBADF;
@@ -136,7 +147,7 @@ static int parse_answer(struct dns_query *q,const uint8_t *p,size_t n,uint32_t *
     if(n<12 || n_get16(p)!=q->id || (p[2]&0xf8U)!=0x80U || n_get16(p+4)!=1)return -N_EINVAL;
     size_t pos=12;char name[DNS_NAME];
     if(!read_name(p,n,&pos,name) || !same_name(name,q->name) || n-pos<4 ||
-       n_get16(p+pos)!=1 || n_get16(p+pos+2)!=1)return -N_EINVAL;
+       n_get16(p+pos)!=(q->ipv6?28:1) || n_get16(p+pos+2)!=1)return -N_EINVAL;
     pos+=4;
     if(p[2]&2U)return 1;
     unsigned rcode=p[3]&15U;
@@ -153,7 +164,12 @@ static int parse_answer(struct dns_query *q,const uint8_t *p,size_t n,uint32_t *
             pos+=10;
             if(rdlen>n-pos)return -N_EINVAL;
             if(klass==1 && same_name(name,target)) {
-                if(type==1 && rdlen==4) {
+                if(q->ipv6 && type==28 && rdlen==16) {
+                    struct net6_addr a;n_copy(a.bytes,p+pos,16);
+                    if(n6_zero(&a) || n6_multicast(&a))return -N_EINVAL;
+                    q->address6=a;return 0;
+                }
+                if(!q->ipv6 && type==1 && rdlen==4) {
                     uint32_t ip=n_get32(p+pos);
                     if(!ip || ip==NET_BROADCAST)return -N_EINVAL;
                     *addr=ip;return 0;

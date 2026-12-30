@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(kilons_kde_session VERSION 0.6.13 LANGUAGES C CXX)
+project(kilons_kde_session VERSION 0.6.23 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)

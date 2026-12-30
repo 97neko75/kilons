@@ -116,10 +116,10 @@ struct user_task {
     bool thread_parked;
     bool cancel_pending,cancel_disabled,cancel_async,cancel_point;
     uint64_t cancel_entry;
-    bool dns_pending;
+    bool dns_pending,dns_ipv6;
     int dns_handle;
     uint64_t dns_result_address;
-    bool echo_pending;
+    bool echo_pending,echo_ipv6;
     int echo_handle;
     uint64_t echo_result_address;
     struct user_context regs;
@@ -422,7 +422,7 @@ static void forget_task(struct user_task *t) {
     if(!t)return;
     if(t->memory){robust_owner_died(t);futex_unpin(t);}
     if(t->dns_pending)net_dns_cancel(t->dns_handle);
-    if(t->echo_pending)net_echo_cancel(t->echo_handle);
+    if(t->echo_pending){if(t->echo_ipv6)net6_echo_cancel(t->echo_handle);else net_echo_cancel(t->echo_handle);}
     discard_fpu_signals(t);
     if(t->memory && --t->memory->refs==0) {
         mapped_release_all(t);
@@ -1325,16 +1325,34 @@ static int dispatch(struct user_context *ctx) {
             struct net_config c=net_config_get();
             struct net_counters n=net_counters_get();
             struct kilons_net_info info={
-                .flags=net_has_device()?KILONS_NET_DEVICE:0,.dhcp_phase=net_dhcp_phase(),
+                .flags=(net_has_device()?KILONS_NET_DEVICE:0)|(net_link_up()?KILONS_NET_UP:0),.dhcp_phase=net_dhcp_phase(),
                 .address=c.address,.mask=c.mask,.gateway=c.gateway,.dns=c.dns,.mtu=NET_MTU,
                 .rx_frames=n.rx_frames,.tx_frames=n.tx_frames,.rx_bytes=n.rx_bytes,
                 .tx_bytes=n.tx_bytes,.invalid_ip=n.invalid_ip,.arp_timeouts=n.arp_timeouts};
             if(ctx->rdx!=sizeof info)rc=-22;
             else if(!vm_space_copyout(vm,ctx->rsi,&info,sizeof info))rc=-14;
+        } else if(ctx->rdi==KILONS_NET_INFO6) {
+            struct net6_info info;
+            if(ctx->rdx!=sizeof info)rc=-22;
+            else if((rc=net6_info_get(&info))==0 && !vm_space_copyout(vm,ctx->rsi,&info,sizeof info))rc=-14;
+        } else if(ctx->rdi==KILONS_NET_LINK || ctx->rdi==KILONS_NET_ADDR6_ADD || ctx->rdi==KILONS_NET_ADDR6_DEL) {
+            if(posix_effective_uid()!=0)rc=-1;
+            else if(ctx->rdi==KILONS_NET_LINK) {
+                uint32_t up;
+                if(ctx->rdx!=sizeof up)rc=-22;
+                else if(!vm_space_copyin(vm,&up,ctx->rsi,sizeof up))rc=-14;
+                else if(up>1)rc=-22;
+                else rc=net_link_set(up!=0);
+            } else {
+                struct kilons_net_addr6 a;
+                if(ctx->rdx!=sizeof a)rc=-22;
+                else if(!vm_space_copyin(vm,&a,ctx->rsi,sizeof a))rc=-14;
+                else rc=ctx->rdi==KILONS_NET_ADDR6_ADD?net6_address_add(&a.address,a.prefix):net6_address_del(&a.address);
+            }
         } else if(ctx->rdi==KILONS_NET_STATIC || ctx->rdi==KILONS_NET_DHCP) {
             if(posix_effective_uid()!=0)rc=-1;
             else if(ctx->rdi==KILONS_NET_DHCP) {
-                if(!net_has_device())rc=-100;
+                if(!net_link_up())rc=-100;
                 else {net_dhcp_start();if(net_dhcp_phase()==NET_DHCP_OFF)rc=-105;}
             } else {
                 struct kilons_net_static c;
@@ -1348,6 +1366,19 @@ static int dispatch(struct user_context *ctx) {
         } else rc=-22;
         ctx->rax=(uint64_t)(int64_t)rc;return 0;
     }
+    if(ctx->rax==KILONS_SYS_NET_PING6) {
+        struct vm_space *vm=&current_task->memory->space;
+        struct kilons_net_ping6_request req;
+        if(!vm_space_copyin(vm,&req,ctx->rdi,sizeof req) ||
+           !vm_space_check(vm,ctx->rsi,sizeof(struct kilons_net_ping6_reply),true)) {
+            ctx->rax=(uint64_t)-14;return 0;
+        }
+        int h=net6_echo_start(&req.address,req.timeout);
+        if(h<0){ctx->rax=(uint64_t)(int64_t)h;return 0;}
+        current_task->echo_pending=true;current_task->echo_ipv6=true;current_task->echo_handle=h;
+        current_task->echo_result_address=ctx->rsi;
+        current_task->regs=*ctx;current_task->reason=WAIT_ECHO;return 1;
+    }
     if(ctx->rax==KILONS_SYS_NET_PING) {
         struct vm_space *vm=&current_task->memory->space;
         if(ctx->rdi>UINT32_MAX || !ctx->rsi || ctx->rsi>10U*NET_HZ) {
@@ -1358,11 +1389,11 @@ static int dispatch(struct user_context *ctx) {
         }
         int h=net_echo_start((uint32_t)ctx->rdi,(unsigned)ctx->rsi);
         if(h<0){ctx->rax=(uint64_t)(int64_t)h;return 0;}
-        current_task->echo_pending=true;current_task->echo_handle=h;
+        current_task->echo_pending=true;current_task->echo_ipv6=false;current_task->echo_handle=h;
         current_task->echo_result_address=ctx->rdx;
         current_task->regs=*ctx;current_task->reason=WAIT_ECHO;return 1;
     }
-    if(ctx->rax==KILONS_SYS_RESOLVE) {
+    if(ctx->rax==KILONS_SYS_RESOLVE || ctx->rax==KILONS_SYS_RESOLVE6) {
         char name[254];
         unsigned i=0;
         for(;i<sizeof name;i++) {
@@ -1373,9 +1404,14 @@ static int dispatch(struct user_context *ctx) {
             if(!name[i])break;
         }
         if(i==sizeof name || !i){ctx->rax=(uint64_t)-22;return 0;}
-        int h=net_dns_start(name);
+        bool ipv6=ctx->rax==KILONS_SYS_RESOLVE6;
+        if(ipv6 && !vm_space_check(&current_task->memory->space,ctx->rsi,16,true)) {
+            ctx->rax=(uint64_t)-14;return 0;
+        }
+        int h=ipv6?net_dns6_start(name):net_dns_start(name);
         if(h<0){ctx->rax=(uint64_t)(int64_t)h;return 0;}
-        current_task->dns_pending=true;current_task->dns_handle=h;
+        current_task->dns_pending=true;current_task->dns_ipv6=ipv6;
+        current_task->dns_result_address=ctx->rsi;current_task->dns_handle=h;
         current_task->regs=*ctx;current_task->reason=WAIT_DNS;
         return 1;
     }
@@ -1980,7 +2016,7 @@ static void wake_waiters(void) {
             if(t->reason==WAIT_RECORD_LOCK)record_cancel_wait(t->pid);
             if(t->reason==WAIT_FIFO)posix_fifo_cancel(t->pid,t->opening_fd);
             if(t->reason==WAIT_DNS && t->dns_pending){net_dns_cancel(t->dns_handle);t->dns_pending=false;}
-            if(t->reason==WAIT_ECHO && t->echo_pending){net_echo_cancel(t->echo_handle);t->echo_pending=false;}
+            if(t->reason==WAIT_ECHO && t->echo_pending){if(t->echo_ipv6)net6_echo_cancel(t->echo_handle);else net_echo_cancel(t->echo_handle);t->echo_pending=false;}
             if(t->reason==WAIT_POLL || t->reason==WAIT_SIGNAL)signal_cancel_suspend(&t->signals);
             if(t->reason==WAIT_IO)t->regs.rip+=2;
             t->regs.rax=(uint64_t)-125;
@@ -1996,13 +2032,20 @@ static void wake_waiters(void) {
         }
         if(process_is_stopped(t->pid))continue;
         if(t->reason==WAIT_ECHO) {
-            struct net_echo_reply reply;
-            int rc=net_echo_result(t->echo_handle,&reply);
+            struct net_echo_reply reply={0};
+            uint32_t hop=0;uint64_t elapsed=0;
+            int rc=t->echo_ipv6?net6_echo_result(t->echo_handle,&hop,&elapsed):net_echo_result(t->echo_handle,&reply);
             if(rc!=-11 || sig) {
-                net_echo_cancel(t->echo_handle);t->echo_pending=false;
+                if(t->echo_ipv6)net6_echo_cancel(t->echo_handle);else net_echo_cancel(t->echo_handle);
+                t->echo_pending=false;
                 if(!sig && !rc) {
-                    struct kilons_net_ping_reply out={reply.address,reply.ttl,reply.elapsed_ticks};
-                    if(!vm_space_copyout(&t->memory->space,t->echo_result_address,&out,sizeof out))rc=-14;
+                    if(t->echo_ipv6) {
+                        struct kilons_net_ping6_reply out={hop,0,elapsed};
+                        if(!vm_space_copyout(&t->memory->space,t->echo_result_address,&out,sizeof out))rc=-14;
+                    } else {
+                        struct kilons_net_ping_reply out={reply.address,reply.ttl,reply.elapsed_ticks};
+                        if(!vm_space_copyout(&t->memory->space,t->echo_result_address,&out,sizeof out))rc=-14;
+                    }
                 }
                 t->regs.rax=(uint64_t)(int64_t)(sig?-4:rc);
                 (void)process_wake(t->pid);
@@ -2011,10 +2054,13 @@ static void wake_waiters(void) {
         }
         if(t->reason==WAIT_DNS) {
             uint32_t address=0;
-            int rc=net_dns_result(t->dns_handle,&address);
+            struct net6_addr addr6={{0}};
+            int rc=t->dns_ipv6?net_dns6_result(t->dns_handle,&addr6):net_dns_result(t->dns_handle,&address);
             if(rc!=-11 || sig) {
                 net_dns_cancel(t->dns_handle);t->dns_pending=false;
-                t->regs.rax=sig?(uint64_t)-4:rc<0?(uint64_t)(int64_t)rc:(uint64_t)address;
+                if(!sig && !rc && t->dns_ipv6 &&
+                   !vm_space_copyout(&t->memory->space,t->dns_result_address,addr6.bytes,16))rc=-14;
+                t->regs.rax=sig?(uint64_t)-4:rc<0?(uint64_t)(int64_t)rc:t->dns_ipv6?0:(uint64_t)address;
                 (void)process_wake(t->pid);
             }
             continue;

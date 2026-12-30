@@ -9,6 +9,26 @@ import tempfile
 import time
 
 
+def check_boot_markers(data):
+    """Require the early-kernel checks even when no keyboard tests are requested."""
+    markers = (
+        b"physical page allocator self-test passed",
+        b"virtual mapping self-test passed",
+        b"bootstrap heap self-test passed",
+        b"IDT/PIC/PIT initialized",
+        b"boot KILOFS module mounted read-only at /mnt/disk",
+        b"VFS regression PASS",
+        b"RAMFS regression PASS",
+        b"independent CR3 mappings selftest PASS",
+        b"P0 BOOT init process selected",
+        b"P0 BOOT init IO and VM verified",
+        b"P0 BOOT entering user iret",
+        b"P0 BOOT first user syscall nr=",
+    )
+    missing = [marker.decode() for marker in markers if marker not in data]
+    if missing:
+        raise RuntimeError("Missing boot markers: " + ", ".join(missing))
+
 def send_keys(monitor, keys):
     with selectors.DefaultSelector() as events:
         events.register(monitor.stdout, selectors.EVENT_READ)
@@ -45,7 +65,7 @@ def send_keys(monitor, keys):
             time.sleep(0.12)
 
 
-def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0):
+def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=False):
     header = (pathlib.Path(__file__).resolve().parents[1] / "kernel/include/kilons/version.h").read_text()
     version = re.search(r'^#define KILONS_VERSION_STRING "([^"]+)"$', header, re.M)[1].encode()
     log_dir = pathlib.Path(iso).resolve().parent / "guest-logs"
@@ -97,7 +117,9 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0):
             if diagnostic:
                 offset = wait_for(b"P0 BOOT init process selected", offset)
             offset = wait_for(b"pks$ ", offset)
-            if not diagnostic:
+            if boot_only:
+                check_boot_markers(log.read_bytes())
+            elif not diagnostic:
                 # Neither compact image contains the diagnostic programs.
                 # Successful exec is silent, so wait for command output.
                 if initramfs:
@@ -196,7 +218,7 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0):
             if any(err in data for err in errors):
                 raise RuntimeError(log.read_text(errors="replace"))
             print(log.read_text(errors="replace"))
-            print(f"QEMU {mode} boot and keyboard PASS", flush=True)
+            print(f"QEMU {mode} " + ("boot PASS" if boot_only else "boot and keyboard PASS"), flush=True)
         finally:
             if guest.poll() is None:
                 guest.terminate()
@@ -212,8 +234,11 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--initramfs", action="store_true")
     modes.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--boot-only", action="store_true", help="stop after the shell prompt")
     parser.add_argument("--soak-rounds", type=int, default=0)
     options = parser.parse_args()
     if options.soak_rounds and (not options.diagnostic or not 1 <= options.soak_rounds <= 100000):
         parser.error("--soak-rounds requires --diagnostic and a value in 1..100000")
-    exercise(options.iso, options.initramfs, options.diagnostic, options.soak_rounds)
+    if options.boot_only and (not options.diagnostic or options.soak_rounds):
+        parser.error("--boot-only requires --diagnostic and cannot be combined with --soak-rounds")
+    exercise(options.iso, options.initramfs, options.diagnostic, options.soak_rounds, options.boot_only)

@@ -894,7 +894,7 @@ static long transfer(bool writing,uint64_t a,uint64_t b,uint64_t c,bool pipe_ato
     }
     if(endpoint(backend)) {
         struct endpoint *s=endpoint(backend);
-        if(s->family==AF_INET && s->type==SOCK_DGRAM)
+        if((s->family==AF_INET || s->family==AF_INET6) && s->type==SOCK_DGRAM)
             return datagram_io(s,writing,b,c,0,0,0);
         return stream_io(s,writing,b,c,0);
     }
@@ -1123,6 +1123,53 @@ static int ipv4_name(uint64_t address,uint64_t lenptr,uint32_t ip,unsigned port)
     if(n)store_user(address,data,n);
     store_user(lenptr,&actual,sizeof actual);return 0;
 }
+/* sockaddr_in6 uses the standard 28-byte layout. Scope 2 identifies eth0. */
+static int ipv6_address(uint64_t address,uint64_t size,struct net6_addr *ip,unsigned *port,unsigned *scope) {
+    if(size<28)return -EINVAL;
+    if(!user_range(address,28,0))return -EFAULT;
+    const unsigned char *p=(const unsigned char *)(uintptr_t)address;
+    if(p[0]!=AF_INET6 || p[1])return -97;
+    *port=((unsigned)p[2]<<8)|p[3];
+    for(unsigned i=0;i<16;i++)ip->bytes[i]=p[8+i];
+    *scope=0;for(unsigned i=0;i<4;i++)((unsigned char *)scope)[i]=p[24+i];
+    if(*scope && *scope!=2)return -19;
+    return 0;
+}
+static int ipv6_name(uint64_t address,uint64_t lenptr,const struct net6_addr *ip,unsigned port,unsigned scope) {
+    if(!address)return lenptr?-EFAULT:0;
+    if(!lenptr || !user_range(lenptr,sizeof(unsigned),1))return -EFAULT;
+    unsigned cap=0;const unsigned char *p=(const unsigned char *)(uintptr_t)lenptr;
+    for(unsigned i=0;i<sizeof cap;i++)((unsigned char *)&cap)[i]=p[i];
+    unsigned char data[28]={AF_INET6,0,(unsigned char)(port>>8),(unsigned char)port};
+    for(unsigned i=0;i<16;i++)data[8+i]=ip->bytes[i];
+    for(unsigned i=0;i<4;i++)data[24+i]=((unsigned char *)&scope)[i];
+    unsigned n=cap<sizeof data?cap:sizeof data,actual=sizeof data;
+    if(n && !user_range(address,n,1))return -EFAULT;
+    if(n)store_user(address,data,n);
+    store_user(lenptr,&actual,sizeof actual);return 0;
+}
+static unsigned ipv6_scope(const struct net6_addr *ip) {
+    return ip->bytes[0]==0xfe && (ip->bytes[1]&0xc0)==0x80?2U:0U;
+}
+static int ipv6_bind(struct endpoint *s,const struct net6_addr *ip,unsigned port,unsigned scope) {
+    if(s->local_port)return -EINVAL;
+    if(!scope)scope=ipv6_scope(ip);
+    int h;
+    if(s->type==SOCK_DGRAM)h=net_udp6_bind(ip,(uint16_t)port);
+    else {
+        h=net_tcp6_open();
+        if(h>=0) {
+            int rc=net_tcp6_bind(h,ip,(uint16_t)port);
+            if(rc<0){net_tcp_close(h);return rc;}
+        }
+    }
+    if(h<0)return h;
+    struct net_peer local={0};
+    if(s->type==SOCK_DGRAM)(void)net_udp_name(h,&local);
+    else (void)net_tcp_name(h,&local,NULL);
+    s->net_handle=h;s->net_attached=true;s->local6=local.v6;
+    s->local_port=local.port;s->local_scope=scope;s->state=SOCK_BOUND;return 0;
+}
 static bool ipv4_port_used(struct endpoint *self,unsigned type,uint32_t ip,unsigned port) {
     for(unsigned i=0;i<SOCKET_PAIRS*2;i++) {
         struct endpoint *s=&sockets[i];
@@ -1188,8 +1235,31 @@ static struct endpoint *udp_destination(uint32_t ip,unsigned port,uint32_t sourc
     }
     return NULL;
 }
+static long datagram6_io(struct endpoint *s,bool writing,uint64_t buf,uint64_t size,unsigned flags,
+                         uint64_t address,uint64_t length) {
+    if(flags&~(MSG_DONTWAIT|(writing?MSG_NOSIGNAL:MSG_PEEK)))return -K_ENOTSUP;
+    if(writing) {
+        struct net6_addr dst=s->remote6;unsigned port=s->remote_port,scope=0;
+        if(address){int rc=ipv6_address(address,length,&dst,&port,&scope);if(rc<0)return rc;}
+        else if(s->state!=SOCK_CONNECTED)return -89;
+        if(size>NET_MTU-48U)return -90;
+        if(size && !user_range(buf,size,0))return -EFAULT;
+        if(!s->net_attached) {
+            struct net6_addr any={{0}};int rc=ipv6_bind(s,&any,0,0);if(rc<0)return rc;
+        }
+        return net_udp6_sendto(s->net_handle,(const void *)(uintptr_t)buf,(size_t)size,&dst,(uint16_t)port);
+    }
+    if(!s->net_attached)return -EAGAIN;
+    size_t cap=size>NET_UDP_MAX?NET_UDP_MAX:(size_t)size;
+    if(cap && !user_range(buf,cap,1))return -EFAULT;
+    struct net_peer src={0};
+    int rc=net_udp_recvfrom(s->net_handle,(void *)(uintptr_t)buf,cap,&src,(flags&MSG_PEEK)!=0);
+    if(rc>=0 && address){int n=ipv6_name(address,length,&src.v6,src.port,ipv6_scope(&src.v6));if(n<0)return n;}
+    return rc;
+}
 static long datagram_io(struct endpoint *s,bool writing,uint64_t buf,uint64_t size,unsigned flags,
                         uint64_t address,uint64_t length) {
+    if(s->family==AF_INET6)return datagram6_io(s,writing,buf,size,flags,address,length);
     if(flags&~(MSG_DONTWAIT|(writing?MSG_NOSIGNAL:MSG_PEEK)))return -K_ENOTSUP;
     if(writing) {
         uint32_t ip=s->remote_addr;unsigned port=s->remote_port;
@@ -1367,6 +1437,76 @@ static long internet_socket_call(uint64_t nr,struct endpoint *s,uint64_t b,uint6
     l->pending[tail]=(unsigned)(other-sockets);l->queued++;return 0;
 }
 
+static long internet6_socket_call(uint64_t nr,struct endpoint *s,uint64_t b,uint64_t c,uint64_t d) {
+    int status=socket_net_update(s);
+    if(nr==KILONS_SYS_CONNECT && s->connect_pending) {
+        if(status<0){s->connect_pending=false;socket_net_close(s);s->local_port=0;s->state=SOCK_NEW;return status;}
+        if(s->state==SOCK_CONNECTED){s->connect_pending=false;return 0;}
+        return -EAGAIN;
+    }
+    if(nr==KILONS_SYS_GETSOCKNAME || nr==KILONS_SYS_GETPEERNAME) {
+        if(nr==KILONS_SYS_GETPEERNAME && s->state!=SOCK_CONNECTED)return status<0?status:-107;
+        if(s->net_attached && s->type==SOCK_STREAM) {
+            struct net_peer local={0},remote={0};
+            if(!net_tcp_name(s->net_handle,&local,&remote)) {
+                s->local6=local.v6;s->local_port=local.port;
+                if(s->state==SOCK_CONNECTED){s->remote6=remote.v6;s->remote_port=remote.port;}
+            }
+        }
+        return nr==KILONS_SYS_GETPEERNAME?ipv6_name(b,c,&s->remote6,s->remote_port,s->remote_scope):
+                                           ipv6_name(b,c,&s->local6,s->local_port,s->local_scope);
+    }
+    if(nr==KILONS_SYS_LISTEN) {
+        if(s->type!=SOCK_STREAM)return -95;
+        if(!s->local_port){struct net6_addr any={{0}};int rc=ipv6_bind(s,&any,0,0);if(rc<0)return rc;}
+        if(s->state!=SOCK_BOUND && s->state!=SOCK_LISTENING)return -22;
+        int backlog=(int)b;s->backlog=backlog<=0?1U:(unsigned)backlog>KILONS_LISTEN_MAX?KILONS_LISTEN_MAX:(unsigned)backlog;
+        int rc=net_tcp_listen(s->net_handle,s->backlog);if(rc<0)return rc;
+        s->state=SOCK_LISTENING;return 0;
+    }
+    if(nr==KILONS_SYS_ACCEPT || nr==KILONS_SYS_ACCEPT4) {
+        if(s->type!=SOCK_STREAM || s->state!=SOCK_LISTENING)return -22;
+        unsigned flags=nr==KILONS_SYS_ACCEPT4?(unsigned)d:0;
+        if(flags&~(SOCK_CLOEXEC|SOCK_CLOFORK|SOCK_NONBLOCK))return -EINVAL;
+        int fd=find_free_fd(0);if(fd<0)return fd;
+        int index=socket_allocate();if(index<0)return -K_ENFILE;
+        struct net_peer local={0},remote={0};int h=net_tcp_accept(s->net_handle,&remote);if(h<0)return h;
+        struct endpoint *a=&sockets[index];a->refs=1;a->family=AF_INET6;a->type=SOCK_STREAM;
+        a->state=SOCK_CONNECTED;a->accepted=true;a->net_attached=true;a->net_handle=h;
+        (void)net_tcp_name(h,&local,NULL);a->local6=local.v6;a->local_port=local.port;
+        a->remote6=remote.v6;a->remote_port=remote.port;
+        a->local_scope=ipv6_scope(&a->local6);a->remote_scope=ipv6_scope(&a->remote6);
+        if(b){int rc=ipv6_name(b,c,&a->remote6,a->remote_port,a->remote_scope);if(rc<0){socket_release(a);return rc;}}
+        a->flags=flags&SOCK_NONBLOCK;
+        task_fds[fd]=(struct task_fd){SOCKET_BASE-index,VFS_READ|VFS_WRITE,1};
+        active_io->fd_flags[fd]=descriptor_flags(flags);return fd;
+    }
+    if(nr!=KILONS_SYS_BIND && nr!=KILONS_SYS_CONNECT)return -ENOSYS;
+    struct net6_addr ip;unsigned port,scope;
+    int rc=ipv6_address(b,c,&ip,&port,&scope);if(rc<0)return rc;
+    if(nr==KILONS_SYS_BIND) {
+        if(s->state!=SOCK_NEW)return -22;
+        return ipv6_bind(s,&ip,port,scope);
+    }
+    if(s->type==SOCK_STREAM && s->state==SOCK_CONNECTED)return -106;
+    if(s->state==SOCK_CONNECTING)return -115;
+    if(s->state!=SOCK_NEW && s->state!=SOCK_BOUND && !(s->type==SOCK_DGRAM && s->state==SOCK_CONNECTED))return -22;
+    if(!port)return -22;
+    if(!s->net_attached) {
+        struct net6_addr any={{0}};rc=ipv6_bind(s,&any,0,0);if(rc<0)return rc;
+    }
+    s->remote6=ip;s->remote_port=port;s->remote_scope=scope?scope:ipv6_scope(&ip);
+    if(s->type==SOCK_DGRAM) {
+        rc=net_udp6_connect(s->net_handle,&ip,(uint16_t)port);if(rc<0)return rc;
+        s->state=SOCK_CONNECTED;return 0;
+    }
+    rc=net_tcp6_connect(s->net_handle,&ip,(uint16_t)port);
+    if(rc!=-115)return rc;
+    s->state=SOCK_CONNECTING;
+    if(s->flags&O_NONBLOCK)return -115;
+    s->connect_pending=true;return -EAGAIN;
+}
+
 /* Copy a pathname sockaddr into a bounded kernel buffer. Abstract names
  * have no filesystem representation and are deliberately unsupported. */
 static int unix_address(uint64_t addr,uint64_t size,char path[KILONS_UNIX_PATH_MAX])
@@ -1409,10 +1549,10 @@ static struct kilons_ucred socket_credentials(void)
 static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
     if(nr==KILONS_SYS_SOCKET) {
-        if(a!=AF_UNIX && a!=AF_INET)return -97;
+        if(a!=AF_UNIX && a!=AF_INET && a!=AF_INET6)return -97;
         unsigned type=(unsigned)(b&~(uint64_t)(SOCK_CLOEXEC|SOCK_CLOFORK|SOCK_NONBLOCK));
-        if(type!=SOCK_STREAM && !(a==AF_INET && type==SOCK_DGRAM))return -94;
-        if(c && !(a==AF_INET && ((type==SOCK_STREAM && c==IPPROTO_TCP) ||
+        if(type!=SOCK_STREAM && !((a==AF_INET || a==AF_INET6) && type==SOCK_DGRAM))return -94;
+        if(c && !((a==AF_INET || a==AF_INET6) && ((type==SOCK_STREAM && c==IPPROTO_TCP) ||
                                    (type==SOCK_DGRAM && c==IPPROTO_UDP))))return -93;
         int fd=find_free_fd(0);if(fd<0)return fd;
         int index=socket_allocate();if(index<0)return -K_ENFILE;
@@ -1425,6 +1565,7 @@ static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
     struct endpoint *s=endpoint(task_fds[a].backend);
     if(!s)return -88;
     if(s->family==AF_INET)return internet_socket_call(nr,s,b,c,d);
+    if(s->family==AF_INET6)return internet6_socket_call(nr,s,b,c,d);
     if(nr==KILONS_SYS_GETSOCKNAME || nr==KILONS_SYS_GETPEERNAME) {
         if(nr==KILONS_SYS_GETPEERNAME && s->state!=SOCK_CONNECTED)return -107;
         return unix_name(b,c,nr==KILONS_SYS_GETPEERNAME?peer(s)->address:s->address);
@@ -1569,10 +1710,11 @@ long posix_socket_message(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t 
     if(!writing && nr!=KILONS_SYS_RECV)return -ENOSYS;
     if(d&~(uint64_t)(MSG_DONTWAIT|(writing?MSG_NOSIGNAL:MSG_PEEK)))return -K_ENOTSUP;
     if(c>INT64_MAX)return -EINVAL;
-    if(side->family==AF_INET && side->type==SOCK_DGRAM)
+    if((side->family==AF_INET || side->family==AF_INET6) && side->type==SOCK_DGRAM)
         return datagram_io(side,writing,b,c,(unsigned)d,e,f);
     if(e && !writing) {
         int rc=side->family==AF_INET?ipv4_name(e,f,side->remote_addr,side->remote_port):
+            side->family==AF_INET6?ipv6_name(e,f,&side->remote6,side->remote_port,side->remote_scope):
             unix_name(e,f,peer(side)->address);
         if(rc<0)return rc;
     }

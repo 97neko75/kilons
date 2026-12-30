@@ -57,4 +57,28 @@ uint32_t n_source_address(uint32_t destination);
 void n_echo_reset(void);
 void n_icmp_port_unreachable(uint32_t src,const uint8_t *ip,size_t header,const uint8_t *payload,size_t length);
 void n_echo_input(uint32_t src,uint32_t dst,uint8_t ttl,const uint8_t *p,size_t n);
+/* IPv6 and link-layer integration. */
+int n_frame_send(const uint8_t dst[6],uint16_t type,const void *,size_t);
+bool n_mac_unicast(const uint8_t *);
+uint16_t n_transport6_sum(const struct net6_addr *,const struct net6_addr *,uint8_t,const void *,size_t);
+int n_ip6_send(const struct net6_addr *,uint8_t,const struct net6_addr *,const void *,size_t);
+void n_ip6_input(const uint8_t *,size_t,bool);
+void n_ip6_reset(void);
+void n_ip6_tick(void);
+bool n_ip6_accept(const struct net6_addr *);
+bool n_ip6_mac_accept(const uint8_t *);
+void n_tcp6_mtu(const struct net6_addr *,const struct net6_addr *,const uint8_t *,unsigned,unsigned);
+void n_udp6_error(const struct net6_addr *,const struct net6_addr *,const uint8_t *,int);
+void n_tcp6_input(const struct net6_addr *,const struct net6_addr *,const uint8_t *,size_t);
+bool n_udp6_input(const struct net6_addr *,const struct net6_addr *,const uint8_t *,size_t);
+static inline bool n6_equal(const struct net6_addr *a,const struct net6_addr *b) {return n_equal(a->bytes,b->bytes,16);}
+static inline bool n6_zero(const struct net6_addr *a) {
+    static const struct net6_addr zero={{0}};return n6_equal(a,&zero);
+}
+static inline bool n6_loop(const struct net6_addr *a) {
+    static const struct net6_addr loop={{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}};
+    return n6_equal(a,&loop);
+}
+static inline bool n6_link(const struct net6_addr *a) {return a->bytes[0]==0xfe && (a->bytes[1]&0xc0)==0x80;}
+static inline bool n6_multicast(const struct net6_addr *a) {return a->bytes[0]==0xff;}
 #endif

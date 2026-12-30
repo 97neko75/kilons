@@ -6,7 +6,7 @@
 struct toy_context toys;
 union global_union this;
 char toybuf[4096], libbuf[4096];
-const char *toybox_version = "887dc659 (kilons v0.6.21 port)";
+const char *toybox_version = "887dc659 (kilons v0.6.22 port)";
 static struct toy_list applets[] = {
 #define TOY(n, fn, opt, help) {#n, fn, opt, 0, help},
 #include "applets.h"

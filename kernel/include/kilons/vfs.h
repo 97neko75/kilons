@@ -4,7 +4,7 @@
 #include <kilons/file_time.h>
 #include <stdint.h>
 #include "../../../include/statvfs_abi.h"
-/* Kernel-only prototype. Descriptor numbers 0..2 are reserved for the
+/* Kernel VFS interface. Descriptor numbers 0..2 are reserved for the
  * process-local terminal descriptors; Ring 3 syscalls use this layer. */
 #define VFS_DESCRIPTOR_COUNT 1024
 #define VFS_DIRECTORY 32U

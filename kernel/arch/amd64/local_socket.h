@@ -10,6 +10,8 @@ struct endpoint {
     struct kilons_ucred owner,peer_cred;
     unsigned family,type;
     uint32_t local_addr,remote_addr;
+    struct net6_addr local6,remote6;
+    unsigned local_scope,remote_scope;
     unsigned local_port,remote_port;
     unsigned packet_head,packet_count;
     struct { unsigned length,port;uint32_t address; } packets[16];

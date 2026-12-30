@@ -28,8 +28,8 @@ ROOTFS ?= $(BUILD)/rootfs.kilofs
 TEST_ROOTFS := $(BUILD)/rootfs-test.kilofs
 BLOCKS ?= 4096
 TEST_BLOCKS ?= 8192
-NET_SRCS := kernel/net/core.c kernel/net/tcp.c kernel/net/udp.c kernel/net/dhcp.c kernel/net/dns.c kernel/net/icmp.c
-OBJS := $(BUILD)/usb_host.o $(BUILD)/xhci.o $(BUILD)/usb_hid.o $(BUILD)/smp.o $(BUILD)/ahci.o $(BUILD)/nvme.o $(BUILD)/smp_topology.o $(BUILD)/madt.o $(BUILD)/pci.o $(BUILD)/e1000.o $(patsubst kernel/net/%.c,$(BUILD)/net_%.o,$(NET_SRCS)) $(BUILD)/user_signal.o $(BUILD)/wall_clock.o $(BUILD)/fpu.o $(BUILD)/boot.o $(BUILD)/limine.o $(BUILD)/kernel.o $(BUILD)/console.o $(BUILD)/serial.o $(BUILD)/physical.o $(BUILD)/keyboard.o $(BUILD)/interrupt.o $(BUILD)/interrupt_stubs.o $(BUILD)/virtual.o $(BUILD)/heap.o $(BUILD)/tss.o $(BUILD)/process.o $(BUILD)/block.o $(BUILD)/boot_module.o $(BUILD)/ata_pio.o $(BUILD)/fat32_vfs.o $(BUILD)/ramfs.o $(BUILD)/vfs.o $(BUILD)/power.o $(BUILD)/ring3.o $(BUILD)/exec_args.o $(BUILD)/ring3_entry.o $(BUILD)/posix.o $(BUILD)/record_lock.o
+NET_SRCS := kernel/net/ipv6.c kernel/net/core.c kernel/net/tcp.c kernel/net/udp.c kernel/net/dhcp.c kernel/net/dns.c kernel/net/icmp.c
+OBJS := $(BUILD)/pcnet.o $(BUILD)/usb_host.o $(BUILD)/xhci.o $(BUILD)/usb_hid.o $(BUILD)/smp.o $(BUILD)/ahci.o $(BUILD)/nvme.o $(BUILD)/smp_topology.o $(BUILD)/madt.o $(BUILD)/pci.o $(BUILD)/e1000.o $(patsubst kernel/net/%.c,$(BUILD)/net_%.o,$(NET_SRCS)) $(BUILD)/user_signal.o $(BUILD)/wall_clock.o $(BUILD)/fpu.o $(BUILD)/boot.o $(BUILD)/limine.o $(BUILD)/kernel.o $(BUILD)/console.o $(BUILD)/serial.o $(BUILD)/physical.o $(BUILD)/keyboard.o $(BUILD)/interrupt.o $(BUILD)/interrupt_stubs.o $(BUILD)/virtual.o $(BUILD)/heap.o $(BUILD)/tss.o $(BUILD)/process.o $(BUILD)/block.o $(BUILD)/boot_module.o $(BUILD)/ata_pio.o $(BUILD)/fat32_vfs.o $(BUILD)/ramfs.o $(BUILD)/vfs.o $(BUILD)/power.o $(BUILD)/ring3.o $(BUILD)/exec_args.o $(BUILD)/ring3_entry.o $(BUILD)/posix.o $(BUILD)/record_lock.o
 .PHONY: all clean iso run run-fat32
 all: $(BUILD)/kilons.elf
 $(BUILD):
@@ -84,13 +84,9 @@ $(BUILD)/scheduler.o: kernel/process/scheduler.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/fat32_vfs.o: kernel/filesystem/fat32_vfs.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(BUILD)/fat32.o: kernel/filesystem/fat32.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/ramfs.o: kernel/filesystem/ramfs.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/vfs.o: kernel/filesystem/vfs/vfs.c include/dirent.h kernel/include/kilons/irq_guard.h | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
-$(BUILD)/iso9660.o: kernel/filesystem/iso9660.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/power.o: kernel/arch/amd64/power.c kernel/include/kilons/memory.h kernel/include/kilons/limine.h kernel/include/kilons/power.h kernel/include/kilons/io.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -115,7 +111,7 @@ iso: $(BUILD)/kilons.iso
 test-iso: $(BUILD)/kilons-test.iso
 $(BUILD)/kilons.iso: $(BUILD)/kilons.elf $(ROOTFS)
 $(BUILD)/kilons.iso: private IMAGE_ROOT := $(ROOTFS)
-$(BUILD)/kilons-test.iso: $(BUILD)/kilons-test.elf $(TEST_ROOTFS) tests/iso-hello.txt
+$(BUILD)/kilons-test.iso: $(BUILD)/kilons-test.elf $(TEST_ROOTFS)
 $(BUILD)/kilons-test.iso: private IMAGE_ROOT := $(TEST_ROOTFS)
 $(BUILD)/kilons-test.iso: private ISO_DIR := $(BUILD)/iso-test
 $(BUILD)/kilons-ata.iso: private IMAGE_ROOT := $(ROOTFS)
@@ -140,7 +136,6 @@ $(BUILD)/kilons.iso $(BUILD)/kilons-test.iso $(BUILD)/kilons-ata.iso $(BUILD)/ki
 	cp $(LIMINE_BINARY)/limine-bios-cd.bin $(ISO_LIMINE_DIR)/limine-bios-cd.bin
 	cp $(LIMINE_BINARY)/limine-uefi-cd.bin $(ISO_LIMINE_DIR)/limine-uefi-cd.bin
 	cp $(LIMINE_BINARY)/BOOTX64.EFI $(ISO_DIR)/EFI/BOOT/BOOTX64.EFI
-	$(if $(filter tests/iso-hello.txt,$^),cp tests/iso-hello.txt $(ISO_DIR)/HELLO.TXT)
 	xorriso -as mkisofs -R -r -J \
 		-b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
 		-hfsplus -apm-block-size 2048 \
@@ -320,7 +315,7 @@ INIT_MAIN := signalprobe
 UTILITIES := $(basename $(notdir $(wildcard system/bin/*.c)))
 # Explicitly classify new binaries before exposing them on the boot image.
 BASE_COMMANDS := basename cat chmod cksum clear cmp cp cut date df dirname echo env false \
-	dmesg getconf glestest gpu3d head help id ip kilons-install lsblk nslookup ping kdecheck kill kstart knotify-send ln ls mkdir mkfifo mv printf pwd rm rmdir sleep sort soundctl \
+	dmesg getconf glestest gpu3d head help id ip kilons-install lsblk nslookup ping kdecheck kill kstart knotify-send ln ls mkdir mkfifo mv netprobe printf pwd rm rmdir sleep sort soundctl \
 	stat stty tail tee test touch true tty uname uniq v06check wavplay wavrecord wc
 TEST_COMMANDS := nativecccheck sync24check posix24check p0check intrcheck kregress posixcheck preempt usercheck buscheck kdeactivated kdebuscheck mediacheck dlcheck soak
 ifneq ($(sort $(BASE_COMMANDS) $(TEST_COMMANDS)),$(sort $(UTILITIES)))
@@ -472,7 +467,7 @@ TEST_PROGRAMS += cxxcheck
 USER_ROOTFS_ELFS += $(BUILD)/user_cxxcheck.elf
 $(BUILD)/user_cxxcheck.elf: tests/cxx_smoke.cpp $(BUILD)/crt0.o $(BUILD)/libc.a $(BUILD)/libkilons-cxx.a $(wildcard system/cxx/include/*)
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pie -m64 -mno-red-zone -mno-avx -mno-mmx -Isystem/cxx/include -Isystem/libc/include $(USER_LINK) $< $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a $(BUILD)/libc.a -o $@
-$(BUILD)/user_knotify.elf: system/services/knotify.c system/kde/dbus_wire.c system/kde/notification.c system/kde/dbus_wire.h system/kde/notification.h $(BUILD)/libkilons-gui.a $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
+$(BUILD)/user_knotify.elf: system/services/knotify.c kernel/include/kilons/version.h system/kde/dbus_wire.c system/kde/notification.c system/kde/dbus_wire.h system/kde/notification.h $(BUILD)/libkilons-gui.a $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
 	$(CC) $(USER_CFLAGS) -Isystem/libc/include $(USER_LINK) system/services/knotify.c system/kde/dbus_wire.c system/kde/notification.c $(BUILD)/crt0.o $(BUILD)/libkilons-gui.a $(BUILD)/libc.a -o $@
 $(BUILD)/user_kstatushost.elf: system/services/kstatushost.c system/kde/dbus_wire.c system/kde/service.c system/kde/dbus_wire.h system/kde/service.h $(GUI_HEADERS) $(BUILD)/libkilons-gui.a $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
 	$(CC) $(USER_CFLAGS) -Isystem/libc/include $(USER_LINK) system/services/kstatushost.c system/kde/dbus_wire.c system/kde/service.c $(BUILD)/crt0.o $(BUILD)/libkilons-gui.a $(BUILD)/libc.a -o $@
@@ -597,7 +592,7 @@ check-p0: | $(BUILD)
 # cannot verify real interrupts, CR3, ELFs or Limine module placement.
 .PHONY: check-qemu-p0
 check-qemu-p0: test-iso
-	sh tests/qemu_p0_smoke.sh
+	python3 -B tests/qemu_core_test.py $(BUILD)/kilons-test.iso --diagnostic --boot-only
 
 # Optional hosted AddressSanitizer + UndefinedBehaviorSanitizer P0 suite.
 # This is not a substitute for QEMU/real-CPU privilege and IRQ checks.
@@ -639,7 +634,7 @@ check-exec: | $(BUILD)
 	$(BUILD)/host_exec_search
 
 .PHONY: check-core check-core-guest
-check-core: all $(BUILD)/iso9660.o $(BUILD)/fat32.o check-console-input check check-exec check-pks check-p0 check-kilofs check-kilofs-fault check-vfs-kilofs check-boot-root check-initramfs check-boot-corrupt check-boot-menu check-sysroot
+check-core: all check-console-input check check-exec check-pks check-p0 check-kilofs check-kilofs-fault check-vfs-kilofs check-boot-root check-initramfs check-boot-corrupt check-boot-menu check-sysroot
 .PHONY: check-iso
 check-iso: iso test-iso
 	python3 tests/check_limine_menu.py --objcopy "$(OBJCOPY)" \
@@ -811,6 +806,8 @@ check-core: check-pci
 
 
 # Polled Ethernet and protocol stack.
+$(BUILD)/pcnet.o: kernel/devices/pcnet.c kernel/include/kilons/net.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/e1000.o: kernel/devices/e1000.c kernel/include/kilons/net.h kernel/include/kilons/pci.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/net_%.o: kernel/net/%.c kernel/net/internal.h kernel/include/kilons/net.h | $(BUILD)
@@ -820,10 +817,14 @@ $(BUILD)/net_%.o: kernel/net/%.c kernel/net/internal.h kernel/include/kilons/net
 .PHONY: check-network
 check-network: check-p0
 	sh tests/run_network_tests.sh
+	python3 -B tests/test_ipv6_ethernet_peer.py
 check-core: check-network
-.PHONY: check-network-guest check-network-sanitize
+.PHONY: check-network-guest check-ipv6-guest check-network-sanitize
 check-network-guest: iso
 	python3 -B tests/qemu_network_test.py $(BUILD)/kilons.iso
+check-ipv6-guest: iso
+	python3 -B tests/qemu_ipv6_test.py $(BUILD)/kilons.iso
+check-network-guest: check-ipv6-guest
 check-network-sanitize:
 	SANITIZE=1 sh tests/run_network_tests.sh
 
@@ -1334,3 +1335,10 @@ check-installed-boot-host: install-disk
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_installed_boot_test.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c -o $(BUILD)/host_installed_boot_test
 	$(BUILD)/host_installed_boot_test "$(INSTALL_DISK)"
 check-install: check-installed-boot-host
+
+# Release inventory and source evidence are checked independently of guest tests.
+.PHONY: check-audit
+check-audit:
+	python3 -B tools/audit-unfinished.py --check
+
+check-core: check-audit
