@@ -110,5 +110,3 @@ make check-desktop-guest
 不喜欢也没关系。（呜呜呜呜）
 
 AI辅助开发
-
-本仓库禁止Claude使用
