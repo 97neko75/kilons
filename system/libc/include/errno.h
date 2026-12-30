@@ -3,7 +3,18 @@ extern "C" {
 #endif
 #ifndef KILONS_ERRNO_H
 #define KILONS_ERRNO_H
-extern int errno;
+#ifdef __cplusplus
+extern thread_local int errno;
+#else
+extern _Thread_local int errno;
+#endif
+/* The standard requires errno to be a macro, including when backed by TLS. */
+#ifndef errno
+#define errno errno
+#endif
+#define ECANCELED 125
+#define EOWNERDEAD 130
+#define ENOTRECOVERABLE 131
 #define ENXIO 6
 #define EIO 5
 #define EDOM 33
@@ -26,6 +37,7 @@ extern int errno;
 #define ENOENT 2
 #define ECHILD 10
 #define EAGAIN 11
+#define EINPROGRESS 115
 #define EACCES 13
 #define EBUSY 16
 #define EDEADLK 35
@@ -52,9 +64,13 @@ extern int errno;
 #define EILSEQ 84
 #define EADDRINUSE 98
 #define EADDRNOTAVAIL 99
+#define ENETDOWN 100
 #define ENETUNREACH 101
+#define EHOSTUNREACH 113
+#define ENOBUFS 105
 #define EISCONN 106
 #define ENOTCONN 107
+#define ETIMEDOUT 110
 #define ECONNREFUSED 111
 #define EMSGSIZE 90
 #define EDESTADDRREQ 89

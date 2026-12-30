@@ -4,6 +4,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "../../include/tls_abi.h"
+#include "syscall_internal.h"
 
 struct block {
     struct block *next;
@@ -22,6 +24,19 @@ struct arena {
 #define ARENA_HEADER ((sizeof(struct arena)+ALIGNMENT-1)&~(ALIGNMENT-1))
 
 static struct arena *arenas;
+static unsigned arena_lock;
+static void lock_arenas(void) {
+    while(__atomic_exchange_n(&arena_lock,1,__ATOMIC_ACQUIRE))
+        (void)k_syscall3(KILONS_SYS_FUTEX_WAIT,(long)&arena_lock,1,0);
+}
+static void unlock_arenas(void) {
+    __atomic_store_n(&arena_lock,0,__ATOMIC_RELEASE);
+    (void)k_syscall3(KILONS_SYS_FUTEX_WAKE,(long)&arena_lock,1,0);
+}
+void k_malloc_before_fork(void) {lock_arenas();}
+void k_malloc_after_parent_fork(void) {unlock_arenas();}
+/* The fork child has only the calling thread. */
+void k_malloc_after_fork(void) {__atomic_store_n(&arena_lock,0,__ATOMIC_RELAXED);}
 
 static void *payload(struct block *block) { return (char *)block+BLOCK_HEADER; }
 
@@ -34,7 +49,7 @@ static void split(struct block *block,size_t size)
     block->size=size;
 }
 
-void *malloc(size_t size)
+static void *malloc_unlocked(size_t size)
 {
     if(!size)size=1;
     if(size>SIZE_MAX-(ALIGNMENT-1)){errno=ENOMEM;return NULL;}
@@ -60,7 +75,7 @@ void *malloc(size_t size)
     return payload(block);
 }
 
-void free(void *ptr)
+static void free_unlocked(void *ptr)
 {
     if(!ptr)return;
     int saved=errno;
@@ -89,6 +104,65 @@ void free(void *ptr)
     }
 }
 
+void *malloc(size_t size) {
+    lock_arenas();
+    void *result=malloc_unlocked(size);
+    unlock_arenas();return result;
+}
+void free(void *ptr) {
+    if(!ptr)return;
+    lock_arenas();free_unlocked(ptr);unlock_arenas();
+}
+
+/* Carve an aligned block from a normal allocation. Both pieces retain
+ * ordinary block headers, so free and realloc need no special pointer form. */
+static void *aligned_unlocked(size_t alignment,size_t size)
+{
+    if(alignment<sizeof(void *) || (alignment&(alignment-1))) {
+        errno=EINVAL;return NULL;
+    }
+    if(alignment<=ALIGNMENT)return malloc_unlocked(size);
+    if(alignment>SIZE_MAX-BLOCK_HEADER || size>SIZE_MAX-alignment-BLOCK_HEADER) {
+        errno=ENOMEM;return NULL;
+    }
+    void *raw=malloc_unlocked(size+alignment+BLOCK_HEADER);
+    if(!raw)return NULL;
+    struct block *first=(struct block *)((char *)raw-BLOCK_HEADER);
+    uintptr_t start=(uintptr_t)raw;
+    uintptr_t aligned=(start+alignment-1)&~(uintptr_t)(alignment-1);
+    size_t prefix=aligned-start;
+    if(prefix && prefix<BLOCK_HEADER+ALIGNMENT) {
+        aligned+=alignment;prefix=aligned-start;
+    }
+    if(!prefix) {split(first,((size?size:1)+ALIGNMENT-1)&~(ALIGNMENT-1));return raw;}
+    struct block *chosen=(struct block *)(aligned-BLOCK_HEADER);
+    *chosen=(struct block){first->next,first->size-prefix,0};
+    first->size=prefix-BLOCK_HEADER;
+    first->next=chosen;
+    first->available=1;
+    size_t rounded=((size?size:1)+ALIGNMENT-1)&~(ALIGNMENT-1);
+    split(chosen,rounded);
+    return (void *)aligned;
+}
+void *aligned_alloc(size_t alignment,size_t size)
+{
+    if(!alignment || size%alignment) {errno=EINVAL;return NULL;}
+    lock_arenas();
+    void *p=aligned_unlocked(alignment,size);
+    unlock_arenas();return p;
+}
+int posix_memalign(void **out,size_t alignment,size_t size)
+{
+    if(!out || alignment<sizeof(void *) || (alignment&(alignment-1)))return EINVAL;
+    int saved=errno;
+    lock_arenas();
+    void *p=aligned_unlocked(alignment,size);
+    unlock_arenas();
+    errno=saved;
+    if(!p)return ENOMEM;
+    *out=p;return 0;
+}
+
 void *calloc(size_t count,size_t size)
 {
     if(size && count>SIZE_MAX/size){errno=ENOMEM;return NULL;}
@@ -98,10 +172,10 @@ void *calloc(size_t count,size_t size)
     return ptr;
 }
 
-void *realloc(void *ptr,size_t size)
+static void *realloc_unlocked(void *ptr,size_t size)
 {
-    if(!ptr)return malloc(size);
-    if(!size){free(ptr);return NULL;}
+    if(!ptr)return malloc_unlocked(size);
+    if(!size){free_unlocked(ptr);return NULL;}
     struct block *block=(struct block *)((char *)ptr-BLOCK_HEADER);
     if(size>SIZE_MAX-(ALIGNMENT-1)){errno=ENOMEM;return NULL;}
     size_t aligned=(size+ALIGNMENT-1)&~(ALIGNMENT-1);
@@ -113,11 +187,16 @@ void *realloc(void *ptr,size_t size)
         split(block,aligned);
         return ptr;
     }
-    void *next=malloc(size);
+    void *next=malloc_unlocked(size);
     if(!next)return NULL;
     memcpy(next,ptr,block->size);
-    free(ptr);
+    free_unlocked(ptr);
     return next;
+}
+void *realloc(void *ptr,size_t size) {
+    lock_arenas();
+    void *result=realloc_unlocked(ptr,size);
+    unlock_arenas();return result;
 }
 
 char *strndup(const char *str,size_t count)
@@ -130,3 +209,9 @@ char *strndup(const char *str,size_t count)
 }
 
 char *strdup(const char *str) { return strndup(str,SIZE_MAX); }
+
+void *reallocarray(void *ptr,size_t count,size_t size)
+{
+    if(size && count>SIZE_MAX/size){errno=ENOMEM;return NULL;}
+    return realloc(ptr,count*size);
+}

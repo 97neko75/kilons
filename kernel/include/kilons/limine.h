@@ -30,6 +30,8 @@
     { LIMINE_COMMON_MAGIC, 0x71ba76863cc55f63ULL, 0xb2644a48c516a487ULL }
 #define LIMINE_RSDP_REQUEST_ID \
     { LIMINE_COMMON_MAGIC, 0xc5e77b6b397e7b43ULL, 0x27637845accdcf3cULL }
+#define LIMINE_MP_REQUEST_ID \
+    { LIMINE_COMMON_MAGIC, 0x95a67b819a1b857eULL, 0xa0b61b723b6a73e0ULL }
 
 #define LIMINE_MEMMAP_USABLE 0
 #define LIMINE_MEMMAP_RESERVED 1
@@ -109,6 +111,24 @@ struct limine_rsdp_request {
     uint64_t revision;
     struct limine_rsdp_response *response;
 };
+/* Limine MP feature, x86-64. The bootloader owns these records. */
+struct limine_mp_info {
+    uint32_t processor_id,lapic_id;
+    uint64_t reserved;
+    void (*goto_address)(struct limine_mp_info *);
+    uint64_t extra_argument;
+};
+struct limine_mp_response {
+    uint64_t revision;
+    uint32_t flags,bsp_lapic_id;
+    uint64_t cpu_count;
+    struct limine_mp_info **cpus;
+};
+struct limine_mp_request {
+    uint64_t id[4],revision;
+    struct limine_mp_response *response;
+    uint64_t flags;
+};
 
 struct limine_boot_info {
     const struct limine_memmap_response *memmap;
@@ -121,5 +141,6 @@ bool limine_boot_info(struct limine_boot_info *info);
 bool limine_base_revision_supported(void);
 const struct limine_module_response *limine_modules(void);
 const void *limine_rsdp_address(void);
+struct limine_mp_response *limine_mp_response(void);
 
 #endif

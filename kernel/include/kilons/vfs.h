@@ -15,6 +15,14 @@
 #define VFS_WRITE 2U
 struct vfs_info { int is_dir; size_t size; unsigned mode; uint32_t uid,gid; uint64_t ino; unsigned links,dev; struct file_times times; unsigned blocks; };
 int vfs_device_kind(int fd);
+struct block_identity;
+int vfs_block_identity(int fd,struct block_identity *out);
+/* mode 0 requires blank boundaries, 1 resumes, 2 permits replacement. */
+int vfs_install_claim(int fd,int mode);
+int vfs_gpu_control(int,unsigned long,void *);
+int vfs_audio_control(int,unsigned long,void *);
+int vfs_audio_writable(int);
+int vfs_audio_readable(int);
 int vfs_framebuffer_info(int fd,unsigned long request,void *out);
 struct vfs_base { const char *dir; int search; };
 int vfs_stat_from(struct vfs_base,const char *,struct vfs_info *,int);
@@ -55,6 +63,8 @@ int vfs_chmod(const char *path,unsigned mode);
 int vfs_mount_fat32(const char *path,int block_id);
 int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk);
 int vfs_mount_kilofs_persistent(const char *path,int block_id);
+/* Exclusive installed root, with conservative dirty-volume recovery. */
+int vfs_mount_kilofs_boot(const char *path,int block_id,int *recovered);
 int vfs_fsync(int fd);
 int vfs_sync_all(void);
 /* Final shutdown only. Close filesystem descriptions and publish clean

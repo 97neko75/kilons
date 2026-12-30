@@ -1,5 +1,9 @@
 #ifndef KILONS_STDINT_H
 #define KILONS_STDINT_H
+#ifdef __TINYC__
+#include <bits/tcc_abi.h>
+#endif
+
 /* The compiler supplies ABI-matched integer types for freestanding builds. */
 typedef __INT8_TYPE__ int8_t;
 typedef __INT16_TYPE__ int16_t;
@@ -50,16 +54,49 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define PTRDIFF_MAX __PTRDIFF_MAX__
 #define PTRDIFF_MIN (-PTRDIFF_MAX-1)
 #define SIZE_MAX __SIZE_MAX__
+#ifdef __TINYC__
+#define INT8_C(v) (v)
+#else
 #define INT8_C(v) __INT8_C(v)
+#endif
+#ifdef __TINYC__
+#define INT16_C(v) (v)
+#else
 #define INT16_C(v) __INT16_C(v)
+#endif
+#ifdef __TINYC__
+#define INT32_C(v) (v)
+#else
 #define INT32_C(v) __INT32_C(v)
+#endif
+#ifdef __TINYC__
+#define INT64_C(v) v##L
+#else
 #define INT64_C(v) __INT64_C(v)
+#endif
+#ifdef __TINYC__
+#define UINT8_C(v) v##U
+#else
 #define UINT8_C(v) __UINT8_C(v)
+#endif
+#ifdef __TINYC__
+#define UINT16_C(v) v##U
+#else
 #define UINT16_C(v) __UINT16_C(v)
+#endif
+#ifdef __TINYC__
+#define UINT32_C(v) v##U
+#else
 #define UINT32_C(v) __UINT32_C(v)
+#endif
+#ifdef __TINYC__
+#define UINT64_C(v) v##UL
+#else
 #define UINT64_C(v) __UINT64_C(v)
-#define INTMAX_C(v) __INTMAX_C(v)
-#define UINTMAX_C(v) __UINTMAX_C(v)
+#endif
+#define INTMAX_C(v) INT64_C(v)
+#define __KILONS_INTMAX_COMPAT 1
+#define UINTMAX_C(v) UINT64_C(v)
 #define INT_LEAST8_MAX __INT_LEAST8_MAX__
 #define INT_LEAST8_MIN (-INT_LEAST8_MAX-1)
 #define UINT_LEAST8_MAX __UINT_LEAST8_MAX__

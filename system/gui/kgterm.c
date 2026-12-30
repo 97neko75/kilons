@@ -77,7 +77,7 @@ static void draw(struct kg_surface s) {
     int x=24+(cursor-start)*8;
     kg_fill(s,(struct kg_rect){x,y+14,8,2},0xff8ae3a6);
 }
-int main(void) {
+int main(int argc,char **argv) {
     struct kg_surface s={0};struct kg_client client;int in[2],out[2],child=-1;
     struct kg_keys state={0};
     if(kg_app_size(&s,672,432)<0)return 1;
@@ -89,7 +89,9 @@ int main(void) {
         close(in[1]);close(out[0]);
         if(dup2(in[0],0)<0 || dup2(out[1],1)<0 || dup2(out[1],2)<0)_exit(127);
         close(in[0]);close(out[1]);
-        char *args[]={"sh","-s",NULL};execv("/bin/sh",args);_exit(127);
+        if(argc>2 && !strcmp(argv[1],"--"))execvp(argv[2],argv+2);
+        else {char *args[]={"sh","-s",NULL};execv("/bin/sh",args);}
+        _exit(127);
     }
     close(in[0]);close(out[1]);
     if(child<0){close(in[1]);close(out[0]);goto fail;}

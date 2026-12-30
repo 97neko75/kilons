@@ -11,11 +11,15 @@ static uint8_t regs[8],status,command;
 static uint16_t media[32][256];
 static unsigned word,commands,flushes,writes;
 static int fail_command,flush_capable=1;
+static unsigned completion_busy,completion_polls;
 static uint32_t sector(void) {
     return regs[3]|((uint32_t)regs[4]<<8)|((uint32_t)regs[5]<<16)|
            ((uint32_t)(regs[6]&15)<<24);
 }
 uint8_t inb(uint16_t port) {
+    if(port==CTRL && completion_busy) {
+        completion_busy--;completion_polls++;return 0xd0;
+    }
     if(port==CTRL || port==ATA+7)return status;
     assert(port>=ATA && port<ATA+8);return regs[port-ATA];
 }
@@ -43,7 +47,7 @@ uint16_t inw(uint16_t port) {
 void outw(uint16_t port,uint16_t value) {
     assert(port==ATA && command==0x30 && sector()<32 && word<256);
     media[sector()][word++]=value;
-    if(word==256){status=0x40;writes++;}
+    if(word==256){status=0x40;writes++;completion_busy=250000;}
 }
 int main(void) {
     uint8_t src[512],dst[512];
@@ -57,7 +61,9 @@ int main(void) {
     flush_capable=0;assert(ata_pio_register_writable_block()<0);
     flush_capable=1;
     int rw=ata_pio_register_writable_block();assert(rw>=0);
-    assert(block_write(rw,31,src) && writes==1);
+    /* Real and virtual disks may stay busy for more than 200000
+     * status reads after accepting the sector. */
+    assert(block_write(rw,31,src) && writes==1 && completion_polls==250000);
     assert(block_flush(rw) && flushes==1);
     assert(block_read(rw,31,dst) && !memcmp(src,dst,512));
     before=commands;

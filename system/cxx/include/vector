@@ -1,0 +1,75 @@
+#ifndef KILONS_CXX_VECTOR
+#define KILONS_CXX_VECTOR
+#include <new>
+#include <utility>
+#include <initializer_list>
+#include <stdint.h>
+#include <stdlib.h>
+namespace std {
+template<class T> class vector {
+    T *p_=nullptr;
+    size_t n_=0,cap_=0;
+    static T *allocate(size_t n) {
+        if(n>SIZE_MAX/sizeof(T))abort();
+        if constexpr(alignof(T)>__STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            return static_cast<T*>(::operator new(n*sizeof(T),align_val_t(alignof(T))));
+        else return static_cast<T*>(::operator new(n*sizeof(T)));
+    }
+    static void release(T *p) noexcept {
+        if constexpr(alignof(T)>__STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            ::operator delete(p,align_val_t(alignof(T)));
+        else ::operator delete(p);
+    }
+public:
+    using value_type=T; using size_type=size_t; using iterator=T*; using const_iterator=const T*;
+    vector() noexcept=default;
+    explicit vector(size_t n) { resize(n); }
+    vector(initializer_list<T> l) { reserve(l.size());for(const auto& v:l)push_back(v); }
+    vector(const vector& v) { reserve(v.n_);for(const auto& x:v)push_back(x); }
+    vector(vector&& v) noexcept:p_(v.p_),n_(v.n_),cap_(v.cap_) { v.p_=nullptr;v.n_=v.cap_=0; }
+    ~vector() { clear();release(p_); }
+    vector& operator=(const vector& v) {
+        if(this!=&v){vector tmp(v);swap(tmp);}return *this;
+    }
+    vector& operator=(vector&& v) noexcept {
+        if(this!=&v){clear();release(p_);p_=v.p_;n_=v.n_;cap_=v.cap_;v.p_=nullptr;v.n_=v.cap_=0;}return *this;
+    }
+    void swap(vector& v) noexcept { std::swap(p_,v.p_);std::swap(n_,v.n_);std::swap(cap_,v.cap_); }
+    size_t size() const noexcept { return n_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return n_==0; }
+    T *data() noexcept { return p_; }
+    const T *data() const noexcept { return p_; }
+    iterator begin() noexcept { return p_; }
+    const_iterator begin() const noexcept { return p_; }
+    iterator end() noexcept { return n_?p_+n_:p_; }
+    const_iterator end() const noexcept { return n_?p_+n_:p_; }
+    T& operator[](size_t i) { return p_[i]; }
+    const T& operator[](size_t i) const { return p_[i]; }
+    T& at(size_t i) { if(i>=n_)abort();return p_[i]; }
+    const T& at(size_t i) const { if(i>=n_)abort();return p_[i]; }
+    T& front() { return p_[0]; }
+    T& back() { return p_[n_-1]; }
+    void clear() noexcept { while(n_)p_[--n_].~T(); }
+    void reserve(size_t cap) {
+        if(cap<=cap_)return;
+        T *q=allocate(cap);
+        for(size_t i=0;i<n_;i++){::new((void*)(q+i)) T(move(p_[i]));p_[i].~T();}
+        release(p_);p_=q;cap_=cap;
+    }
+    template<class... A> T& emplace_back(A&&... args) {
+        if(n_==cap_) { if(cap_>SIZE_MAX/2)abort();reserve(cap_?cap_*2:1); }
+        ::new((void*)(p_+n_)) T(forward<A>(args)...);
+        return p_[n_++];
+    }
+    void push_back(const T& v) { T copy(v);emplace_back(move(copy)); }
+    void push_back(T&& v) { T copy(move(v));emplace_back(move(copy)); }
+    void pop_back() { if(n_)p_[--n_].~T(); }
+    void resize(size_t n) {
+        if(n>cap_)reserve(n);
+        while(n_>n)pop_back();
+        while(n_<n){::new((void*)(p_+n_)) T();++n_;}
+    }
+};
+}
+#endif

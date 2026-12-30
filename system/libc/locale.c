@@ -12,11 +12,12 @@ struct __kilons_locale {
     unsigned magic;
     int mask;
     int utf8;
+    const char *names[LC_NUM];
     struct __kilons_locale *next;
 };
 
 static struct __kilons_locale *locale_objects;
-static locale_t thread_locale;
+static _Thread_local locale_t thread_locale;
 static const char *category_name[LC_NUM] = {
     "C", "C", "C", "C", "C", "C"
 };
@@ -150,6 +151,10 @@ locale_t newlocale(int mask, const char *name, locale_t base)
     locale->magic = LOCALE_MAGIC;
     locale->mask = mask | (base && base != LC_GLOBAL_LOCALE ? base->mask : 0);
     locale->utf8=base && base!=LC_GLOBAL_LOCALE?base->utf8:0;
+    for(int i=0;i<LC_NUM;i++)
+        locale->names[i]=base && base!=LC_GLOBAL_LOCALE?base->names[i]:"C";
+    for(int i=0;i<LC_NUM;i++)if(mask&(1<<i))
+        locale->names[i]=canonical_name(*name?name:environment_locale(i));
     if(mask & LC_CTYPE_MASK)
         locale->utf8=!strcmp(canonical_name(*name?name:environment_locale(LC_CTYPE)),"C.UTF-8");
     locale->next = locale_objects;
@@ -168,6 +173,7 @@ locale_t duplocale(locale_t base)
         locale->magic = LOCALE_MAGIC;
         locale->mask = LC_ALL_MASK;
         locale->utf8 = kilons_locale_utf8_l(LC_GLOBAL_LOCALE);
+        for(int i=0;i<LC_NUM;i++)locale->names[i]=category_name[i];
         locale->next = locale_objects;
         locale_objects = locale;
         return locale;
@@ -181,6 +187,7 @@ locale_t duplocale(locale_t base)
     locale->magic = LOCALE_MAGIC;
     locale->mask = base->mask;
     locale->utf8 = base->utf8;
+    for(int i=0;i<LC_NUM;i++)locale->names[i]=base->names[i];
     locale->next = locale_objects;
     locale_objects = locale;
     return locale;
@@ -210,6 +217,28 @@ locale_t uselocale(locale_t locale)
     }
     thread_locale = locale == LC_GLOBAL_LOCALE ? (locale_t)0 : locale;
     return previous;
+}
+
+const char *getlocalename_l(int category,locale_t locale)
+{
+    static _Thread_local char combined[256];
+    if((category!=LC_ALL && !valid_category(category)) ||
+       !kilons_locale_is_valid(locale)){errno=EINVAL;return NULL;}
+    if(locale==LC_GLOBAL_LOCALE)return setlocale(category,NULL);
+    if(category!=LC_ALL)return locale->names[category];
+    int same=1;
+    for(int i=1;i<LC_NUM;i++)if(strcmp(locale->names[0],locale->names[i]))same=0;
+    if(same)return locale->names[0];
+    static const char *const labels[LC_NUM]={
+        "LC_CTYPE=","LC_NUMERIC=","LC_TIME=","LC_COLLATE=","LC_MONETARY=","LC_MESSAGES="
+    };
+    size_t pos=0;
+    for(int i=0;i<LC_NUM;i++) {
+        if(i)combined[pos++]=';';
+        size_t len=strlen(labels[i]);memcpy(combined+pos,labels[i],len);pos+=len;
+        len=strlen(locale->names[i]);memcpy(combined+pos,locale->names[i],len);pos+=len;
+    }
+    combined[pos]=0;return combined;
 }
 
 static const char *const day_abbr[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};

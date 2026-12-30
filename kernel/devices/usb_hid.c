@@ -1,0 +1,91 @@
+#include <kilons/usb_hid.h>
+#include <kilons/keyboard.h>
+#include <kilons/input.h>
+#include <kilons/kerrno.h>
+
+/* HID usage page 0x07 to translated PS/2 set 1. Zero denotes an unsupported
+ * usage. Bit 7 in this table denotes the E0 prefix, not the release bit. */
+static const uint8_t scan[256]={
+    [0x04]=0x1e,[0x05]=0x30,[0x06]=0x2e,[0x07]=0x20,[0x08]=0x12,
+    [0x09]=0x21,[0x0a]=0x22,[0x0b]=0x23,[0x0c]=0x17,[0x0d]=0x24,
+    [0x0e]=0x25,[0x0f]=0x26,[0x10]=0x32,[0x11]=0x31,[0x12]=0x18,
+    [0x13]=0x19,[0x14]=0x10,[0x15]=0x13,[0x16]=0x1f,[0x17]=0x14,
+    [0x18]=0x16,[0x19]=0x2f,[0x1a]=0x11,[0x1b]=0x2d,[0x1c]=0x15,[0x1d]=0x2c,
+    [0x1e]=0x02,[0x1f]=0x03,[0x20]=0x04,[0x21]=0x05,[0x22]=0x06,
+    [0x23]=0x07,[0x24]=0x08,[0x25]=0x09,[0x26]=0x0a,[0x27]=0x0b,
+    [0x28]=0x1c,[0x29]=0x01,[0x2a]=0x0e,[0x2b]=0x0f,[0x2c]=0x39,
+    [0x2d]=0x0c,[0x2e]=0x0d,[0x2f]=0x1a,[0x30]=0x1b,[0x31]=0x2b,
+    [0x33]=0x27,[0x34]=0x28,[0x35]=0x29,[0x36]=0x33,[0x37]=0x34,[0x38]=0x35,
+    [0x39]=0x3a,[0x3a]=0x3b,[0x3b]=0x3c,[0x3c]=0x3d,[0x3d]=0x3e,
+    [0x3e]=0x3f,[0x3f]=0x40,[0x40]=0x41,[0x41]=0x42,[0x42]=0x43,
+    [0x43]=0x44,[0x44]=0x57,[0x45]=0x58,[0x47]=0x46,
+    [0x49]=0xd2,[0x4a]=0xc7,[0x4b]=0xc9,[0x4c]=0xd3,[0x4d]=0xcf,
+    [0x4e]=0xd1,[0x4f]=0xcd,[0x50]=0xcb,[0x51]=0xd0,[0x52]=0xc8,
+    [0x53]=0x45,[0x54]=0xb5,[0x55]=0x37,[0x56]=0x4a,[0x57]=0x4e,[0x58]=0x9c,
+    [0x59]=0x4f,[0x5a]=0x50,[0x5b]=0x51,[0x5c]=0x4b,[0x5d]=0x4c,
+    [0x5e]=0x4d,[0x5f]=0x47,[0x60]=0x48,[0x61]=0x49,[0x62]=0x52,[0x63]=0x53,
+    [0x65]=0xdd,[0xe0]=0x1d,[0xe1]=0x2a,[0xe2]=0x38,[0xe3]=0xdb,
+    [0xe4]=0x9d,[0xe5]=0x36,[0xe6]=0xb8,[0xe7]=0xdc
+};
+static void key(unsigned usage,bool down) {
+    uint8_t s=scan[usage];
+    if(!s)return;
+    if(s&0x80U)keyboard_feed_scancode(0xe0);
+    keyboard_feed_scancode((uint8_t)((s&0x7fU)|(down?0:0x80U)));
+}
+static bool contains(const uint8_t keys[6],uint8_t k) {
+    for(unsigned i=0;i<6;i++)if(keys[i]==k)return true;
+    return false;
+}
+bool usb_hid_boot_keyboard(struct usb_boot_keyboard *state,const uint8_t *r,size_t n) {
+    if(!state || !r || n<8)return false;
+    for(unsigned i=2;i<8;i++)if(r[i]>=1 && r[i]<=3)return false;
+    for(unsigned i=0;i<6;i++)if(state->keys[i] && !contains(r+2,state->keys[i]))
+        key(state->keys[i],false);
+    for(unsigned i=0;i<8;i++)if((state->modifiers^r[0])&(1u<<i))
+        key(0xe0+i,(r[0]&(1u<<i))!=0);
+    for(unsigned i=2;i<8;i++) {
+        uint8_t k=r[i];
+        if(k && !contains(state->keys,k)) {
+            bool duplicate=false;
+            for(unsigned j=2;j<i;j++)if(r[j]==k)duplicate=true;
+            if(!duplicate)key(k,true);
+        }
+    }
+    state->modifiers=r[0];
+    for(unsigned i=0;i<6;i++)state->keys[i]=r[i+2];
+    return true;
+}
+bool usb_hid_boot_mouse(const uint8_t *r,size_t n) {
+    if(!r || n<3)return false;
+    input_pointer_relative((int8_t)r[1],(int8_t)r[2],r[0]&7U,n>=4?(int8_t)r[3]:0);
+    return true;
+}
+int usb_hid_parse_configuration(const uint8_t *p,size_t n,struct usb_hid_interface *out,size_t cap) {
+    if(!p || n<9 || p[0]<9 || p[1]!=2 || (!out && cap))return -K_EINVAL;
+    size_t total=(size_t)p[2]|(size_t)p[3]<<8;
+    if(total<p[0] || total>n)return -K_EINVAL;
+    size_t count=0;bool candidate=false,found=false;
+    struct usb_hid_interface cur={0};
+    for(size_t pos=0;pos<total;) {
+        if(total-pos<2 || p[pos]<2 || p[pos]>total-pos)return -K_EINVAL;
+        const uint8_t *d=p+pos;unsigned len=d[0],type=d[1];
+        if(type==4) {
+            if(len<9)return -K_EINVAL;
+            candidate=d[3]==0 && d[5]==3 && d[6]==1 && (d[7]==1 || d[7]==2);
+            found=false;
+            if(candidate)cur=(struct usb_hid_interface){.interface_number=d[2],
+                .alternate=d[3],.protocol=d[7]};
+        } else if(type==5 && candidate && !found) {
+            if(len<7)return -K_EINVAL;
+            uint16_t packet=(uint16_t)(d[4]|(uint16_t)d[5]<<8);
+            if((d[2]&0x80U) && (d[2]&15U) && (d[3]&3U)==3 && (packet&0x7ffU)) {
+                if(count==cap)return -K_ENOSPC;
+                cur.endpoint=d[2];cur.interval=d[6];cur.max_packet=packet&0x7ffU;
+                out[count++]=cur;found=true;
+            }
+        }
+        pos+=len;
+    }
+    return (int)count;
+}

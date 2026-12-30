@@ -1,0 +1,71 @@
+#ifndef KILONS_SOUNDCARD_H
+#define KILONS_SOUNDCARD_H
+/* OSS PCM requests. The driver supports fixed 48 kHz stereo S16_LE. */
+#define SNDCTL_DSP_RESET     0x5000UL
+#define SNDCTL_DSP_SYNC      0x5001UL
+#define SNDCTL_DSP_SPEED     0xc0045002UL
+#define SNDCTL_DSP_STEREO    0xc0045003UL
+#define SNDCTL_DSP_GETBLKSIZE 0xc0045004UL
+#define SNDCTL_DSP_SETFMT    0xc0045005UL
+#define SNDCTL_DSP_CHANNELS  0xc0045006UL
+#define SNDCTL_DSP_POST      0x5008UL
+#define SNDCTL_DSP_GETFMTS   0x8004500bUL
+#define SNDCTL_DSP_GETOSPACE 0x8010500cUL
+#define SNDCTL_DSP_GETISPACE 0x8010500dUL
+#define SNDCTL_DSP_GETCAPS   0x8004500fUL
+#define AFMT_QUERY           0
+#define AFMT_S16_LE          0x10
+typedef struct audio_buf_info {
+    int fragments,fragstotal,fragsize,bytes;
+} audio_buf_info;
+/* OSS mixer device indices and masks. */
+#define SOUND_MIXER_VOLUME 0
+#define SOUND_MIXER_PCM 4
+#define SOUND_MIXER_LINE 6
+#define SOUND_MIXER_MIC 7
+#define SOUND_MIXER_RECLEV 11
+#define SOUND_MIXER_RECSRC 0xff
+#define SOUND_MIXER_DEVMASK 0xfe
+#define SOUND_MIXER_RECMASK 0xfd
+#define SOUND_MIXER_CAPS 0xfc
+#define SOUND_MIXER_STEREODEVS 0xfb
+#define SOUND_MASK_VOLUME (1 << SOUND_MIXER_VOLUME)
+#define SOUND_MASK_PCM (1 << SOUND_MIXER_PCM)
+#define SOUND_MASK_LINE (1 << SOUND_MIXER_LINE)
+#define SOUND_MASK_MIC (1 << SOUND_MIXER_MIC)
+#define SOUND_MASK_RECLEV (1 << SOUND_MIXER_RECLEV)
+#define MIXER_READ(d) (0x80044d00UL | (unsigned long)(d))
+#define MIXER_WRITE(d) (0xc0044d00UL | (unsigned long)(d))
+#define SOUND_MIXER_READ_VOLUME MIXER_READ(SOUND_MIXER_VOLUME)
+#define SOUND_MIXER_READ_PCM MIXER_READ(SOUND_MIXER_PCM)
+#define SOUND_MIXER_READ_DEVMASK MIXER_READ(SOUND_MIXER_DEVMASK)
+#define SOUND_MIXER_READ_RECMASK MIXER_READ(SOUND_MIXER_RECMASK)
+#define SOUND_MIXER_READ_RECSRC MIXER_READ(SOUND_MIXER_RECSRC)
+#define SOUND_MIXER_READ_CAPS MIXER_READ(SOUND_MIXER_CAPS)
+#define SOUND_MIXER_READ_STEREODEVS MIXER_READ(SOUND_MIXER_STEREODEVS)
+#define SOUND_MIXER_READ_RECLEV MIXER_READ(SOUND_MIXER_RECLEV)
+#define SOUND_MIXER_WRITE_VOLUME MIXER_WRITE(SOUND_MIXER_VOLUME)
+#define SOUND_MIXER_WRITE_PCM MIXER_WRITE(SOUND_MIXER_PCM)
+#define SOUND_MIXER_WRITE_RECSRC MIXER_WRITE(SOUND_MIXER_RECSRC)
+#define SOUND_MIXER_WRITE_RECLEV MIXER_WRITE(SOUND_MIXER_RECLEV)
+/* Return the user buffer size and access direction for supported requests.
+ * 1 = no argument, 2 = read, 3 = write, 4 = read/write, 0 = unsupported. */
+static inline int kilons_sound_ioctl_kind(unsigned long request) {
+    switch(request) {
+    case SNDCTL_DSP_RESET: case SNDCTL_DSP_SYNC: case SNDCTL_DSP_POST:return 1;
+    case SNDCTL_DSP_GETFMTS: case SNDCTL_DSP_GETOSPACE: case SNDCTL_DSP_GETISPACE: case SNDCTL_DSP_GETCAPS:
+    case SOUND_MIXER_READ_VOLUME: case SOUND_MIXER_READ_PCM:
+    case SOUND_MIXER_READ_DEVMASK: case SOUND_MIXER_READ_RECMASK:
+    case SOUND_MIXER_READ_RECSRC: case SOUND_MIXER_READ_CAPS:
+    case SOUND_MIXER_READ_STEREODEVS: case SOUND_MIXER_READ_RECLEV:return 2;
+    case SNDCTL_DSP_SPEED: case SNDCTL_DSP_STEREO: case SNDCTL_DSP_GETBLKSIZE:
+    case SNDCTL_DSP_SETFMT: case SNDCTL_DSP_CHANNELS:
+    case SOUND_MIXER_WRITE_VOLUME: case SOUND_MIXER_WRITE_PCM:
+    case SOUND_MIXER_WRITE_RECSRC: case SOUND_MIXER_WRITE_RECLEV:return 4;
+    default:return 0;
+    }
+}
+static inline int kilons_sound_is_mixer(unsigned long request) {
+    return ((request>>8)&255UL)=='M';
+}
+#endif

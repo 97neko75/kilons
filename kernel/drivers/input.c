@@ -5,12 +5,12 @@
 static struct kilons_input_event queue[EVENTS];
 static unsigned head,tail;
 static bool grabbed,extended,dropped;
-static uint8_t packet[4];static unsigned packet_pos,buttons,pause_left,mouse_id;
+static uint8_t packet[4];static unsigned packet_pos,buttons,usb_buttons,pause_left,mouse_id;
 static uint64_t now;
 void input_set_ticks(uint64_t ticks) {now=ticks>UINT64_MAX/10000000ULL?UINT64_MAX:ticks*10000000ULL;}
 bool input_open(void) {
     uint64_t f=kilons_irq_save();bool ok=!grabbed;
-    if(ok){grabbed=true;head=tail=0;dropped=false;extended=false;packet_pos=buttons=pause_left=0;}
+    if(ok){grabbed=true;head=tail=0;dropped=false;extended=false;packet_pos=buttons=usb_buttons=pause_left=0;}
     kilons_irq_restore(f);return ok;
 }
 void input_close(void) {
@@ -29,6 +29,19 @@ static void event(unsigned type,unsigned code,int value) {
     if(next==tail){tail=head;dropped=true;}
     queue[head]=(struct kilons_input_event){now,(uint16_t)type,(uint16_t)code,value};
     head=next;
+}
+void input_pointer_relative(int dx,int dy,unsigned next,int wheel) {
+    uint64_t flags=kilons_irq_save();
+    unsigned old=buttons|usb_buttons;
+    usb_buttons=next&7U;
+    unsigned combined=buttons|usb_buttons;
+    if(dx)event(EV_REL,REL_X,dx);
+    if(dy)event(EV_REL,REL_Y,dy);
+    if(wheel)event(EV_REL,REL_WHEEL,wheel);
+    for(unsigned i=0;i<5;i++)if((old^combined)&(1U<<i))
+        event(EV_KEY,BTN_LEFT+i,(combined>>i)&1U);
+    event(EV_SYN,SYN_REPORT,0);
+    kilons_irq_restore(flags);
 }
 int input_read(void *dst,size_t size) {
     if(!dst || size<sizeof(queue[0]))return -K_EINVAL;
@@ -82,8 +95,9 @@ void input_mouse_byte(uint8_t byte) {
         }
     }
     if(mouse_id==4)next|=(unsigned)(packet[3]&0x30U)>>1;
-    for(unsigned i=0;i<5;i++)if((next^buttons)&(1U<<i))
-        event(EV_KEY,BTN_LEFT+i,(next>>i)&1U);
+    unsigned old=buttons|usb_buttons,combined=next|usb_buttons;
+    for(unsigned i=0;i<5;i++)if((combined^old)&(1U<<i))
+        event(EV_KEY,BTN_LEFT+i,(combined>>i)&1U);
     buttons=next;
     event(EV_SYN,SYN_REPORT,0);
 }

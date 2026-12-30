@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=KDE Session Settings
+Name[zh_CN]=KDE 会话设置
+Comment=Browse KDE application services and configure the session
+Exec=/usr/bin/kilons-kde-session
+Icon=preferences-desktop
+Categories=Settings;DesktopSettings;
+Terminal=false

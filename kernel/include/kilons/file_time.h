@@ -5,9 +5,15 @@ struct file_times { int64_t access,modify,change; };
 #if __STDC_HOSTED__
 #include <time.h>
 static inline int64_t file_now(void) { return (int64_t)time(0); }
+static inline void wall_clock_read(int64_t *seconds,int64_t *nanoseconds) {
+    struct timespec ts={0,0};
+    (void)timespec_get(&ts,TIME_UTC);
+    *seconds=(int64_t)ts.tv_sec;*nanoseconds=(int64_t)ts.tv_nsec;
+}
 #else
 int64_t file_now(void);
 void wall_clock_init(void);
+void wall_clock_read(int64_t *seconds,int64_t *nanoseconds);
 #endif
 struct inode_update {
     int ownership;

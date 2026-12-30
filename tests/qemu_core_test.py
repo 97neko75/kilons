@@ -1,4 +1,5 @@
 """Drive the base, recovery and diagnostic systems through the PS/2 keyboard."""
+from guest_markers import find_marker
 import argparse
 import pathlib
 import selectors
@@ -44,7 +45,7 @@ def send_keys(monitor, keys):
             time.sleep(0.12)
 
 
-def exercise(iso, initramfs=False, diagnostic=False):
+def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0):
     header = (pathlib.Path(__file__).resolve().parents[1] / "kernel/include/kilons/version.h").read_text()
     version = re.search(r'^#define KILONS_VERSION_STRING "([^"]+)"$', header, re.M)[1].encode()
     log_dir = pathlib.Path(iso).resolve().parent / "guest-logs"
@@ -60,15 +61,17 @@ def exercise(iso, initramfs=False, diagnostic=False):
         monitor = guest
         errors = (b"kregress: FAIL", b"usercheck: FAIL", b"stress FAIL", b"CPU exception",
                   b"kilons: ERROR", b"P0 BOOT ERROR", b"regression FAIL", b"selftest FAIL",
-                  b"failed: ", b"posixcheck failed", b"symlink traversal failed",
-                  b"exec argv/envp failed", b"pipeline/redirection failed")
+                  b"failed: ", b"v06check: FAIL", b"posixcheck failed", b"symlink traversal failed",
+                  b"exec argv/envp failed", b"pipeline/redirection failed", b"buscheck: FAIL", b"kdebuscheck: FAIL", b"dlcheck: FAIL", b"ftcheck: FAIL",
+                  b"sync24check: FAIL", b"nativecccheck: compile FAIL", b"nativecccheck: link FAIL",
+                  b"nativecccheck: execute FAIL", b"posix24check: FAIL")
         def wait_for(marker, start=0, timeout=60):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 data = log.read_bytes() if log.exists() else b""
-                index = data.find(marker, start)
+                index = find_marker(data, marker, start)
                 if index >= 0:
-                    return index + len(marker)
+                    return index
                 if guest.poll() is not None or any(err in data for err in errors):
                     break
                 time.sleep(0.1)
@@ -116,7 +119,7 @@ def exercise(iso, initramfs=False, diagnostic=False):
                     offset = wait_for(b"pks$ ", offset)
                     # Check init respawns a killed interactive shell and restores the TTY.
                     send_keys(monitor, (*"kill", "spc", "minus", "9", "spc", "shift-4", "shift-4", "ret"))
-                    offset = wait_for(b"kilons PKS: Ring 3 interactive shell", offset, timeout=15)
+                    offset = wait_for(b"(PKS)\r\n", offset, timeout=15)
                     offset = wait_for(b"pks$ ", offset)
                     offset = check_keyboard(offset)
                     send_keys(monitor, (*"shutdown", "ret"))
@@ -143,9 +146,52 @@ def exercise(iso, initramfs=False, diagnostic=False):
                                b"terminal timed read: PASS", b"shell signal and exit traps: PASS",
                                b"base utilities: PASS", b"usercheck: PASS", b"pks$ "):
                     offset = wait_for(marker, offset, timeout=180)
+                send_keys(monitor, (*"v06check", "ret"))
+                for marker in (b"v06check: pthread / TLS / condition / destructor PASS",
+                               b"v06check: PTY / termios / window size PASS",
+                               b"v06check: Unix SCM_RIGHTS / close-on-exec PASS",
+                               b"v06check: IPv4 address and service lookup PASS",
+                               b"v06check: shared memory / fork / file coherence PASS",
+                               b"v06check: PASS", b"pks$ "):
+                    offset = wait_for(marker, offset, timeout=60)
+                send_keys(monitor, (*"buscheck", "ret"))
+                offset = wait_for(b"buscheck: Unix credentials, D-Bus authentication and calls PASS", offset)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"kdebuscheck", "ret"))
+                offset = wait_for(b"kdebuscheck: native service activation PASS", offset, timeout=60)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"dlcheck", "ret"))
+                offset = wait_for(b"dlcheck: ELF dependencies, constructors, symbols and unload PASS", offset)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"ftcheck", "ret"))
+                offset = wait_for(b"ftcheck: SDK FreeType glyph rendering PASS", offset)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"nativecccheck", "ret"))
+                offset = wait_for(b"nativecccheck: compile, link, execute PASS", offset, timeout=180)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"sync24check", "ret"))
+                offset = wait_for(b"sync24check: PASS", offset, timeout=120)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"posix24check", "ret"))
+                offset = wait_for(b"posix24check: PASS", offset)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"p0check", "ret"))
+                offset = wait_for(b"p0check: streams, robust mutex, cancellation, queued signals PASS", offset)
+                offset = wait_for(b"pks$ ", offset)
+                send_keys(monitor, (*"cxxcheck", "ret"))
+                offset = wait_for(b"C++ constructors, local guards, allocation and alignment PASS", offset)
+                offset = wait_for(b"C++ static destructors PASS", offset)
+                offset = wait_for(b"pks$ ", offset)
                 send_keys(monitor, ("s", "t", "r", "e", "s", "s", "ret"))
                 for marker in (b"kregress: process/memory stress PASS", b"pks$ "):
                     offset = wait_for(marker, offset)
+                if soak_rounds:
+                    # Physical keyboard events exercise the same shell path.
+                    digits = tuple(str(soak_rounds))
+                    send_keys(monitor, (*"soak", "spc", *digits, "ret"))
+                    offset = wait_for(f"soak: {soak_rounds} rounds PASS".encode(),
+                                      offset, timeout=max(180, soak_rounds * 3))
+                    offset = wait_for(b"pks$ ", offset)
             data = log.read_bytes()
             if any(err in data for err in errors):
                 raise RuntimeError(log.read_text(errors="replace"))
@@ -166,5 +212,8 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--initramfs", action="store_true")
     modes.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--soak-rounds", type=int, default=0)
     options = parser.parse_args()
-    exercise(options.iso, options.initramfs, options.diagnostic)
+    if options.soak_rounds and (not options.diagnostic or not 1 <= options.soak_rounds <= 100000):
+        parser.error("--soak-rounds requires --diagnostic and a value in 1..100000")
+    exercise(options.iso, options.initramfs, options.diagnostic, options.soak_rounds)

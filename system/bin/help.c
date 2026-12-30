@@ -7,10 +7,10 @@ int main(void)
         "Scripts      command -v, type, getopts, set --, shift, eval, return\n"
         "Files        ls, pwd, stat, mkdir, rmdir, cp, mv, ln, touch, chmod, mkfifo, rm\n"
         "Text         cat, head, tail, wc, cut, sort, uniq, tee, cmp, cksum\n"
-        "System       uname, id, env, date, getconf, sleep, kill\n"
+        "System       uname, id, env, date, getconf, sleep, kill, dmesg\n"
         "Example      printf 'b\\na\\na\\n' | sort | uniq -c\n"
         "Scripts      sh -c 'for f in /bin/c*; do echo \"$f\"; done'\n"
-        "Console      clear, reap, shutdown\n"
+        "Console      clear, tty, stty, reap, shutdown\n"
         "Run ls /bin for all installed programs.\n";
     if(write(1,help,sizeof help-1)!=(long)(sizeof help-1))return 1;
     if(access("/bin/test19",X_OK)==0) {

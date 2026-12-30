@@ -5,9 +5,12 @@
 #include <stdint.h>
 #include "../../../include/statvfs_abi.h"
 /* Experimental in-memory file API. Not a POSIX implementation yet. */
-#define RAMFS_MAX_FILES 24
+#define RAMFS_MAX_FILES 256
 #define RAMFS_MAX_OPEN 256
-#define RAMFS_FILE_CAPACITY 32768
+/* Sparse file length and aggregate resident data limits are independent. */
+#define RAMFS_PAGE_SIZE 4096U
+#define RAMFS_PAGE_LIMIT 8192U
+#define RAMFS_FILE_CAPACITY (64U * 1024U * 1024U)
 #define RAMFS_READ 1
 #define RAMFS_WRITE 2
 struct ramfs_info { int is_dir; size_t size; unsigned mode; uint32_t uid,gid; uint64_t ino; unsigned links; struct file_times times; unsigned blocks; };

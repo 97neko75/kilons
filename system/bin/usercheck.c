@@ -121,6 +121,7 @@ static int masks(void)
     CHECK(!clock_gettime(CLOCK_MONOTONIC,&finish));
     CHECK(finish.tv_sec>start.tv_sec || (finish.tv_sec==start.tv_sec && finish.tv_nsec>start.tv_nsec));
     sigset_t block,normal,now;
+    received=0;
     sigemptyset(&block);
     sigaddset(&block,SIGUSR1);
     CHECK(signal(SIGUSR1,handler)!=SIG_ERR && !sigprocmask(SIG_BLOCK,&block,&normal));

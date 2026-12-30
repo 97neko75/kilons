@@ -4,7 +4,7 @@ int main(int argc,char **argv){
     if(argc!=2)return 2;
     struct stat info;
     if(stat(argv[1],&info)<0){write(2,"stat: unavailable\n",18);return 1;}
-    const char *kind=S_ISDIR(info.st_mode)?"directory size=":S_ISFIFO(info.st_mode)?"fifo size=":"file size=";
+    const char *kind=S_ISDIR(info.st_mode)?"directory size=":S_ISFIFO(info.st_mode)?"fifo size=":S_ISBLK(info.st_mode)?"block size=":"file size=";
     size_t n=0;
     while(kind[n])n++;
     char digits[24];

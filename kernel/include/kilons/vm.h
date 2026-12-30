@@ -56,6 +56,9 @@ typedef int (*vm_populate_fn)(void *,unsigned,void *);
 int64_t vm_space_map_region(struct vm_space *,unsigned,uint64_t,bool,bool,unsigned,vm_populate_fn,void *);
 int64_t vm_space_map_shared_region(struct vm_space *,unsigned,uint64_t,bool,unsigned,
                                    const uint64_t *,const uint16_t *);
+/* Pin a shared mapping while a futex waiter refers to it. The identity is
+ * stable until the matching release, even if all mappings are unmapped. */
+bool vm_space_futex_pin(const struct vm_space *,uint64_t,unsigned *,uint64_t *);
 unsigned vm_shared_cache_create(uint64_t);
 unsigned vm_shared_cache_references(unsigned,uint64_t);
 bool vm_shared_cache_release(unsigned,uint64_t);
@@ -84,6 +87,11 @@ bool vm_space_copyout(const struct vm_space *space,uint64_t dst,const void *src,
 bool vm_map(uint64_t virt, uint64_t phys, uint64_t flags);
 bool vm_unmap(uint64_t virt);
 uint64_t vm_translate(uint64_t virt);
+/* Supervisor-only, uncached PCI BAR mappings. Call only for device memory,
+ * never RAM. Mappings are shared by all address spaces on the bootstrap CPU.
+ * Length may be unaligned. Unmap with the same pointer and length. */
+void *vm_ioremap(uint64_t physical,size_t length);
+bool vm_iounmap(void *address,size_t length);
 #define VM_WRITABLE 2ULL
 #define VM_NX (1ULL << 63)
 #endif

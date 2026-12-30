@@ -5,8 +5,8 @@
 #include <string.h>
 #include <stdio.h>
 
-/* Local name resolution. The kernel currently provides loopback networking;
- * numeric addresses remain useful without a resolver service. */
+/* DNS is provided by the kernel's asynchronous resolver transport. */
+extern int kilons_resolve_ipv4(const char *,uint32_t *);
 struct service { const char *name; unsigned port; int type; };
 static const struct service services[]={
     {"http",80,SOCK_STREAM},{"https",443,SOCK_STREAM},
@@ -54,7 +54,11 @@ int getaddrinfo(const char *restrict node,const char *restrict service,
     const char *canonical=node;
     if(!node)address=htonl(flags&AI_PASSIVE?INADDR_ANY:INADDR_LOOPBACK);
     else if(!(flags&AI_NUMERICHOST) && !strcmp(node,"localhost"))address=htonl(INADDR_LOOPBACK);
-    else if(inet_pton(AF_INET,node,&address)!=1)return EAI_NONAME;
+    else if(inet_pton(AF_INET,node,&address)!=1) {
+        if(flags&AI_NUMERICHOST)return EAI_NONAME;
+        int rc=kilons_resolve_ipv4(node,&address);
+        if(rc<0)return rc==-2?EAI_NONAME:rc==-101 || rc==-110 || rc==-4?EAI_AGAIN:EAI_FAIL;
+    }
     struct addrinfo *head=NULL,**tail=&head;
     for(int i=0;i<2;i++) {
         int st=i?SOCK_DGRAM:SOCK_STREAM;

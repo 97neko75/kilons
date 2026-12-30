@@ -1,0 +1,26 @@
+#ifndef KILONS_CXX_ALGORITHM
+#define KILONS_CXX_ALGORITHM
+#include <utility>
+namespace std {
+template<class T> constexpr const T& min(const T& a,const T& b) { return b<a?b:a; }
+template<class T> constexpr const T& max(const T& a,const T& b) { return a<b?b:a; }
+template<class I,class T> I find(I a,I b,const T& v) { while(a!=b && !(*a==v))++a;return a; }
+template<class I,class P> I find_if(I a,I b,P p) { while(a!=b && !p(*a))++a;return a; }
+template<class I,class T> auto count(I a,I b,const T& v)->decltype(b-a) {
+    decltype(b-a) n=0;for(;a!=b;++a)if(*a==v)++n;return n;
+}
+template<class I,class O> O copy(I a,I b,O out) { while(a!=b){*out=*a;++a;++out;}return out; }
+template<class I,class T> void fill(I a,I b,const T& v) { while(a!=b){*a=v;++a;} }
+template<class I,class J> bool equal(I a,I b,J c) { for(;a!=b;++a,++c)if(!(*a==*c))return false;return true; }
+template<class I,class C> void sort(I a,I b,C less) {
+    /* Insertion sort for small freestanding programs, random-access iterators. */
+    if(a==b)return;
+    for(I i=a+1;i!=b;++i) {
+        auto v=move(*i); I j=i;
+        while(j!=a && less(v,*(j-1))) { *j=move(*(j-1));--j; }
+        *j=move(v);
+    }
+}
+template<class I> void sort(I a,I b) { sort(a,b,[](const auto& x,const auto& y){return x<y;}); }
+}
+#endif

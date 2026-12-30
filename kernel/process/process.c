@@ -9,8 +9,10 @@
 struct process_record {
     uint32_t uid,saved_uid;
     uint64_t user_ticks,system_ticks,children_user_ticks,children_system_ticks;
-    uint32_t pid,parent,pgid,sid;
+    uint32_t pid,parent,pgid,sid,group,joiner;
+    uint64_t thread_value;
     bool execed,stopped,stop_event,continue_event;
+    bool detached,thread_done,thread_joined;
     enum process_state state;
     int status,stop_signal;
 };
@@ -142,13 +144,149 @@ bool process_create_child(uint32_t pid,uint32_t parent) {
 #endif
     }
     if(slot<process_capacity) {
-        records[slot]=(struct process_record){.pid=pid,.parent=parent,.state=PROCESS_READY,
+        records[slot]=(struct process_record){.pid=pid,.parent=parent,.group=pid,.state=PROCESS_READY,
             .uid=uid,.saved_uid=saved_uid,.pgid=pgid,.sid=sid};
         ok=true;
     }
 out:
     kilons_irq_restore(flags);
     return ok;
+}
+uint32_t process_thread_group(uint32_t tid) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(tid);
+    uint32_t group=p?p->group:0;
+    kilons_irq_restore(flags);
+    return group;
+}
+bool process_create_thread(uint32_t tid,uint32_t caller) {
+    uint32_t group=process_thread_group(caller);
+    if(!group || !process_create_child(tid,group))return false;
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(tid);
+    if(p)p->group=group;
+    kilons_irq_restore(flags);
+    return p!=NULL;
+}
+unsigned process_thread_live_count(uint32_t group) {
+    uint64_t flags=kilons_irq_save();
+    unsigned count=0;
+    for(unsigned i=0;i<process_capacity;i++) {
+        const struct process_record *p=&records[i];
+        if(p->state!=PROCESS_FREE && p->state!=PROCESS_ZOMBIE &&
+           p->group==group && !p->thread_done)count++;
+    }
+    kilons_irq_restore(flags);
+    return count;
+}
+/* Release claims held by a thread which is leaving before its join completes. */
+static void cancel_thread_joins(uint32_t tid) {
+    for(unsigned i=0;i<process_capacity;i++)
+        if(records[i].joiner==tid)records[i].joiner=0;
+}
+void process_thread_exit(uint32_t tid,uint64_t value) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(tid);
+    if(p && p->group!=tid && p->state==PROCESS_RUNNING) {
+        cancel_thread_joins(tid);
+        p->thread_done=true;
+        p->thread_value=value;
+        if(p->detached)clear_record(p);
+        else p->state=PROCESS_ZOMBIE;
+    }
+    kilons_irq_restore(flags);
+}
+void process_leader_thread_exit(uint32_t leader,uint64_t value) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(leader);
+    if(p && p->group==leader) {
+        cancel_thread_joins(leader);
+        p->thread_done=true;
+        p->thread_value=value;
+    }
+    kilons_irq_restore(flags);
+}
+/* 1 means joined, 0 means the caller must sleep. One joiner owns a target. */
+int process_thread_join(uint32_t caller,uint32_t target,uint64_t *value) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *self=find_locked(caller),*p=find_locked(target);
+    int rc=-3;
+    if(!self || !p || self->group!=p->group)goto out;
+    if(caller==target){rc=-35;goto out;}
+    if(p->detached || p->thread_joined || (p->joiner && p->joiner!=caller)) {
+        rc=-22;goto out;
+    }
+    p->joiner=caller;
+    if(!p->thread_done){rc=0;goto out;}
+    if(value)*value=p->thread_value;
+    if(p->pid==p->group) {
+        p->thread_joined=true;p->joiner=0;
+    } else clear_record(p);
+    rc=1;
+out:
+    kilons_irq_restore(flags);
+    return rc;
+}
+void process_thread_join_cancel(uint32_t caller,uint32_t target) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(target);
+    if(p && p->joiner==caller)p->joiner=0;
+    kilons_irq_restore(flags);
+}
+bool process_thread_exec(uint32_t caller) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *self=find_locked(caller);
+    struct process_record *leader=self?find_locked(self->group):NULL;
+    bool ok=self && self->state==PROCESS_RUNNING && leader && leader->pid==leader->group;
+    if(ok) {
+        uint32_t group=leader->pid;
+        for(unsigned i=0;i<process_capacity;i++) {
+            struct process_record *p=&records[i];
+            if(p->state!=PROCESS_FREE && p->group==group && p->pid!=group)
+                clear_record(p);
+        }
+        cancel_thread_joins(group);
+        leader->state=PROCESS_RUNNING;
+        leader->thread_done=leader->thread_joined=leader->detached=false;
+        leader->thread_value=0;leader->joiner=0;
+        leader->stopped=leader->stop_event=leader->continue_event=false;
+    }
+    kilons_irq_restore(flags);
+    return ok;
+}
+int process_thread_detach(uint32_t caller,uint32_t target) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *self=find_locked(caller),*p=find_locked(target);
+    int rc=-3;
+    if(self && p && self->group==p->group) {
+        if(p->detached || p->thread_joined || p->joiner)rc=-22;
+        else {
+            p->detached=true;
+            if(p->thread_done && p->pid!=p->group)clear_record(p);
+            rc=0;
+        }
+    }
+    kilons_irq_restore(flags);
+    return rc;
+}
+void process_thread_discard(uint32_t tid) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(tid);
+    if(p && p->group!=tid) {
+        cancel_thread_joins(tid);
+        clear_record(p);
+    }
+    kilons_irq_restore(flags);
+}
+void process_thread_discard_group(uint32_t leader) {
+    uint64_t flags=kilons_irq_save();
+    for(unsigned i=0;i<process_capacity;i++) {
+        struct process_record *p=&records[i];
+        if(p->state!=PROCESS_FREE && p->group==leader && p->pid!=leader)
+            clear_record(p);
+    }
+    cancel_thread_joins(leader);
+    kilons_irq_restore(flags);
 }
 static bool transition(uint32_t pid,enum process_state from,enum process_state to) {
     uint64_t flags=kilons_irq_save();
@@ -176,10 +314,27 @@ bool process_exit(uint32_t pid,int status) {
     kilons_irq_restore(flags);
     return ok;
 }
+/* A fatal signal or _exit from any thread terminates the whole process.
+ * The leader may currently be blocked or ready. */
+bool process_group_exit(uint32_t leader,int status) {
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(leader);
+    bool ok=p && p->group==leader && p->state!=PROCESS_ZOMBIE;
+    if(ok) {
+        cancel_thread_joins(leader);
+        p->status=status;
+        p->state=PROCESS_ZOMBIE;
+        if(reaper==leader)reaper=0;
+        orphan_children(leader);
+        if(!p->parent)clear_record(p);
+    }
+    kilons_irq_restore(flags);
+    return ok;
+}
 bool process_is_child(uint32_t parent,uint32_t pid) {
     uint64_t flags=kilons_irq_save();
     struct process_record *p=find_locked(pid);
-    bool yes=p && p->parent==parent;
+    bool yes=p && p->group==p->pid && p->parent==parent;
     kilons_irq_restore(flags);
     return yes;
 }
@@ -193,7 +348,8 @@ uint32_t process_parent_of(uint32_t pid) {
 bool process_collect(uint32_t parent,uint32_t pid,int *status) {
     uint64_t flags=kilons_irq_save();
     struct process_record *p=find_locked(pid);
-    bool ok=parent!=0 && status && p && p->parent==parent && p->state==PROCESS_ZOMBIE;
+    bool ok=parent!=0 && status && p && p->group==p->pid &&
+            p->parent==parent && p->state==PROCESS_ZOMBIE;
     if(ok){*status=p->status;reap_record(p);}
     kilons_irq_restore(flags);
     return ok;
@@ -208,7 +364,7 @@ int process_wait_events(uint32_t parent,int selector,uint32_t group,int *status,
     if(selector< -1)group=(uint32_t)(-(int64_t)selector);
     for(unsigned i=0;i<process_capacity;i++) {
         struct process_record *p=&records[i];
-        if(p->state==PROCESS_FREE || p->parent!=parent)continue;
+        if(p->state==PROCESS_FREE || p->group!=p->pid || p->parent!=parent)continue;
         if(selector>0 && p->pid!=(unsigned)selector)continue;
         if((selector==0 || selector< -1) && p->pgid!=group)continue;
         if(result==-10)result=0;  /* has child, but may still be running */
@@ -264,6 +420,8 @@ int process_send_signal(uint32_t caller,int target,int sig,uint32_t real,uint32_
     for(unsigned i=0;self && i<process_capacity;i++) {
         struct process_record *p=&records[i];
         if(p->state==PROCESS_FREE)continue;
+        /* Process-directed signals are delivered once per process. */
+        if(target<=0 && p->group!=p->pid)continue;
         if(target>0 && (uint32_t)target!=p->pid)continue;
         if(!target && p->pgid!=self->pgid)continue;
         if(target< -1 && p->pgid!=(uint32_t)(-(int64_t)target))continue;

@@ -8,7 +8,7 @@
 #include <sys/times.h>
 #include "bits/usage_abi.h"
 
-int errno;
+_Thread_local int errno;
 static struct kilons_cpu_times sample;
 static uint64_t elapsed;
 static int failure;

@@ -4,7 +4,7 @@ set -eu
 CC=${SANITIZER_CC:-clang}
 command -v "$CC" >/dev/null 2>&1 || { echo "Need $CC for P0 sanitizers" >&2; exit 77; }
 mkdir -p build/sanitize
-FLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -DKILONS_HOST_TEST -Ikernel/include'
+FLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie -DKILONS_HOST_TEST -Ikernel/include'
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1}
 "$CC" $FLAGS tests/host_p0_physical_test.c kernel/memory/physical.c -o build/sanitize/physical
@@ -15,7 +15,7 @@ build/sanitize/vm
 build/sanitize/heap
 "$CC" $FLAGS tests/host_p0_process_test.c kernel/process/process.c -o build/sanitize/process
 build/sanitize/process
-"$CC" $FLAGS tests/host_p0_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c kernel/filesystem/vfs/record_lock.c \
+"$CC" $FLAGS tests/host_p0_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c kernel/net/*.c kernel/filesystem/vfs/record_lock.c \
   kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c \
   kernel/devices/block.c kernel/filesystem/kilofs/disk.c \
   kernel/filesystem/kilofs/alloc.c kernel/filesystem/kilofs/inode.c \

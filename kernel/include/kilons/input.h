@@ -13,4 +13,6 @@ void input_set_ticks(uint64_t);
 void input_key_scancode(uint8_t);
 void input_mouse_byte(uint8_t);
 void input_mouse_mode(unsigned device_id);
+/* Relative motion from a non-PS/2 input transport. */
+void input_pointer_relative(int dx,int dy,unsigned buttons,int wheel);
 #endif

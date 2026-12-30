@@ -48,9 +48,9 @@ static void terminal_pump(uint64_t limit) {
            (c==tty.c_cc[VINTR] || c==tty.c_cc[VQUIT] || c==tty.c_cc[VSUSP])) {
             int sig=c==tty.c_cc[VINTR]?SIGINT:c==tty.c_cc[VQUIT]?SIGQUIT:SIGTSTP;
             if(tty.c_lflag&ECHO) {
-                console_putc('^');
-                console_putc(sig==SIGINT?'C':sig==SIGQUIT?'\\':'Z');
-                console_putc('\n');
+                console_tty_putc('^');
+                console_tty_putc(sig==SIGINT?'C':sig==SIGQUIT?'\\':'Z');
+                console_tty_putc('\n');
             }
             if(!(tty.c_lflag&NOFLSH))terminal_flush();
             int foreground=posix_terminal_foreground();
@@ -63,19 +63,19 @@ static void terminal_pump(uint64_t limit) {
             if(c && c==tty.c_cc[VERASE]) {
                 if(tty_input.length>tty_input.pos) {
                     tty_input.length--;
-                    if(tty.c_lflag&ECHO)console_putc(tty.c_lflag&ECHOE?'\b':c);
+                    if(tty.c_lflag&ECHO)console_tty_putc(tty.c_lflag&ECHOE?'\b':c);
                 }
                 continue;
             }
             if(c && c==tty.c_cc[VKILL]) {
                 terminal_reset();
-                if((tty.c_lflag&(ECHO|ECHOK))==(ECHO|ECHOK))console_putc('\n');
+                if((tty.c_lflag&(ECHO|ECHOK))==(ECHO|ECHOK))console_tty_putc('\n');
                 continue;
             }
             if(c=='\n' || (c && c==tty.c_cc[VEOL]))tty_input.ready=true;
             if(!tty_input.ready && tty_input.length+1>=sizeof tty_input.bytes)continue;
         }
-        if((tty.c_lflag&ECHO) || (canonical && c=='\n' && (tty.c_lflag&ECHONL)))console_putc(c);
+        if((tty.c_lflag&ECHO) || (canonical && c=='\n' && (tty.c_lflag&ECHONL)))console_tty_putc(c);
         tty_input.bytes[tty_input.length++]=c;
         tty_input.sequence++;
         if(tty_input.ready)break;
@@ -126,8 +126,39 @@ static void terminal_copy(char *dst,unsigned n) {
     if(tty_input.pos==tty_input.length)terminal_reset();
 }
 
+static void terminal_console_size(unsigned short size[4]) {
+#ifdef KILONS_HOST_TEST
+    size[0]=KILONS_CONSOLE_ROWS;size[1]=KILONS_CONSOLE_COLS;
+    size[2]=size[3]=0;
+#else
+    console_get_winsize(size);
+#endif
+}
 static long terminal_control(int backend,uint64_t op,uint64_t address) {
     if(backend<-3 || backend>-1)return -25;
+    if(op==KILONS_TTYNAME) {
+        const char name[KILONS_TTYNAME_MAX]="/dev/console";
+        if(!vm_user_check(address,sizeof name,1))return -EFAULT;
+        store_user(address,name,sizeof name);
+        return 0;
+    }
+    if(op==KILONS_TIOCGWINSZ) {
+        unsigned short size[4];
+        terminal_console_size(size);
+        if(!vm_user_check(address,sizeof size,1))return -EFAULT;
+        store_user(address,size,sizeof size);
+        return 0;
+    }
+    if(op==KILONS_TIOCSWINSZ) {
+        unsigned short size[4];
+        if(!vm_user_check(address,sizeof size,0))return -EFAULT;
+        const unsigned char *src=(const unsigned char *)(uintptr_t)address;
+        for(size_t i=0;i<sizeof size;i++)((unsigned char *)size)[i]=src[i];
+        /* The boot console has fixed geometry. PTYs can be resized separately. */
+        unsigned short current[4];terminal_console_size(current);
+        return size[0]==current[0] && size[1]==current[1] &&
+               (!size[2] || size[2]==current[2]) && (!size[3] || size[3]==current[3])?0:-K_ENOTSUP;
+    }
     if(op==KILONS_TCGETPGRP)return posix_terminal_getpgrp(backend);
     if(op==KILONS_TCSETPGRP)
         return address>UINT32_MAX?-EINVAL:posix_terminal_setpgrp(backend,(uint32_t)address);

@@ -1,5 +1,15 @@
 #include <sys/socket.h>
 #include "syscall_internal.h"
+#include "../../include/socket_message.h"
+
+ssize_t sendmsg(int fd,const struct msghdr *msg,int flags)
+{
+    return k_posix_result(k_syscall3(KILONS_SYS_SENDMSG,fd,(long)msg,flags));
+}
+ssize_t recvmsg(int fd,struct msghdr *msg,int flags)
+{
+    return k_posix_result(k_syscall3(KILONS_SYS_RECVMSG,fd,(long)msg,flags));
+}
 
 int socket(int family,int type,int protocol)
 {

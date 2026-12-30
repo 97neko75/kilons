@@ -36,6 +36,10 @@ static bool disk_read(void *ctx,uint64_t lba,uint8_t out[512]){
     if(lba==START+DATA+3){memcpy(out,"xyz",3);return true;}
     return true;
 }
+static bool disk_write(void *ctx,uint64_t lba,const uint8_t in[512]){
+    (void)ctx;(void)lba;(void)in;return false;
+}
+static bool disk_flush(void *ctx){(void)ctx;return true;}
 int main(void){
     block_init();ramfs_init();vfs_init();
     assert(vfs_mkdir("/tmp/tree")==0);
@@ -58,6 +62,8 @@ int main(void){
     assert(vfs_lseek(file,6,4)==6);
     assert(vfs_lseek(file,32770,0)==32770);
     assert(vfs_read(file,data,1)==0);
+    assert(vfs_write(file,"A",1)==1);
+    assert(vfs_lseek(file,RAMFS_FILE_CAPACITY,0)==RAMFS_FILE_CAPACITY);
     assert(vfs_write(file,"A",1)==-1 && vfs_errno()==K_ENOSPC);
     assert(vfs_close(file)==0 && vfs_close(file)==0);
     assert(vfs_rename("/tmp/tree/file","/tmp/tree/new")==0);
@@ -188,18 +194,22 @@ int main(void){
     assert(vfs_rmdir("/tmp/sticky-source-dir")==0);
     assert(vfs_unlink("/tmp/sticky-owned")==0);
     /* Synthetic MBR partition, all reads go through the block mapping. */
-    struct block_device d={START+TOTAL+5,disk_read,0,0};
+    struct block_device d={START+TOTAL+5,disk_read,disk_write,0};
     int disk=block_register(&d);assert(disk>=0);
+    assert(block_set_flush(disk,disk_flush,0) && block_mark_installable(disk));
     assert(block_register_mbr_partition(disk,1)==-1);
     int part=block_register_mbr_partition(disk,0);assert(part>=0 && part!=disk);
     uint64_t sectors=0;bool writable=true;
-    assert(block_info(part,&sectors,&writable) && sectors==TOTAL && !writable);
+    assert(block_info(part,&sectors,&writable) && sectors==TOTAL && writable);
     uint8_t sector[512];assert(block_read(part,0,sector) && sector[13]==1);
+    /* This synthetic backend rejects every write. */
     assert(!block_write(part,0,sector));
     assert(vfs_mount_fat32("/tmp",part)==-1 && vfs_errno()==K_EACCES);
     assert(vfs_mkdir("/mnt/disk")==-1 && vfs_errno()==K_EACCES); /* unprivileged /mnt */
     vfs_set_credentials(0,0);assert(vfs_mkdir("/mnt/disk")==0);
     assert(vfs_mount_fat32("/mnt/disk",part)==0);
+    int raw=vfs_open("/dev/disk0",VFS_READ|VFS_WRITE,0);
+    assert(raw>=3 && vfs_install_claim(raw,2)==-K_EBUSY && !vfs_close(raw));
     assert(vfs_mount_fat32("/mnt/disk",part)==-1);
     assert(vfs_stat("/mnt/disk/SUBDIR/CHILD.TXT",&info)==0 && info.size==3);
     struct vfs_dirent entry;

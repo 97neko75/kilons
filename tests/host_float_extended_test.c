@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-int errno;
+_Thread_local int errno;
 extern void *dlopen(const char *,int);
 extern void *dlsym(void *,const char *);
 static uint64_t random_state=0x59e7ad934158df21ULL;

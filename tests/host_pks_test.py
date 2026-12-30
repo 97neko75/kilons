@@ -4,6 +4,8 @@ import fcntl
 import termios
 from pathlib import Path
 import pty
+import select
+import time
 import subprocess
 import sys
 import tempfile
@@ -107,6 +109,40 @@ with tempfile.TemporaryDirectory(dir=shell.parent) as directory:
     program.write_text('if test "$1" = ok\nthen\n  echo "$2"\nelse\n  exit 3\nfi\n')
     p=subprocess.run([shell,program,"ok","argument value"],cwd=root,capture_output=True,timeout=5)
     assert (p.returncode,p.stdout)==(0,b"argument value\n"),(p.returncode,p.stdout,p.stderr)
+    # Drive completion, prompt expansion and editing after each prompt.
+    master,slave=pty.openpty()
+    try:
+        def controlling_terminal():
+            os.setsid()
+            fcntl.ioctl(0,termios.TIOCSCTTY,0)
+        p=subprocess.Popen([shell],stdin=slave,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                           cwd=root,preexec_fn=controlling_terminal,
+                           env={**os.environ,"PS1":"pks$ "})
+        def until(marker):
+            result=b""
+            deadline=time.monotonic()+5
+            while marker not in result and time.monotonic()<deadline:
+                ready,_,_=select.select([p.stdout],[],[],max(0,deadline-time.monotonic()))
+                if ready:
+                    chunk=os.read(p.stdout.fileno(),4096)
+                    if not chunk:break
+                    result+=chunk
+            assert marker in result,(marker,result)
+            return result
+        until(b"pks$ ")
+        os.write(master,b"export PS1='[ok]$ '\n")
+        until(b"[ok]$ ")
+        os.write(master,b"echo unreg\t\n")
+        result=until(b"\nunregistered\n")
+        assert b"unregistered" in result,result
+        os.write(master,b"bad\x01echo good\x05\n")
+        result=until(b"\ngoodbad\n")
+        assert b"goodbad" in result,result
+        os.write(master,b"exit\n")
+        assert p.wait(timeout=5)==0
+    finally:
+        if 'p' in locals() and p.poll() is None:p.kill();p.wait()
+        os.close(master);os.close(slave)
     # Exercise the actual editing loop through a raw pseudo-terminal.
     master,slave=pty.openpty()
     try:
@@ -115,7 +151,8 @@ with tempfile.TemporaryDirectory(dir=shell.parent) as directory:
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         p=subprocess.Popen([shell],stdin=slave,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                           cwd=root,preexec_fn=controlling_terminal)
+                           cwd=root,preexec_fn=controlling_terminal,
+                           env={**os.environ,"PS1":"pks$ "})
         os.write(master,b"pwd\necho ac\x1b[D\x1b[A\x1b[Bb\x1b[F > draft\nexit\n")
         stdout,stderr=p.communicate(timeout=5)
         assert p.returncode==0 and b"pks$ " in stdout and (root/"draft").read_bytes()==b"abc\n",(stdout,stderr)

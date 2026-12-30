@@ -21,6 +21,9 @@
 #define SO_ERROR 4
 #define SO_SNDBUF 7
 #define SO_RCVBUF 8
+#define SO_PEERCRED 17
+/* Credentials captured when a local stream connection is established. */
+struct kilons_ucred { int pid; unsigned uid,gid; };
 #define KILONS_SYS_SOCKET 41
 #define KILONS_SYS_CONNECT 42
 #define KILONS_SYS_ACCEPT 43

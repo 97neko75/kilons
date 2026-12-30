@@ -1,11 +1,25 @@
+#ifdef KILONS_FREETYPE
+#include "font.h"
+#endif
 /* Software desktop and window compositor for the kilons local graphics protocol. */
 #include "compositor.h"
+#include "../kde/desktop_entry.h"
+#include "../kde/color_scheme.h"
+#include "../kde/breeze_icons.h"
+#ifdef KG_HOST_TEST
+/* The hosted TCP shim cannot carry Unix ancillary data. */
+#define KWL_PATH_FDS 1
+#endif
+#define KWL_IMPLEMENTATION
+#include "wayland_server.h"
+#include "xwayland_session.h"
 #include <sys/fb.h>
 #include <sys/input_event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -13,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <signal.h>
 #include <time.h>
 #ifdef KG_HOST_TEST
 #include <sys/stat.h>
@@ -25,20 +40,31 @@
 #define KG_APP_DIR "/bin/"
 #endif
 struct client {
-    int fd, closing;
+    int fd, closing, presented;
     struct kg_window win;
+    struct kwl_surface *wl;
+    int style,parent,offset_x,offset_y,origin_x,origin_y,anchor_x,anchor_y,anchor_w,anchor_h,anchor_edges;
     uint64_t z;
     struct kg_message header,events[EVENT_QUEUE];
     unsigned char payload[KG_PAYLOAD],reply[KG_CLIPBOARD_MAX];
     size_t have,body,first,count,sent;
 };
 static struct client clients[KG_WINDOWS];
+static struct kwl_server *wayland;
+static struct kxwl_session *xwayland;
+static char wayland_path[108];
+static struct kg_surface wl_cursor;
+static int wl_cursor_hidden,wl_hot_x,wl_hot_y;
 static struct kg_surface screen;
+static struct kd_colors theme={0xff202c38,0xff354656,0xff28668b,0xffffffff};
 static struct fb_var_screeninfo mode;
 static struct fb_fix_screeninfo fixed;
 static int fb=-1, input=-1, listener=-1, focus=-1, dragging=-1, dx,dy, socket_bound;
+static pid_t bus_pid=-1,notify_pid=-1,watcher_pid=-1,host_pid=-1;
 static const char *setup_stage="configuration";
 static int hover=-1, pointer_grab=-1, resizing=-1, resize_x,resize_y,resize_w,resize_h;
+static int resize_edges=10,resize_win_x,resize_win_y;
+static int resize_goal_w,resize_goal_h;
 static int mx,my,buttons,ctrl,alt,dirty=1,running=1,menu_open,failed;
 static int menu_selected=-1;
 static unsigned char consumed_keys[128];
@@ -53,9 +79,35 @@ static size_t clipboard_size;
 static uint32_t clipboard_generation;
 static struct kg_rect whole(void){return (struct kg_rect){0,0,screen.width,screen.height};}
 static void close_client(int i);
+static uint64_t milliseconds(void);
+static int clamp(int,int,int);
 static void queue_event(int i,unsigned type,int a,int b,int c,int d) {
-    if(i<0 || i>=KG_WINDOWS || clients[i].fd<0)return;
+    if(i<0 || i>=KG_WINDOWS)return;
     struct client *p=&clients[i];
+    if(p->wl) {
+        uint32_t time=(uint32_t)milliseconds();
+        switch(type) {
+        case KG_EVENT_FOCUS:kwl_keyboard_focus(wayland,a?p->wl:NULL);break;
+        case KG_EVENT_CLOSE: {
+            uint32_t id=kwl_xwayland_surface_id(p->wl);
+            if(id) {if(xwayland)(void)kxwm_close_window(kxwl_wm(xwayland),id);}
+            else kwl_surface_close(wayland,p->wl);
+            break;
+        }
+        case KG_EVENT_ENTER:kwl_pointer_route(wayland,p->wl,a,b,time);break;
+        case KG_EVENT_LEAVE:kwl_pointer_leave_root(wayland,p->wl);break;
+        case KG_EVENT_POINTER:
+            if(!d)kwl_pointer_route(wayland,p->wl,a,b,time);
+            else for(unsigned n=0;n<5;n++)if((unsigned)d==(1u<<n))
+                kwl_pointer_button(wayland,BTN_LEFT+n,!!(c&d),time);
+            break;
+        case KG_EVENT_WHEEL:kwl_pointer_axis(wayland,clamp(c,-120,120),time);break;
+        case KG_EVENT_KEY:kwl_key_send(wayland,(uint32_t)a,b,time);break;
+        default:break;
+        }
+        return;
+    }
+    if(p->fd<0)return;
     /* Replace an unsent motion event with the newest position. */
     if((type==KG_EVENT_POINTER || type==KG_EVENT_CONFIGURE) && p->count) {
         size_t last=(p->first+p->count-1)%EVENT_QUEUE;
@@ -87,7 +139,8 @@ static int top_at(int x,int y,int title) {
     for(int i=0;i<KG_WINDOWS;i++) {
         struct kg_window *w=&clients[i].win;
         int hit=kg_window_hit(w,x,y);
-        if(title && w->surface.pixels && x>=w->x && x<w->x+w->surface.width &&
+        if(hit && clients[i].wl && !kwl_surface_tree_accepts(clients[i].wl,x-w->x,y-w->y))hit=0;
+        if(title && (!clients[i].wl || clients[i].style==0 || clients[i].style==3) && w->surface.pixels && x>=w->x && x<w->x+w->surface.width &&
            y>=w->y-TITLE_H && y<w->y)hit=1;
         if(hit && (found<0 || clients[i].z>clients[found].z))found=i;
     }
@@ -110,6 +163,94 @@ static void close_client(int i) {
     }
     dirty=1;
 }
+/* Wayland tokens are one-based indices in the same window table used by
+ * native clients. The server owns the surface pointers. */
+static int wl_commit(void *unused,struct kwl_surface *surface,int token,
+                     const uint32_t *pixels,int width,int height,const char *title,
+                     int parent,int x,int y,int style,int origin_x,int origin_y) {
+    (void)unused;
+    int i=token-1;
+    if(token) {
+        if(i<0 || i>=KG_WINDOWS || clients[i].wl!=surface)return 0;
+    } else {
+        for(i=0;i<KG_WINDOWS;i++)if(clients[i].fd<0 && !clients[i].wl)break;
+        if(i==KG_WINDOWS)return 0;
+    }
+    struct client *p=&clients[i];
+    if(!token || p->win.surface.width!=width || p->win.surface.height!=height) {
+        struct kg_message m={KG_MAGIC,token?KG_RESIZE:KG_CREATE,width,height,0,0,0};
+        if(kg_window_apply(&p->win,m,NULL)<0)return 0;
+    }
+    if(!token) {
+        p->wl=surface;p->parent=parent;p->style=style;
+        size_t n=strlen(title);if(n>KG_TITLE)n=KG_TITLE;
+        memcpy(p->win.title,title,n);p->win.title[n]=0;
+        if(style==1 && parent>0 && parent<=KG_WINDOWS) {
+            struct kg_window *w=&clients[parent-1].win;
+            int64_t px=(int64_t)w->x+x,py=(int64_t)w->y+y;
+            int maxx=screen.width>width?screen.width-width:0;
+            int maxy=screen.height>height?screen.height-height:0;
+            p->win.x=px<0?0:px>maxx?maxx:(int)px;
+            p->win.y=py<0?0:py>maxy?maxy:(int)py;
+        } else {
+            p->win.x=style>=2?0:50+(i%5)*28;
+            p->win.y=style==2?0:style==3?TITLE_H:65+(i%5)*28;
+        }
+        p->z=++top;
+        select_window(i);
+    }
+    if(token) {
+        p->win.x+=p->origin_x-origin_x;
+        p->win.y+=p->origin_y-origin_y;
+    } else {
+        p->win.x-=origin_x;p->win.y-=origin_y;
+    }
+    p->origin_x=origin_x;p->origin_y=origin_y;
+    p->style=style;p->parent=parent;
+    if(p->anchor_edges&4)p->win.x=p->anchor_x+p->anchor_w-width;
+    if(p->anchor_edges&1)p->win.y=p->anchor_y+p->anchor_h-height;
+    p->anchor_edges=0;
+    if(style!=1) {
+        p->win.x=clamp(p->win.x,0,screen.width>width?screen.width-width:0);
+        int miny=style==2?0:TITLE_H;
+        int maxy=screen.height-PANEL_H-height;
+        p->win.y=clamp(p->win.y,miny,maxy>miny?maxy:miny);
+    }
+    memcpy(p->win.surface.pixels,pixels,(size_t)width*height*4);
+    dirty=1;return i+1;
+}
+static void wl_unmap(void *unused,int token) {
+    (void)unused;
+    if(token>0 && token<=KG_WINDOWS && clients[token-1].wl)close_client(token-1);
+}
+static void wl_title(void *unused,int token,const char *title) {
+    (void)unused;
+    if(token<=0 || token>KG_WINDOWS || !clients[token-1].wl)return;
+    size_t n=strlen(title);if(n>KG_TITLE)n=KG_TITLE;
+    memcpy(clients[token-1].win.title,title,n);clients[token-1].win.title[n]=0;dirty=1;
+}
+static void wl_interactive(void *unused,int token,int resize,uint32_t edges) {
+    (void)unused;
+    if(token<=0 || token>KG_WINDOWS || !clients[token-1].wl)return;
+    int i=token-1;struct kg_window *w=&clients[i].win;
+    if(resize) {
+        resizing=i;resize_x=mx;resize_y=my;resize_edges=(int)edges;
+        resize_win_x=w->x;resize_win_y=w->y;
+        resize_w=w->surface.width;resize_h=w->surface.height;
+        resize_goal_w=resize_w;resize_goal_h=resize_h;
+    } else {dragging=i;dx=mx-w->x;dy=my-w->y;}
+}
+static void wl_set_cursor(void *unused,const uint32_t *pixels,int width,int height,int hot_x,int hot_y) {
+    (void)unused;
+    free(wl_cursor.pixels);wl_cursor=(struct kg_surface){0};
+    wl_cursor_hidden=width<0;wl_hot_x=hot_x;wl_hot_y=hot_y;
+    if(pixels && width>0 && height>0) {
+        size_t bytes=(size_t)width*height*4;
+        uint32_t *copy=malloc(bytes);
+        if(copy) {memcpy(copy,pixels,bytes);wl_cursor=(struct kg_surface){copy,width,height,width};}
+    }
+    dirty=1;
+}
 static int clamp(int v,int lo,int hi){return v<lo?lo:v>hi?hi:v;}
 static void launch_app(const char *path) {
     pid_t pid=fork();
@@ -119,19 +260,119 @@ static void launch_app(const char *path) {
         _exit(127);
     }
 }
+/* Start the session bus before applications inherit the session environment. */
+#ifndef KG_HOST_TEST
+static int start_session_bus(void) {
+    const char *runtime=getenv("XDG_RUNTIME_DIR");
+    char path[108],address[128];
+    if(!runtime)return -1;
+    int n=snprintf(path,sizeof path,"%s/bus",runtime);
+    int m=snprintf(address,sizeof address,"unix:path=%s",path);
+    if(n<0 || (size_t)n>=sizeof path || m<0 || (size_t)m>=sizeof address) {
+        errno=ENAMETOOLONG;return -1;
+    }
+    if(unlink(path)<0 && errno!=ENOENT)return -1;
+    if(setenv("DBUS_SESSION_BUS_ADDRESS",address,1)<0)return -1;
+    bus_pid=fork();
+    if(bus_pid==0) {
+        char *args[]={KG_APP_DIR "kbus",path,NULL};
+        execv(args[0],args);_exit(127);
+    }
+    if(bus_pid<0)return -1;
+    for(unsigned i=0;i<100;i++) {
+        struct stat st;
+        if(lstat(path,&st)==0 && S_ISSOCK(st.st_mode))return 0;
+        int status;
+        if(waitpid(bus_pid,&status,WNOHANG)==bus_pid) {bus_pid=-1;break;}
+        struct timespec delay={0,10000000};
+        (void)nanosleep(&delay,NULL);
+    }
+    if(bus_pid>0){kill(bus_pid,SIGTERM);while(waitpid(bus_pid,NULL,0)<0 && errno==EINTR){}bus_pid=-1;}
+    unsetenv("DBUS_SESSION_BUS_ADDRESS");return -1;
+}
+#endif
+/* Services may be blocked in a read or poll. Bound shutdown so a stale
+ * service cannot prevent returning to the console. */
+#ifndef KG_HOST_TEST
+static void stop_service(pid_t pid) {
+    if(pid<=0)return;
+    (void)kill(pid,SIGTERM);
+    for(unsigned i=0;i<100;i++) {
+        pid_t result=waitpid(pid,NULL,WNOHANG);
+        if(result==pid || (result<0 && errno!=EINTR))return;
+        struct timespec delay={0,10000000};(void)nanosleep(&delay,NULL);
+    }
+    (void)kill(pid,SIGKILL);
+    while(waitpid(pid,NULL,0)<0 && errno==EINTR){}
+}
+#endif
 static uint64_t milliseconds(void) {
     struct timespec t;
     if(clock_gettime(CLOCK_MONOTONIC,&t)<0 || t.tv_sec<0)return 0;
     return (uint64_t)t.tv_sec*1000U+(unsigned long)t.tv_nsec/1000000U;
 }
-static const struct {const char *name,*path;} apps[]={
+static const struct {const char *name,*path;} builtin_apps[]={
     {"Terminal",KG_APP_DIR "kgterm"},{"Files",KG_APP_DIR "kgfiles"},{"Demo",KG_APP_DIR "kgdemo"},
+    {"Sound",KG_APP_DIR "kgmixer"},
+    {"3D scene",KG_APP_DIR "glscene"},
     {"Log out",NULL}
 };
-#define APP_COUNT (sizeof apps/sizeof apps[0])
-#define MENU_W 168
+#define BUILTIN_COUNT (sizeof builtin_apps/sizeof builtin_apps[0])
+#define MENU_W 224
 #define MENU_ROW 28
-static int menu_top(void) {return screen.height-PANEL_H-(int)APP_COUNT*MENU_ROW-8;}
+static struct kd_catalog catalog;
+static int menu_first;
+static size_t menu_count(void) {return BUILTIN_COUNT+catalog.count;}
+static int menu_rows(void) {
+    int rows=(screen.height-PANEL_H-16)/MENU_ROW;
+    if(rows<1)rows=1;
+    return (size_t)rows>menu_count()?(int)menu_count():rows;
+}
+static int menu_top(void) {return screen.height-PANEL_H-menu_rows()*MENU_ROW-8;}
+static const char *menu_name(size_t i) {
+    return i<BUILTIN_COUNT?builtin_apps[i].name:catalog.entries[i-BUILTIN_COUNT].name;
+}
+static void menu_reveal(void) {
+    int rows=menu_rows();
+    if(menu_selected<menu_first)menu_first=menu_selected;
+    if(menu_selected>=menu_first+rows)menu_first=menu_selected-rows+1;
+    if(menu_first<0)menu_first=0;
+}
+static void menu_refresh(void) {
+    const char *home=getenv("XDG_DATA_HOME"),*dirs=getenv("XDG_DATA_DIRS");
+    char fallback[KD_PATH];
+    if(!home || !*home) {
+        const char *h=getenv("HOME");
+        if(h && *h=='/') {
+            int n=snprintf(fallback,sizeof fallback,"%s/.local/share",h);
+            if(n>0 && (size_t)n<sizeof fallback)home=fallback;
+        }
+    }
+#ifdef KG_HOST_TEST
+    /* Host tests must not import the host desktop's application menu. */
+    if(!getenv("KILONS_TEST_APPLICATIONS"))return;
+#endif
+    if(kd_catalog_load(&catalog,home,dirs,getenv("LANG"),"KDE:kilons")<0)
+        fprintf(stderr,"kdesktop: cannot load desktop entries\n");
+    /* The first five entries are built in and the final entry logs out. */
+    size_t n=0;
+    for(size_t i=0;i<catalog.count;i++) {
+        const char *id=catalog.entries[i].id;
+        if(!strcmp(id,"kilons-terminal.desktop") || !strcmp(id,"kilons-files.desktop") ||
+           !strcmp(id,"kilons-sound.desktop"))continue;
+        if(n!=i)catalog.entries[n]=catalog.entries[i];
+        n++;
+    }
+    catalog.count=n;
+}
+static void menu_activate(int i) {
+    if(i<0 || (size_t)i>=menu_count())return;
+    if((size_t)i<BUILTIN_COUNT) {
+        if(builtin_apps[i].path)launch_app(builtin_apps[i].path);
+        else running=0;
+    } else if(kd_entry_launch(&catalog.entries[i-BUILTIN_COUNT],NULL,NULL,KG_APP_DIR "kgterm")<0)
+        fprintf(stderr,"kdesktop: cannot launch %s\n",menu_name((size_t)i));
+}
 /* Resolve decorations before client content so obscured windows never
  * receive pointer events. A pressed button keeps its target until release. */
 static void update_hover(void) {
@@ -155,6 +396,11 @@ static void pointer_event(int i,int changed) {
 }
 static void handle_input(struct kilons_input_event e) {
     if(e.type==EV_SYN && e.code==SYN_DROPPED) {
+        if(wayland) {
+            for(unsigned k=0;k<256;k++)kwl_key_state(wayland,k,0);
+            if(hover>=0 && clients[hover].wl)kwl_pointer_leave(wayland,clients[hover].wl);
+            hover=-1;
+        }
         buttons=ctrl=alt=0;dragging=resizing=pointer_grab=-1;
         memset(consumed_keys,0,sizeof consumed_keys);
         update_hover();return;
@@ -177,14 +423,26 @@ static void handle_input(struct kilons_input_event e) {
             configure_window(dragging);
         } else if(resizing>=0) {
             struct kg_window *w=&clients[resizing].win;
-            int width=clamp(resize_w+mx-resize_x,48,KG_MAX_W);
-            int height=clamp(resize_h+my-resize_y,32,KG_MAX_H);
-            int maxw=screen.width-w->x,maxh=screen.height-PANEL_H-w->y;
+            int delta_x=mx-resize_x,delta_y=my-resize_y;
+            int width=clamp(resize_w+(resize_edges&4?-delta_x:resize_edges&8?delta_x:0),48,KG_MAX_W);
+            int height=clamp(resize_h+(resize_edges&1?-delta_y:resize_edges&2?delta_y:0),32,KG_MAX_H);
+            int maxw=resize_edges&4?resize_win_x+resize_w:screen.width-resize_win_x;
+            int maxh=resize_edges&1?resize_win_y+resize_h-TITLE_H:screen.height-PANEL_H-resize_win_y;
             if(width>maxw)width=maxw;
             if(height>maxh)height=maxh;
             if(width>=48 && height>=32 && (width!=w->surface.width || height!=w->surface.height)) {
-                struct kg_message m={KG_MAGIC,KG_RESIZE,width,height,0,0,0};
-                if(kg_window_apply(w,m,NULL)==0)configure_window(resizing);
+                if(clients[resizing].wl) {
+                    struct client *p=&clients[resizing];
+                    p->anchor_x=resize_win_x;p->anchor_y=resize_win_y;
+                    p->anchor_w=resize_w;p->anchor_h=resize_h;p->anchor_edges=resize_edges;
+                    resize_goal_w=width;resize_goal_h=height;
+                    uint32_t id=kwl_xwayland_surface_id(p->wl);
+                    if(id && xwayland)(void)kxwm_resize_window(kxwl_wm(xwayland),id,(unsigned)width,(unsigned)height);
+                    else kwl_surface_configure(wayland,p->wl,width,height,1);
+                } else {
+                    struct kg_message m={KG_MAGIC,KG_RESIZE,width,height,0,0,0};
+                    if(kg_window_apply(w,m,NULL)==0)configure_window(resizing);
+                }
             }
         } else {
             update_hover();pointer_event(hover,0);
@@ -192,6 +450,7 @@ static void handle_input(struct kilons_input_event e) {
         dirty=1;return;
     }
     if(e.type!=EV_KEY)return;
+    if(e.code<256)kwl_key_state(wayland,e.code,e.value);
     if(!input_reported && e.code<128 && e.value) {
         input_reported=1;
         fprintf(stderr,"kdesktop: keyboard input received\n");
@@ -201,15 +460,13 @@ static void handle_input(struct kilons_input_event e) {
         if(e.value)buttons|=bit;else buttons&=~bit;
         if(e.code==BTN_LEFT && e.value && pointer_grab<0) {
             if(menu_open && mx<MENU_W+8 && my>=menu_top() && my<screen.height-PANEL_H) {
-                int slot=(my-menu_top()-4)/MENU_ROW;
-                if(slot>=0 && (unsigned)slot<APP_COUNT) {
-                    if(apps[slot].path)launch_app(apps[slot].path);
-                    else running=0;
-                }
+                int slot=menu_first+(my-menu_top()-4)/MENU_ROW;
+                menu_activate(slot);
                 menu_open=0;menu_selected=-1;dirty=1;return;
             }
             if(my>=screen.height-PANEL_H) {
-                if(mx<112){menu_open=!menu_open;menu_selected=-1;}
+                if(mx<112){menu_open=!menu_open;menu_selected=-1;
+                    if(menu_open){menu_first=0;menu_refresh();}}
                 else {
                     int slot=(mx-112)/144,n=0;
                     for(int i=0;i<KG_WINDOWS;i++)if(clients[i].win.visible && n++==slot){select_window(i);break;}
@@ -221,19 +478,27 @@ static void handle_input(struct kilons_input_event e) {
             int i=top_at(mx,my,1);select_window(i);
             if(i<0)return;
             struct kg_window *w=&clients[i].win;
-            if(my<w->y) {
+            if(my<w->y && (!clients[i].wl || clients[i].style==0 || clients[i].style==3)) {
                 if(mx>=w->x+w->surface.width-TITLE_H) {
                     queue_event(i,KG_EVENT_CLOSE,0,0,0,0);
                 } else {dragging=i;dx=mx-w->x;dy=my-w->y;}
                 return;
             }
-            if(mx>=w->x+w->surface.width-12 && my>=w->y+w->surface.height-12) {
-                resizing=i;resize_x=mx;resize_y=my;
+            if(!clients[i].wl && mx>=w->x+w->surface.width-12 && my>=w->y+w->surface.height-12) {
+                resizing=i;resize_x=mx;resize_y=my;resize_edges=10;
+                resize_win_x=w->x;resize_win_y=w->y;
                 resize_w=w->surface.width;resize_h=w->surface.height;return;
             }
         }
         if(dragging>=0 || resizing>=0) {
-            if(e.code==BTN_LEFT && !e.value) {dragging=resizing=-1;update_hover();}
+            if(e.code==BTN_LEFT && !e.value) {
+                if(resizing>=0 && clients[resizing].wl && !kwl_xwayland_surface_id(clients[resizing].wl))
+                    kwl_surface_configure(wayland,clients[resizing].wl,
+                        resize_goal_w,resize_goal_h,0);
+                if(pointer_grab>=0 && clients[pointer_grab].wl)
+                    kwl_pointer_button(wayland,e.code,0,(uint32_t)milliseconds());
+                dragging=resizing=pointer_grab=-1;update_hover();
+            }
             dirty=1;return;
         }
         if(e.value && pointer_grab<0) {
@@ -257,6 +522,7 @@ static void handle_input(struct kilons_input_event e) {
     }
     if(e.value && (e.code==125 || e.code==126)) {
         menu_open=!menu_open;menu_selected=menu_open?0:-1;
+        if(menu_open){menu_first=0;menu_refresh();}
         consumed_keys[e.code]=1;dirty=1;return;
     }
     if(menu_open && e.value && (e.code==KINPUT_KEY_UP || e.code==KINPUT_KEY_DOWN ||
@@ -264,18 +530,20 @@ static void handle_input(struct kilons_input_event e) {
         consumed_keys[e.code]=1;
         if(e.code==KINPUT_KEY_UP || e.code==KINPUT_KEY_DOWN) {
             int direction=e.code==KINPUT_KEY_UP?-1:1;
-            if(menu_selected<0)menu_selected=direction<0?(int)APP_COUNT-1:0;
-            else menu_selected=(menu_selected+direction+(int)APP_COUNT)%(int)APP_COUNT;
+            if(menu_selected<0)menu_selected=direction<0?(int)menu_count()-1:0;
+            else menu_selected=(menu_selected+direction+(int)menu_count())%(int)menu_count();
+            menu_reveal();
         } else {
             if(e.code!=KINPUT_KEY_ESC && menu_selected>=0) {
-                if(apps[menu_selected].path)launch_app(apps[menu_selected].path);
-                else running=0;
+                menu_activate(menu_selected);
             }
             menu_open=0;menu_selected=-1;
         }
         dirty=1;return;
     }
-    if(ctrl && alt && e.code==KINPUT_KEY_ESC && e.value){running=0;return;}
+    if(ctrl && alt && e.code==KINPUT_KEY_ESC && e.value){
+        fprintf(stderr,"kdesktop: ending session\n");running=0;return;
+    }
     if(e.code==KINPUT_KEY_ESC && e.value && menu_open){menu_open=0;dirty=1;return;}
     if(alt && e.code==15 && e.value) {
         int start=focus;
@@ -308,34 +576,44 @@ static void render(void) {
            (i<0 || clients[j].z<clients[i].z))i=j;
         if(i<0)break;
         struct kg_window *w=&clients[i].win;previous=clients[i].z;
+        if(!clients[i].wl || clients[i].style==0 || clients[i].style==3) {
         kg_fill(screen,(struct kg_rect){w->x-2,w->y-TITLE_H-2,w->surface.width+4,w->surface.height+TITLE_H+4},0xff101923);
         kg_fill(screen,(struct kg_rect){w->x,w->y-TITLE_H,w->surface.width,TITLE_H},
-                i==focus?0xff28668b:0xff354656);
+                i==focus?theme.accent:theme.button);
         kg_text(screen,w->x+8,w->y-TITLE_H+4,w->title,0xffffffff,
                 (struct kg_rect){w->x,w->y-TITLE_H,w->surface.width-TITLE_H,TITLE_H});
         kg_fill(screen,(struct kg_rect){w->x+w->surface.width-TITLE_H,w->y-TITLE_H,TITLE_H,TITLE_H},0xffa64c50);
         kg_text(screen,w->x+w->surface.width-16,w->y-TITLE_H+4,"x",0xffffffff,all);
-        kg_blit(screen,w->x,w->y,w->surface,(struct kg_rect){0,0,w->surface.width,w->surface.height},0);
+        }
+        kg_blit(screen,w->x,w->y,w->surface,(struct kg_rect){0,0,w->surface.width,w->surface.height},clients[i].wl!=NULL);
     }
     if(menu_open) {
         int y=menu_top();
-        kg_fill(screen,(struct kg_rect){4,y,MENU_W,(int)APP_COUNT*MENU_ROW+8},0xff202c38);
-        for(unsigned i=0;i<APP_COUNT;i++) {
-            int ay=y+4+(int)i*MENU_ROW;
+        kg_fill(screen,(struct kg_rect){4,y,MENU_W,menu_rows()*MENU_ROW+8},theme.panel);
+        for(int row=0;row<menu_rows();row++) {
+            size_t i=(size_t)(menu_first+row);
+            int ay=y+4+row*MENU_ROW;
             kg_fill(screen,(struct kg_rect){8,ay,MENU_W-8,MENU_ROW-2},
-                    (int)i==menu_selected?0xff28668b:0xff354656);
-            kg_text(screen,16,ay+5,apps[i].name,0xffffffff,all);
+                    (int)i==menu_selected?theme.accent:theme.button);
+            const char *icon_name=NULL;
+            if(i==0)icon_name="utilities-terminal";
+            else if(i==1)icon_name="system-file-manager";
+            else if(i==3)icon_name="audio-volume-high";
+            else if(i>=BUILTIN_COUNT)icon_name=catalog.entries[i-BUILTIN_COUNT].icon;
+            struct kg_surface icon=kd_breeze_icon(icon_name);
+            if(icon.pixels)kg_blit(screen,12,ay+1,icon,(struct kg_rect){0,0,24,24},1);
+            kg_text(screen,icon.pixels?42:16,ay+5,menu_name(i),theme.foreground,all);
         }
     }
     int py=screen.height-PANEL_H;
-    kg_fill(screen,(struct kg_rect){0,py,screen.width,PANEL_H},0xff202c38);
-    kg_fill(screen,(struct kg_rect){4,py+3,104,PANEL_H-6},0xff28668b);
+    kg_fill(screen,(struct kg_rect){0,py,screen.width,PANEL_H},theme.panel);
+    kg_fill(screen,(struct kg_rect){4,py+3,104,PANEL_H-6},theme.accent);
     kg_text(screen,12,py+8,"Applications",0xffffffff,all);
     int slot=0;
     for(int i=0;i<KG_WINDOWS;i++)if(clients[i].win.visible) {
         int x=112+slot++*144;
         if(x+140>screen.width-80)break;
-        kg_fill(screen,(struct kg_rect){x,py+3,140,PANEL_H-6},i==focus?0xff28668b:0xff354656);
+        kg_fill(screen,(struct kg_rect){x,py+3,140,PANEL_H-6},i==focus?theme.accent:theme.button);
         kg_text(screen,x+5,py+8,clients[i].win.title,0xffffffff,(struct kg_rect){x,py,136,PANEL_H});
     }
     struct timespec real;struct tm tm;char clock_text[16];
@@ -346,7 +624,11 @@ static void render(void) {
             kg_text(screen,screen.width-48,py+8,clock_text,0xffffffff,all);
         }
     }
-    /* Draw a small pointer with a dark outline. */
+    /* Draw the client cursor when supplied, otherwise the desktop pointer. */
+    if(wl_cursor.pixels && !wl_cursor_hidden)
+        kg_blit(screen,mx-wl_hot_x,my-wl_hot_y,wl_cursor,
+                (struct kg_rect){0,0,wl_cursor.width,wl_cursor.height},1);
+    if(!wl_cursor.pixels && !wl_cursor_hidden)
     for(int y=0;y<15;y++)for(int x=0;x<=y/2 && x<8;x++) {
         int px=mx+x,py2=my+y;
         if(px<screen.width && py2<screen.height)
@@ -431,10 +713,19 @@ static int apply_message(int i) {
     int rc=kg_window_apply(&p->win,h,p->payload);
     if(rc<0)return -1;
     if(rc>0){p->closing=2;return 0;}
-    if(h.type==KG_TILE)tile_received=1;
+    if(h.type==KG_TILE) {
+        tile_received=1;
+        if(!p->presented) {
+            p->presented=1;
+            if(!strcmp(p->win.title,"3D scene"))
+                fprintf(stderr,"kdesktop: 3D scene frame received\n");
+        }
+    }
     if(create) {
 #ifdef KG_HOST_TEST
         fprintf(stderr,"test: window created %s\n",p->win.title);
+#else
+        fprintf(stderr,"kdesktop: window created %s\n",p->win.title);
 #endif
         int roomx=screen.width-p->win.surface.width,roomy=screen.height-PANEL_H-p->win.surface.height;
         p->win.x=clamp(50+(i%5)*28,0,roomx>0?roomx:0);
@@ -550,26 +841,98 @@ static int setup(void) {
     socket_bound=1;
     setup_stage="listen on display socket";
     if(listen(listener,KG_WINDOWS)<0)return -1;
+    setup_stage="Wayland runtime directory";
+    char runtime[80];
+#ifdef KG_HOST_TEST
+    const char *test_runtime=getenv("KILONS_TEST_RUNTIME");
+    if(test_runtime && strlen(test_runtime)<sizeof runtime)strcpy(runtime,test_runtime);
+    else
+#endif
+    {
+        int n=snprintf(runtime,sizeof runtime,"/tmp/kilons-runtime-%lu",(unsigned long)getuid());
+        if(n<0 || (size_t)n>=sizeof runtime)return -1;
+        if(mkdir(runtime,0700)<0 && errno!=EEXIST)return -1;
+    }
+    struct stat runtime_stat;
+    if(lstat(runtime,&runtime_stat)<0 || !S_ISDIR(runtime_stat.st_mode) ||
+       runtime_stat.st_uid!=getuid() || (runtime_stat.st_mode&077)) {errno=EACCES;return -1;}
+    int pathlen=snprintf(wayland_path,sizeof wayland_path,"%s/wayland-0",runtime);
+    if(pathlen<0 || (size_t)pathlen>=sizeof wayland_path) {errno=ENAMETOOLONG;return -1;}
+    setup_stage="Wayland server";
+    if(setenv("XDG_RUNTIME_DIR",runtime,1)<0 || setenv("WAYLAND_DISPLAY","wayland-0",1)<0)return -1;
+    const struct kwl_ops ops={wl_commit,wl_unmap,wl_title,wl_interactive,wl_set_cursor};
+    wayland=kwl_server_create(&ops,NULL,screen.width,screen.height);
+    if(!wayland)return -1;
+    if(unlink(wayland_path)<0 && errno!=ENOENT)return -1;
+    if(kwl_server_listen(wayland,wayland_path)<0)return -1;
     mx=screen.width/2;my=screen.height/2;return 0;
 }
 int main(void) {
+#ifdef KILONS_FREETYPE
+    (void)kg_font_init("/usr/share/fonts/DejaVuSans.ttf",16);
+#endif
+
+    const char *scheme=getenv("KILONS_COLOR_SCHEME");
+#ifndef KG_HOST_TEST
+    if(!scheme || !*scheme)scheme="/usr/share/color-schemes/BreezeDark.colors";
+#endif
+    if(scheme && *scheme && kd_colors_load(scheme,&theme)<0)
+        fprintf(stderr,"kdesktop: cannot read color scheme %s\n",scheme);
     if(setup()<0) {fprintf(stderr,"kdesktop: setup failed at %s (errno %d)\n",setup_stage,errno);goto out;}
+#ifndef KG_HOST_TEST
+    if(start_session_bus()<0)fprintf(stderr,"kdesktop: session bus unavailable\n");
+    else {
+        notify_pid=fork();
+        if(notify_pid==0) {
+            char *args[]={KG_APP_DIR "knotify",NULL};
+            execv(args[0],args);_exit(127);
+        }
+        if(notify_pid<0)fprintf(stderr,"kdesktop: cannot start notifications\n");
+        watcher_pid=fork();
+        if(watcher_pid==0) {
+            char *args[]={KG_APP_DIR "kstatuswatcher",NULL};
+            execv(args[0],args);_exit(127);
+        }
+        if(watcher_pid<0)fprintf(stderr,"kdesktop: cannot start status watcher\n");
+        host_pid=fork();
+        if(host_pid==0) {
+            char *args[]={KG_APP_DIR "kstatushost",NULL};
+            execv(args[0],args);_exit(127);
+        }
+        if(host_pid<0)fprintf(stderr,"kdesktop: cannot start status host\n");
+    }
+    const char *xexe=getenv("KILONS_XWAYLAND");
+    if(xexe && *xexe) {
+        const char *cookie=getenv("KILONS_XWAYLAND_COOKIE");
+        if(cookie)xwayland=kxwl_start(wayland,xexe,cookie,getenv("XDG_RUNTIME_DIR"),0);
+        if(!xwayland)fprintf(stderr,"kdesktop: Xwayland startup failed (errno %d)\n",errno);
+    }
+#endif
+    menu_refresh();
     launch_app(KG_APP_DIR "kgterm");
     uint64_t last_frame=0,last_second=UINT64_MAX;
     while(running) {
         uint64_t now=milliseconds(),second=now/1000;
         if(second!=last_second){last_second=second;dirty=1;}
         int delay=dirty?(now-last_frame<33?(int)(33-(now-last_frame)):0):100;
-        struct pollfd fds[2+KG_WINDOWS];
+        struct pollfd fds[3+KG_WINDOWS+KWL_POLL_COUNT];
         fds[0]=(struct pollfd){listener,POLLIN,0};fds[1]=(struct pollfd){input,POLLIN,0};
         for(int i=0;i<KG_WINDOWS;i++)fds[i+2]=(struct pollfd){clients[i].fd,
             (short)(POLLIN|(clients[i].count?POLLOUT:0)),0};
-        int n=poll(fds,2+KG_WINDOWS,delay);
+        kwl_server_pollfds(wayland,fds+2+KG_WINDOWS);
+        const int xfd=2+KG_WINDOWS+KWL_POLL_COUNT;
+        fds[xfd]=kxwm_pollfd(kxwl_wm(xwayland));
+        int n=poll(fds,xfd+1,delay);
         if(n<0 && errno!=EINTR)break;
+        kwl_server_dispatch(wayland,fds+2+KG_WINDOWS);
+        if(xwayland && kxwm_dispatch(kxwl_wm(xwayland),fds[xfd].revents)<0) {
+            fprintf(stderr,"kdesktop: Xwayland connection lost\n");
+            kxwl_stop(xwayland);xwayland=NULL;
+        }
         if(fds[0].revents&POLLIN) {
             int fd=accept4(listener,NULL,NULL,SOCK_NONBLOCK|SOCK_CLOEXEC);
             if(fd>=0) {
-                int i=0;while(i<KG_WINDOWS && clients[i].fd>=0)i++;
+                int i=0;while(i<KG_WINDOWS && (clients[i].fd>=0 || clients[i].wl))i++;
                 if(i==KG_WINDOWS)close(fd);else clients[i]=(struct client){.fd=fd};
             }
         }
@@ -589,13 +952,32 @@ int main(void) {
         if(dirty && running && (now-last_frame>=33 || !last_frame)) {
             render();last_frame=milliseconds();
         }
-        int status;while(waitpid(-1,&status,WNOHANG)>0){}
+        if(!dirty)kwl_server_present(wayland,(uint32_t)last_frame);
+        int status;pid_t reaped;
+        while((reaped=waitpid(-1,&status,WNOHANG))>0) {
+            if(reaped==notify_pid){notify_pid=-1;fprintf(stderr,"kdesktop: notifications exited\n");}
+            if(reaped==watcher_pid){watcher_pid=-1;fprintf(stderr,"kdesktop: status watcher exited\n");}
+            if(reaped==host_pid){host_pid=-1;fprintf(stderr,"kdesktop: status host exited\n");}
+            if(reaped==bus_pid){bus_pid=-1;fprintf(stderr,"kdesktop: session bus exited\n");}
+            if(reaped==kxwl_pid(xwayland)) {
+                fprintf(stderr,"kdesktop: Xwayland exited\n");
+                kxwl_stop(xwayland);xwayland=NULL;
+            }
+        }
     }
 out:
+    if(xwayland){kxwl_stop(xwayland);xwayland=NULL;}
+#ifndef KG_HOST_TEST
+    stop_service(host_pid);
+    stop_service(watcher_pid);
+    stop_service(notify_pid);
+    stop_service(bus_pid);
+#endif
+    if(wayland) {kwl_server_destroy(wayland);wayland=NULL;}
     for(int i=0;i<KG_WINDOWS;i++)if(clients[i].fd>=0)close_client(i);
     if(listener>=0)close(listener);
     if(socket_bound)unlink(kg_socket_path());
     if(input>=0)close(input);
     if(fb>=0)close(fb);
-    free(presented);free(rowbuf);free(screen.pixels);return (failed || running)?1:0;
+    kd_catalog_free(&catalog);free(wl_cursor.pixels);free(presented);free(rowbuf);free(screen.pixels);return (failed || running)?1:0;
 }

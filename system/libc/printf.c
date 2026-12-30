@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -330,11 +331,17 @@ static int write_stream(void *target,const char *data,size_t n)
 {
     return fwrite(data,1,n,target)==n?0:-1;
 }
+static void release_stream(void *stream) {funlockfile(stream);}
 
 int vfprintf(FILE *restrict stream,const char *restrict format,va_list args)
 {
+    int result;
+    flockfile(stream);
+    pthread_cleanup_push(release_stream,stream);
     struct output out={stream,write_stream,0};
-    return format_output(&out,format,args);
+    result=format_output(&out,format,args);
+    pthread_cleanup_pop(1);
+    return result;
 }
 
 int fprintf(FILE *restrict stream,const char *restrict format,...)

@@ -1,3 +1,6 @@
+#ifdef KILONS_FREETYPE
+#include "font.h"
+#endif
 /* A read-only graphical directory browser and text-file viewer. */
 #include "app.h"
 #include <sys/input_event.h>
@@ -143,6 +146,10 @@ static void move_selection(int delta,int rows) {
     if(selected>=first+(unsigned)rows)first=selected-(unsigned)rows+1;
 }
 int main(void) {
+#ifdef KILONS_FREETYPE
+    (void)kg_font_init("/usr/share/fonts/DejaVuSans.ttf",16);
+#endif
+
     struct kg_surface s={0};struct kg_client c;
     if(kg_app_size(&s,560,380)<0)return 1;
     if(kg_client_open(&c,"Files",s.width,s.height)<0){free(s.pixels);return 1;}

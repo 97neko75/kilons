@@ -12,6 +12,7 @@
 #include <kilons/ramfs.h>
 #include <kilons/process.h>
 #include <kilons/memory.h>
+#include <kilons/net.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -312,8 +313,138 @@ static void ipv4_socket_test(void) {
     struct pollfd poll={receiver,POLLIN,0};
     assert(posix_poll(1,&poll,1,false)==1 && (poll.revents&POLLIN));
     assert(posix_socket_message(KILONS_SYS_RECV,receiver,0,0,0,0,0)==0);
+    static char large[8192],copy[8192];
+    for(size_t i=0;i<sizeof large;i++)large[i]=(char)(i*17U);
+    region(large,sizeof large,false);region(copy,sizeof copy,true);
+    assert(posix_socket_message(KILONS_SYS_SEND,sender,PTR(large),sizeof large,0,0,0)==(long)sizeof large);
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(copy),sizeof copy,0,0,0)==(long)sizeof copy);
+    assert(!memcmp(large,copy,sizeof large));
     assert(!call(3,receiver,0,0) && !call(3,sender,0,0));
     puts("IPv4 loopback TCP/UDP, backlog, datagram boundaries and names PASS");
+}
+
+/* Exercise the actual POSIX descriptor layer and protocol stack together.
+ * The device is polled like the boot driver; traffic to our own configured
+ * address traverses Ethernet/IP/TCP or UDP processing in the stack. */
+static uint8_t transmitted[NET_FRAME_MAX];
+static size_t transmitted_size;
+static int network_transmit(void *context,const uint8_t *frame,size_t length) {
+    (void)context;
+    assert(length<=sizeof transmitted);
+    memcpy(transmitted,frame,length);transmitted_size=length;
+    return 0;
+}
+static void network_put16(uint8_t *p,unsigned v) {p[0]=(uint8_t)(v>>8);p[1]=(uint8_t)v;}
+static unsigned network_get16(const uint8_t *p) {return (unsigned)p[0]*256U+p[1];}
+static uint16_t network_checksum(const uint8_t *p,size_t size) {
+    uint32_t sum=0;
+    while(size>=2){sum+=network_get16(p);p+=2;size-=2;}
+    if(size)sum+=(uint32_t)*p<<8;
+    while(sum>>16)sum=(sum&65535U)+(sum>>16);
+    return (uint16_t)~sum;
+}
+static void network_peer_arp(void) {
+    uint8_t f[60]={2,0,0,0,0,1, 2,0,0,0,0,2, 8,6};
+    network_put16(f+14,1);network_put16(f+16,0x800);
+    f[18]=6;f[19]=4;network_put16(f+20,2);
+    memcpy(f+22,f+6,6);memcpy(f+28,(uint8_t[]){10,0,2,2},4);
+    memcpy(f+32,f,6);memcpy(f+38,(uint8_t[]){10,0,2,15},4);
+    net_receive(f,sizeof f);
+}
+static void network_peer_udp(unsigned port) {
+    uint8_t f[60]={2,0,0,0,0,1, 2,0,0,0,0,2, 8,0};
+    uint8_t *ip=f+14,*udp=ip+20;
+    ip[0]=0x45;network_put16(ip+2,32);ip[8]=64;ip[9]=17;
+    memcpy(ip+12,(uint8_t[]){10,0,2,2,10,0,2,15},8);
+    network_put16(ip+10,network_checksum(ip,20));
+    network_put16(udp,3333);network_put16(udp+2,port);network_put16(udp+4,12);
+    memcpy(udp+8,"peer",4); /* IPv4 UDP checksum is optional. */
+    net_receive(f,sizeof f);
+}
+static void posix_network_test(void) {
+    struct net_device device={{2,0,0,0,0,1},network_transmit,NULL,NULL};
+    struct net_config config={NET_IPV4(10,0,2,15),NET_IPV4(255,255,255,0),
+                              NET_IPV4(10,0,2,2),NET_IPV4(10,0,2,3)};
+    struct addr {unsigned short family;unsigned char port[2],ip[4],pad[8];};
+    struct addr tcp={AF_INET,{0x20,0x01},{10,0,2,15},{0}};
+    struct addr udp={AF_INET,{0x20,0x02},{10,0,2,15},{0}},out={0};
+    unsigned length=sizeof out;
+    char message[16]="network",received[16]={0};
+    assert(!net_init(&device,0));net_config_set(&config);
+    reset_regions();
+    region(&tcp,sizeof tcp,false);region(&udp,sizeof udp,false);
+    region(&out,sizeof out,true);region(&length,sizeof length,true);
+    region(message,sizeof message,false);region(received,sizeof received,true);
+    int server=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_STREAM,IPPROTO_TCP,0,0);
+    int client=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_STREAM,0,0,0);
+    assert(server>=3 && client>=3);
+    assert(!posix_socket_call(KILONS_SYS_BIND,server,PTR(&tcp),sizeof tcp,0,0));
+    assert(!posix_socket_call(KILONS_SYS_LISTEN,server,4,0,0,0));
+    assert(posix_socket_call(KILONS_SYS_CONNECT,client,PTR(&tcp),sizeof tcp,0,0)==-11);
+    assert(posix_io_should_wait(1,client,true,1));
+    for(unsigned tick=1;tick<=5;tick++)net_poll(tick);
+    assert(!posix_io_should_wait(1,client,true,1));
+    assert(!posix_socket_call(KILONS_SYS_CONNECT,client,PTR(&tcp),sizeof tcp,0,0));
+    int accepted=posix_socket_call(KILONS_SYS_ACCEPT,server,PTR(&out),PTR(&length),0,0);
+    assert(accepted>=3 && out.family==AF_INET && out.ip[0]==10 && out.ip[3]==15);
+    assert(call(1,client,PTR(message),7)==7);
+    for(unsigned tick=6;tick<=10;tick++)net_poll(tick);
+    struct pollfd poll={accepted,POLLIN,0};
+    assert(posix_poll(1,&poll,1,false)==1 && (poll.revents&POLLIN));
+    assert(call(0,accepted,PTR(received),sizeof received)==7 && !memcmp(message,received,7));
+    assert(!call(3,accepted,0,0) && !call(3,client,0,0) && !call(3,server,0,0));
+    int receiver=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_DGRAM,0,0,0);
+    int sender=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_DGRAM,0,0,0);
+    assert(receiver>=3 && sender>=3);
+    assert(!posix_socket_call(KILONS_SYS_BIND,receiver,PTR(&udp),sizeof udp,0,0));
+    assert(posix_socket_message(KILONS_SYS_SEND,sender,PTR(message),7,0,PTR(&udp),sizeof udp)==7);
+    for(unsigned tick=11;tick<=15;tick++)net_poll(tick);
+    length=sizeof out;
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),sizeof received,
+                                MSG_PEEK,PTR(&out),PTR(&length))==7);
+    assert(out.ip[0]==10 && out.ip[3]==15 && length==16);
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),sizeof received,0,0,0)==7);
+    assert(!memcmp(message,received,7));
+    struct addr gateway={AF_INET,{0x0d,0x05},{10,0,2,2},{0}};
+    region(&gateway,sizeof gateway,false);
+    transmitted_size=0;
+    assert(posix_socket_message(KILONS_SYS_SEND,receiver,PTR(message),7,0,PTR(&gateway),sizeof gateway)==7);
+    assert(transmitted_size>=42 && network_get16(transmitted+12)==0x806);
+    network_peer_arp();net_poll(16);
+    assert(transmitted_size>=49 && network_get16(transmitted+12)==0x800);
+    assert(transmitted[23]==17 && network_get16(transmitted+34)==0x2002 &&
+           network_get16(transmitted+36)==3333 && !memcmp(transmitted+42,message,7));
+    network_peer_udp(0x2002);
+    length=sizeof out;
+    assert(posix_socket_message(KILONS_SYS_RECV,receiver,PTR(received),sizeof received,0,
+                                PTR(&out),PTR(&length))==4);
+    assert(!memcmp(received,"peer",4) && out.ip[3]==2 && out.port[0]==0x0d && out.port[1]==0x05);
+    assert(!call(3,receiver,0,0) && !call(3,sender,0,0));
+    struct addr missing={AF_INET,{0x20,0x03},{10,0,2,15},{0}};
+    int error=0;unsigned error_size=sizeof error;
+    region(&missing,sizeof missing,false);region(&error,sizeof error,true);
+    region(&error_size,sizeof error_size,true);
+    int datagram=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_DGRAM|SOCK_NONBLOCK,0,0,0);
+    assert(datagram>=3 && !posix_socket_call(KILONS_SYS_CONNECT,datagram,PTR(&missing),sizeof missing,0,0));
+    assert(posix_socket_message(KILONS_SYS_SEND,datagram,PTR(message),7,0,0,0)==7);
+    for(unsigned tick=17;tick<=20;tick++)net_poll(tick);
+    assert(!posix_socket_message(KILONS_SYS_GETSOCKOPT,datagram,SOL_SOCKET,SO_ERROR,
+                                PTR(&error),PTR(&error_size),0) && error==111);
+    assert(!posix_socket_message(KILONS_SYS_GETSOCKOPT,datagram,SOL_SOCKET,SO_ERROR,
+                                PTR(&error),PTR(&error_size),0) && error==0);
+    assert(!call(3,datagram,0,0));
+    int nonblock=posix_socket_call(KILONS_SYS_SOCKET,AF_INET,SOCK_STREAM|SOCK_NONBLOCK,0,0,0);
+    assert(nonblock>=3);
+    assert(posix_socket_call(KILONS_SYS_CONNECT,nonblock,PTR(&missing),sizeof missing,0,0)==-115);
+    for(unsigned tick=21;tick<=24;tick++)net_poll(tick);
+    poll=(struct pollfd){nonblock,POLLOUT,0};
+    assert(posix_poll(1,&poll,1,false)==1 && (poll.revents&POLLERR));
+    assert(!posix_socket_message(KILONS_SYS_GETSOCKOPT,nonblock,SOL_SOCKET,SO_ERROR,
+                                PTR(&error),PTR(&error_size),0) && error==111);
+    assert(!posix_socket_message(KILONS_SYS_GETSOCKOPT,nonblock,SOL_SOCKET,SO_ERROR,
+                                PTR(&error),PTR(&error_size),0) && error==0);
+    assert(!call(3,nonblock,0,0));
+    puts("POSIX TCP/UDP through polled IPv4 stack PASS");
 }
 
 /* Force the last VFS descriptor retain in posix_task_clone() to fail after
@@ -550,13 +681,14 @@ int main(void) {
     region(path,sizeof path,false);
     region(data,sizeof data,false);
     assert(call(1,fd,PTR(data),UINT64_MAX)==-22);
-    /* No-space failures must report ENOSPC (28), not a false zero-byte
-     * success, once the bounded RAMFS backing inode reaches capacity. */
+    /* Sparse RAMFS accepts large offsets, while the file-size bound must
+     * still report ENOSPC rather than a false zero-byte success. */
+    assert(call(77,fd,0,0)==0);
+    assert(call(8,fd,RAMFS_FILE_CAPACITY-1,0)==RAMFS_FILE_CAPACITY-1);
+    assert(call(1,fd,PTR(data),1)==1);
+    assert(call(1,fd,PTR(data),1)==-28);
     assert(call(77,fd,0,0)==0);
     assert(call(8,fd,0,0)==0);
-    for(unsigned j=0;j<4;j++)
-        assert(call(1,fd,PTR(data),8192)==8192);
-    assert(call(1,fd,PTR(data),1)==-28);
     reset_regions();
     region(path,sizeof path,false);
     assert(call(72,fd,1,0)==0);
@@ -643,6 +775,7 @@ int main(void) {
     vector_and_socket_test();
     unix_socket_test();
     ipv4_socket_test();
+    posix_network_test();
     file_limit_test();
     posix_task_end();
     /* The task I/O table grows past the historical 16-slot boundary. */

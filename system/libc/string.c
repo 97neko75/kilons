@@ -225,6 +225,17 @@ static const char *error_text(int error)
     case ELOOP:return "Too many symbolic links";
     case EMFILE:return "Too many open files";
     case ENAMETOOLONG:return "Name too long";
+    case EADDRINUSE:return "Address already in use";
+    case EADDRNOTAVAIL:return "Address not available";
+    case ECONNREFUSED:return "Connection refused";
+    case EHOSTUNREACH:return "Host unreachable";
+    case EINPROGRESS:return "Operation in progress";
+    case EMSGSIZE:return "Message too long";
+    case ENETDOWN:return "Network is down";
+    case ENETUNREACH:return "Network unreachable";
+    case ENOBUFS:return "No buffer space available";
+    case ENOTCONN:return "Socket is not connected";
+    case ETIMEDOUT:return "Connection timed out";
     case ENFILE:return "System file table full";
     case ENOENT:return "No such file or directory";
     case ENOEXEC:return "Exec format error";
@@ -269,3 +280,59 @@ int strerror_r(int error,char *buf,size_t capacity)
     memcpy(buf,text,bytes);
     return 0;
 }
+
+void *memccpy(void *restrict dst,const void *restrict src,int c,size_t n)
+{
+    unsigned char *d=dst;
+    const unsigned char *s=src;
+    for(size_t i=0;i<n;i++) {
+        d[i]=s[i];
+        if(s[i]==(unsigned char)c)return d+i+1;
+    }
+    return NULL;
+}
+
+size_t strlcpy(char *restrict dst,const char *restrict src,size_t size)
+{
+    size_t n=strlen(src);
+    if(size) {
+        size_t copy=n<size-1?n:size-1;
+        memcpy(dst,src,copy);
+        dst[copy]=0;
+    }
+    return n;
+}
+
+size_t strlcat(char *restrict dst,const char *restrict src,size_t size)
+{
+    size_t d=strnlen(dst,size),s=strlen(src);
+    if(d<size) {
+        size_t copy=s<size-d-1?s:size-d-1;
+        memcpy(dst+d,src,copy);
+        dst[d+copy]=0;
+    }
+    return d+s;
+}
+
+static int byte_equal(const unsigned char *a,const unsigned char *b,size_t n)
+{
+    for(size_t i=0;i<n;i++)if(a[i]!=b[i])return 0;
+    return 1;
+}
+void *memmem(const void *haystack,size_t hlen,const void *needle,size_t nlen)
+{
+    const unsigned char *h=haystack,*n=needle;
+    if(!nlen)return (void *)h;
+    if(nlen>hlen)return NULL;
+    for(size_t i=0;i<=hlen-nlen;i++)
+        if(h[i]==n[0] && byte_equal(h+i,n,nlen))return (void *)(h+i);
+    return NULL;
+}
+
+char *strerror_l(int error,locale_t locale)
+{
+    if(!kilons_locale_is_valid(locale)){errno=EINVAL;return NULL;}
+    /* The supported C and C.UTF-8 locales share the same message catalog. */
+    return strerror(error);
+}
+

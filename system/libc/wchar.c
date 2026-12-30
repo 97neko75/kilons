@@ -492,6 +492,17 @@ int iswctype_l(wint_t c,wctype_t t,locale_t l) {
     return wide_class(c,(int)t,kilons_locale_utf8_l(l));
 }
 
+wctype_t wctype_l(const char *name,locale_t locale) {
+    if(!kilons_locale_is_valid(locale)){errno=EINVAL;return 0;}
+    return wctype(name);
+}
+wint_t towctrans_l(wint_t c,wctrans_t transform,locale_t locale) {
+    if(!kilons_locale_is_valid(locale)){errno=EINVAL;return c;}
+    if(transform==1)return towlower_l(c,locale);
+    if(transform==2)return towupper_l(c,locale);
+    return c;
+}
+
 wctrans_t wctrans_l(const char *name,locale_t locale)
 {
     if(!kilons_locale_is_valid(locale)){errno=EINVAL;return 0;}
@@ -686,6 +697,21 @@ ctype name(const wchar_t *restrict s, wchar_t **restrict end, int base) \
     free(text); (void)bad; return value; \
 }
 
+
+#define WIDE_FLOAT(name, ctype, function) \
+ctype name(const wchar_t *restrict s,wchar_t **restrict end) \
+{ \
+    int bad; char *text=wide_ascii(s,end,&bad),*end8; ctype value; \
+    if(!text){if(end)*end=(wchar_t *)s;return (ctype)0;} \
+    for(size_t i=0;s[i];i++)if(iswspace(s[i]))text[i]=' '; \
+    value=function(text,&end8); \
+    if(end)*end=(wchar_t *)(s+(end8-text)); \
+    free(text); (void)bad; return value; \
+}
+WIDE_FLOAT(wcstod,double,strtod)
+WIDE_FLOAT(wcstof,float,strtof)
+WIDE_FLOAT(wcstold,long double,strtold)
+
 WIDE_STRT(wcstol, long, strtol)
 WIDE_STRT(wcstoul, unsigned long, strtoul)
 WIDE_STRT(wcstoll, long long, strtoll)
@@ -829,4 +855,99 @@ wint_t towctrans(wint_t c, wctrans_t transform)
     if (transform == 1) return towlower(c);
     if (transform == 2) return towupper(c);
     return c;
+}
+
+size_t wcslcpy(wchar_t *restrict dst,const wchar_t *restrict src,size_t size)
+{
+    size_t n=wcslen(src);
+    if(size) {
+        size_t copy=n<size-1?n:size-1;
+        for(size_t i=0;i<copy;i++)dst[i]=src[i];
+        dst[copy]=0;
+    }
+    return n;
+}
+
+size_t wcslcat(wchar_t *restrict dst,const wchar_t *restrict src,size_t size)
+{
+    size_t d=0;
+    while(d<size && dst[d])d++;
+    size_t s=wcslen(src);
+    if(d<size) {
+        size_t copy=s<size-d-1?s:size-d-1;
+        for(size_t i=0;i<copy;i++)dst[d+i]=src[i];
+        dst[d+copy]=0;
+    }
+    return d+s;
+}
+
+wchar_t *wcpcpy(wchar_t *restrict d,const wchar_t *restrict s) {
+    while((*d=*s)){++d;++s;}return d;
+}
+wchar_t *wcpncpy(wchar_t *restrict d,const wchar_t *restrict s,size_t n) {
+    size_t i=0;while(i<n && s[i]){d[i]=s[i];++i;}
+    wchar_t *end=d+i;while(i<n)d[i++]=0;
+    return end;
+}
+size_t wcsnlen(const wchar_t *s,size_t n) {
+    size_t i=0;while(i<n && s[i])++i;return i;
+}
+int wcsncasecmp_l(const wchar_t *a,const wchar_t *b,size_t n,locale_t l) {
+    if(!kilons_locale_is_valid(l)){errno=EINVAL;return 0;}
+    for(size_t i=0;i<n;i++) {
+        wint_t x=towlower_l(a[i],l),y=towlower_l(b[i],l);
+        if(x!=y)return x<y?-1:1;
+        if(!a[i] || !b[i])break;
+    }
+    return 0;
+}
+int wcscasecmp_l(const wchar_t *a,const wchar_t *b,locale_t l) {
+    return wcsncasecmp_l(a,b,(size_t)-1,l);
+}
+int wcsncasecmp(const wchar_t *a,const wchar_t *b,size_t n) {
+    for(size_t i=0;i<n;i++) {
+        wint_t x=towlower(a[i]),y=towlower(b[i]);
+        if(x!=y)return x<y?-1:1;
+        if(!a[i] || !b[i])break;
+    }
+    return 0;
+}
+int wcscasecmp(const wchar_t *a,const wchar_t *b) {return wcsncasecmp(a,b,(size_t)-1);}
+int wcscoll_l(const wchar_t *a,const wchar_t *b,locale_t l) {
+    if(!kilons_locale_is_valid(l)){errno=EINVAL;return 0;}
+    return wcscmp(a,b);
+}
+size_t wcsxfrm_l(wchar_t *restrict a,const wchar_t *restrict b,size_t n,locale_t l) {
+    if(!kilons_locale_is_valid(l)){errno=EINVAL;return 0;}
+    return wcsxfrm(a,b,n);
+}
+size_t mbsnrtowcs(wchar_t *restrict dst,const char **restrict src,size_t bytes,
+                  size_t n,mbstate_t *restrict ps) {
+    const char *s=*src;size_t count=0;mbstate_t tmp=ps?*ps:0;
+    mbstate_t *state=ps?ps:&tmp;
+    while(bytes && (!dst || count<n)) {
+        wchar_t wc;size_t k=mbrtowc(&wc,s,bytes,state);
+        if(k==(size_t)-1){if(dst)*src=s;return k;}
+        if(k==(size_t)-2){s+=bytes;if(dst)*src=s;return count;}
+        if(!k){if(dst){dst[count]=0;*src=NULL;}return count;}
+        if(dst)dst[count]=wc;
+        s+=k;bytes-=k;count++;
+    }
+    if(dst)*src=s;
+    return count;
+}
+size_t wcsnrtombs(char *restrict dst,const wchar_t **restrict src,size_t chars,
+                  size_t n,mbstate_t *restrict ps) {
+    const wchar_t *s=*src;size_t count=0;mbstate_t tmp=ps?*ps:0;
+    mbstate_t *state=ps?ps:&tmp;
+    while(chars) {
+        char bytes[MB_LEN_MAX];size_t k=wcrtomb(bytes,*s,state);
+        if(k==(size_t)-1){if(dst)*src=s;return k;}
+        if(dst && k>n-count)break;
+        if(dst)memcpy(dst+count,bytes,k);
+        if(!*s){if(dst)*src=NULL;return count;}
+        count+=k;s++;chars--;
+    }
+    if(dst)*src=s;
+    return count;
 }

@@ -1,4 +1,5 @@
 #include <kilons/user_signal.h>
+#include "../../include/ucontext_abi.h"
 static uint64_t bit(int sig) { return 1ULL<<sig; }
 static bool valid_restorer(const struct vm_space *vm,uint64_t address) {
     /* libc's private restorer is deliberately a seven-byte ABI sequence:
@@ -26,10 +27,42 @@ bool signal_ignored(const struct user_signals *s,int sig) {
     uint64_t handler=s->actions[sig].handler;
     return handler==1 || (!handler && (sig==SIGCONT || sig==SIGCHLD || sig==SIGURG || sig==SIGWINCH));
 }
+void signal_discard(struct user_signals *s,int sig) {
+    s->pending&=~bit(sig);
+    unsigned out=0;
+    for(unsigned i=0;i<s->queued;i++)if(s->events[i].si_signo!=sig)s->events[out++]=s->events[i];
+    s->queued=out;
+}
+int signal_queue_info(struct user_signals *s,int sig,const struct kilons_siginfo *info,bool queued) {
+    if(!signal_valid(sig))return -22;
+    if(signal_stop(sig))signal_discard(s,SIGCONT);
+    if(sig==SIGCONT) {
+        signal_discard(s,SIGSTOP);signal_discard(s,SIGTSTP);
+        signal_discard(s,SIGTTIN);signal_discard(s,SIGTTOU);
+    }
+    if(sig==SIGSTOP || signal_ignored(s,sig))return 0;
+    if(!queued && (s->pending&bit(sig)))return 0;
+    if(s->queued==32)return -11;
+    struct kilons_siginfo value={.si_signo=sig,.si_code=KILONS_SI_USER};
+    if(info)value=*info;
+    value.si_signo=sig;
+    s->events[s->queued++]=value;s->pending|=bit(sig);return 0;
+}
 void signal_queue(struct user_signals *s,int sig) {
-    if(signal_stop(sig))s->pending&=~bit(SIGCONT);
-    if(sig==SIGCONT)s->pending&=~(bit(SIGSTOP)|bit(SIGTSTP)|bit(SIGTTIN)|bit(SIGTTOU));
-    if(sig!=SIGSTOP && !signal_ignored(s,sig))s->pending|=bit(sig);
+    if(signal_queue_info(s,sig,0,false)==-11)s->pending|=bit(sig);
+}
+bool signal_take(struct user_signals *s,int sig,struct kilons_siginfo *info) {
+    if(!(s->pending&bit(sig)))return false;
+    struct kilons_siginfo value={.si_signo=sig,.si_code=KILONS_SI_USER};
+    for(unsigned i=0;i<s->queued;i++)if(s->events[i].si_signo==sig) {
+        value=s->events[i];
+        for(unsigned j=i+1;j<s->queued;j++)s->events[j-1]=s->events[j];
+        s->queued--;break;
+    }
+    s->pending&=~bit(sig);
+    for(unsigned i=0;i<s->queued;i++)if(s->events[i].si_signo==sig)s->pending|=bit(sig);
+    if(info)*info=value;
+    return true;
 }
 int signal_ready(const struct user_signals *s) {
     uint64_t ready=s->pending & ~s->mask;
@@ -43,7 +76,7 @@ void signal_after_exec(struct user_signals *s) {
     for(int sig=1;sig<32;sig++) {
         if(s->actions[sig].handler!=1)s->actions[sig]=(struct user_action){0};
         s->restorers[sig]=0;
-        if(signal_ignored(s,sig))s->pending&=~bit(sig);
+        if(signal_ignored(s,sig))signal_discard(s,sig);
     }
 }
 long signal_action(struct user_signals *s,const struct vm_space *vm,const struct user_context *r) {
@@ -52,7 +85,7 @@ long signal_action(struct user_signals *s,const struct vm_space *vm,const struct
     struct user_action action;
     if(r->rsi) {
         if(!vm_space_copyin(vm,&action,r->rsi,sizeof action))return -14;
-        if(action.flags & ~(SA_RESTART|SA_NODEFER|SA_RESETHAND|SA_NOCLDSTOP|SA_NOCLDWAIT) ||
+        if(action.flags & ~(SA_RESTART|SA_NODEFER|SA_RESETHAND|SA_NOCLDSTOP|SA_NOCLDWAIT|KILONS_SA_SIGINFO) ||
            action.reserved)return -22;
         if(action.handler>1 && (!vm_space_check_execute(vm,action.handler,1) ||
                                 !vm_space_check_execute(vm,r->r10,KILONS_SIGNAL_RESTORER_BYTES) ||
@@ -64,7 +97,7 @@ long signal_action(struct user_signals *s,const struct vm_space *vm,const struct
     if(r->rsi) {
         s->actions[sig]=action;
         s->restorers[sig]=r->r10;
-        if(signal_ignored(s,sig))s->pending&=~bit(sig);
+        if(signal_ignored(s,sig))signal_discard(s,sig);
     }
     return 0;
 }
@@ -99,7 +132,24 @@ void signal_cancel_suspend(struct user_signals *s) {
 bool signal_enter(struct user_signals *s,const struct vm_space *vm,struct user_context *r,int sig) {
     if(!s||!vm||!r||!signal_valid(sig)||r->rsp<136U)return false;
     struct user_action action=s->actions[sig];
-    uint64_t sp=((r->rsp-128)&~15ULL)-8;
+    _Static_assert(sizeof(struct kilons_mcontext)==sizeof(struct user_context),"signal register layout");
+    if((action.flags&KILONS_SA_SIGINFO) &&
+       r->rsp<128U+sizeof(struct kilons_siginfo)+sizeof(kilons_ucontext_t)+38U)
+        return false;
+    uint64_t info_sp=((r->rsp-128-sizeof(struct kilons_siginfo))&~15ULL);
+    uint64_t sp=(action.flags&KILONS_SA_SIGINFO)?info_sp-8:((r->rsp-128)&~15ULL)-8;
+    uint64_t context_sp=0;
+    if(action.flags&KILONS_SA_SIGINFO) {
+        context_sp=(info_sp-sizeof(kilons_ucontext_t))&~15ULL;
+        sp=context_sp-8;
+        kilons_ucontext_t context={0};
+        context.uc_stack.ss_flags=2; /* No alternate signal stack installed. */
+        context.uc_sigmask=s->suspended?s->suspend_mask:s->mask;
+        for(unsigned i=0;i<sizeof *r;i++)
+            ((uint8_t *)&context.uc_mcontext)[i]=((const uint8_t *)r)[i];
+        if(!vm_space_copyout(vm,info_sp,&s->delivery,sizeof s->delivery) ||
+           !vm_space_copyout(vm,context_sp,&context,sizeof context))return false;
+    }
     if(s->depth==32 || (action.handler>1 &&
         !valid_restorer(vm,s->restorers[sig])) ||
         !vm_space_copyout(vm,sp,&s->restorers[sig],sizeof(uint64_t)))return false;
@@ -107,6 +157,7 @@ bool signal_enter(struct user_signals *s,const struct vm_space *vm,struct user_c
     frame->context=*r;
     frame->mask=s->suspended?s->suspend_mask:s->mask;
     frame->restorer=s->restorers[sig];
+    frame->context_sp=context_sp;
     s->suspended=false;
     s->mask|=action.mask;
     if(!(action.flags&SA_NODEFER))s->mask|=bit(sig);
@@ -114,10 +165,11 @@ bool signal_enter(struct user_signals *s,const struct vm_space *vm,struct user_c
     r->rsp=sp;
     r->rip=action.handler;
     r->rdi=(unsigned)sig;
+    if(action.flags&KILONS_SA_SIGINFO){r->rsi=info_sp;r->rdx=context_sp;}
     r->flags&=~(1UL<<10);
     return true;
 }
-bool signal_return(struct user_signals *s,struct user_context *r) {
+bool signal_return(struct user_signals *s,const struct vm_space *vm,struct user_context *r) {
     if(!s->depth || !r)return false;
     struct saved_handler *frame=&s->frames[s->depth-1];
     /* Only the fixed libc restorer sequence (mov eax,15; int 0x80) may
@@ -125,8 +177,23 @@ bool signal_return(struct user_signals *s,struct user_context *r) {
      * the private return syscall and manufacture arbitrary register state. */
     if(!frame->restorer || frame->restorer>UINT64_MAX-KILONS_SIGNAL_RESTORER_BYTES ||
        r->rip!=frame->restorer+KILONS_SIGNAL_RESTORER_BYTES)return false;
+    struct user_context restored=frame->context;
+    uint64_t mask=frame->mask;
+    if(frame->context_sp) {
+        kilons_ucontext_t user;
+        if(!vm || !vm_space_copyin(vm,&user,frame->context_sp,sizeof user))return false;
+        for(unsigned i=0;i<sizeof restored;i++)
+            ((uint8_t *)&restored)[i]=((const uint8_t *)&user.uc_mcontext)[i];
+        /* Never return with kernel selectors, IOPL, NT or VM enabled. */
+        if(restored.cs!=0x2b || restored.ss!=0x33 || !restored.rsp ||
+           !vm_space_check_execute(vm,restored.rip,1) ||
+           !vm_space_check(vm,restored.rsp-1,1,true))return false;
+        const uint64_t user_flags=0x0000000000240dd5ULL;
+        restored.flags=(restored.flags & user_flags)|0x202;
+        mask=blockable(user.uc_sigmask);
+    }
     s->depth--;
-    *r=frame->context;
-    s->mask=frame->mask;
+    *r=restored;
+    s->mask=mask;
     return true;
 }

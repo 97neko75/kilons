@@ -1,9 +1,11 @@
 #include <kilons/vm.h>
 #include <kilons/memory.h>
+#include <kilons/irq_guard.h>
 #include <stddef.h>
 /* CR3 still points at bootstrap tables; first GiB is identity-mapped with 2 MiB pages.
  * Replace the test slot and the multi-page kernel-heap range with leaf PTs.
- * No general-purpose address-space or SMP support yet. */
+ * User spaces share the supervisor mappings. Runtime page-table changes
+ * currently execute on the bootstrap CPU. */
 #define P 1ULL
 #define W 2ULL
 #define HUGE (1ULL << 7)
@@ -15,6 +17,16 @@
 #define VM_HEAP_PT_COUNT ((VM_HEAP_PAGES+511U)/512U)
 static uint64_t *test_pt, *heap_pt[VM_HEAP_PT_COUNT];
 static uint64_t test_pt_phys, heap_pt_phys[VM_HEAP_PT_COUNT];
+/* A fixed supervisor window. Its page tables are installed before any
+ * process CR3 is created, so later BAR mappings are visible in every space. */
+#define IO_BASE 0x30800000ULL
+#define IO_PT_COUNT 8U
+#define IO_PAGES (IO_PT_COUNT*512U)
+#define IO_RECORDS 64U
+#define IO_UNCACHED ((1ULL<<3)|(1ULL<<4)) /* PWT + PCD, default PAT UC */
+static uint64_t *io_pt[IO_PT_COUNT],io_pt_phys[IO_PT_COUNT];
+static uint8_t io_used[IO_PAGES];
+static struct {uint64_t phys;size_t length;unsigned first,pages;bool used;} io_maps[IO_RECORDS];
 static bool ready;
 #ifdef KILONS_HOST_TEST
 /* Test-only CR3 and TLB stand-ins. Hosted page-table operations still use
@@ -95,7 +107,10 @@ bool vm_init(void) {
     uint64_t *pd=directory();
     if (!pd || ready) return false;
     unsigned a=(unsigned)(VM_TEST_BASE >> 21), b=(unsigned)(VM_HEAP_BASE >> 21);
-    if ((pd[a] & (P|HUGE)) != (P|HUGE) || b+VM_HEAP_PT_COUNT>512U) return false;
+    unsigned io=(unsigned)(IO_BASE>>21);
+    if ((pd[a] & (P|HUGE)) != (P|HUGE) || b+VM_HEAP_PT_COUNT>512U ||
+        io+IO_PT_COUNT>512U) return false;
+    for(unsigned i=0;i<IO_PT_COUNT;i++)if((pd[io+i]&(P|HUGE))!=(P|HUGE))return false;
     for(unsigned i=0;i<VM_HEAP_PT_COUNT;i++)
         if((pd[b+i]&(P|HUGE))!=(P|HUGE))return false;
     test_pt_phys=page_alloc();
@@ -103,7 +118,7 @@ bool vm_init(void) {
     test_pt=pt_phys(test_pt_phys);
     if(!test_pt){(void)page_free(test_pt_phys);test_pt_phys=0;return false;}
     zero_pt(test_pt);
-    unsigned made=0;
+    unsigned made=0,io_made=0;
     for(;made<VM_HEAP_PT_COUNT;made++) {
         heap_pt_phys[made]=page_alloc();
         if(!heap_pt_phys[made])goto rollback;
@@ -111,14 +126,24 @@ bool vm_init(void) {
         if(!heap_pt[made]){(void)page_free(heap_pt_phys[made]);goto rollback;}
         zero_pt(heap_pt[made]);
     }
+    for(;io_made<IO_PT_COUNT;io_made++) {
+        io_pt_phys[io_made]=page_alloc();
+        if(!io_pt_phys[io_made])goto rollback;
+        io_pt[io_made]=pt_phys(io_pt_phys[io_made]);
+        if(!io_pt[io_made]){(void)page_free(io_pt_phys[io_made]);goto rollback;}
+        zero_pt(io_pt[io_made]);
+    }
     /* These virtual ranges are now unmapped. They must not be used as physical aliases. */
     pd[a]=test_pt_phys|P|W;
     for(unsigned i=0;i<VM_HEAP_PT_COUNT;i++)pd[b+i]=heap_pt_phys[i]|P|W;
+    for(unsigned i=0;i<IO_PT_COUNT;i++)pd[io+i]=io_pt_phys[i]|P|W;
     for (uint64_t va=VM_TEST_BASE;va<VM_TEST_BASE+0x200000;va+=4096) flush(va);
     for (uint64_t va=VM_HEAP_BASE;va<VM_HEAP_BASE+VM_HEAP_SIZE;va+=4096) flush(va);
+    for(uint64_t va=IO_BASE;va<IO_BASE+(uint64_t)IO_PAGES*PAGE_SIZE;va+=PAGE_SIZE)flush(va);
     ready=true;
     return true;
 rollback:
+    while(io_made)(void)page_free(io_pt_phys[--io_made]);
     while(made)(void)page_free(heap_pt_phys[--made]);
     (void)page_free(test_pt_phys);
     test_pt=NULL;test_pt_phys=0;
@@ -152,7 +177,69 @@ bool vm_unmap(uint64_t va) {
     if(!e || !(*e&P) || !page_release_mapping(*e&ADDR))return false;
     *e=0;flush(va);return true;
 }
-uint64_t vm_translate(uint64_t va) { uint64_t *e=entry(va&~4095ULL); return e&&(*e&P) ? (*e&ADDR)|(va&4095) : 0; }
+uint64_t vm_translate(uint64_t va) {
+    uint64_t *e=entry(va&~4095ULL);
+    if(!e && ready && va>=IO_BASE && va<IO_BASE+(uint64_t)IO_PAGES*PAGE_SIZE) {
+        uint64_t index=(va-IO_BASE)/PAGE_SIZE;
+        e=&io_pt[index/512U][index%512U];
+    }
+    return e&&(*e&P) ? (*e&ADDR)|(va&4095) : 0;
+}
+
+void *vm_ioremap(uint64_t physical,size_t length) {
+    /* The bootstrap identity window is write-back. Mapping it again as UC
+     * would create conflicting cache types. Reject that range. */
+    if(!ready || physical<(1ULL<<30) || !length || physical>ADDR+4095ULL ||
+       length-1>ADDR+4095ULL-physical)return NULL;
+    uint64_t base=physical&~4095ULL, offset=physical&4095ULL;
+    uint64_t pages64=(offset+length+4095ULL)/PAGE_SIZE;
+    if(!pages64 || pages64>IO_PAGES)return NULL;
+    unsigned pages=(unsigned)pages64,record=IO_RECORDS,first=0,run=0;
+    uint64_t flags=kilons_irq_save();
+    /* Do not create overlapping aliases with independently managed lifetimes. */
+    for(unsigned i=0;i<IO_RECORDS;i++) {
+        if(!io_maps[i].used){if(record==IO_RECORDS)record=i;continue;}
+        uint64_t end=base+(uint64_t)pages*PAGE_SIZE;
+        uint64_t other_base=io_maps[i].phys&~4095ULL;
+        uint64_t other_end=other_base+(uint64_t)io_maps[i].pages*PAGE_SIZE;
+        if(base<other_end && other_base<end){kilons_irq_restore(flags);return NULL;}
+    }
+    if(record==IO_RECORDS){kilons_irq_restore(flags);return NULL;}
+    for(unsigned i=0;i<IO_PAGES;i++) {
+        if(io_used[i])run=0;
+        else if(++run==pages){first=i+1-pages;break;}
+    }
+    if(run!=pages){kilons_irq_restore(flags);return NULL;}
+    for(unsigned i=0;i<pages;i++) {
+        unsigned slot=first+i;
+        io_used[slot]=1;
+        io_pt[slot/512U][slot%512U]=(base+(uint64_t)i*PAGE_SIZE)|P|W|IO_UNCACHED;
+        flush(IO_BASE+(uint64_t)slot*PAGE_SIZE);
+    }
+    io_maps[record].phys=physical;io_maps[record].length=length;
+    io_maps[record].first=first;io_maps[record].pages=pages;io_maps[record].used=true;
+    kilons_irq_restore(flags);
+    return (void *)(uintptr_t)(IO_BASE+(uint64_t)first*PAGE_SIZE+offset);
+}
+bool vm_iounmap(void *address,size_t length) {
+    uint64_t va=(uint64_t)(uintptr_t)address,flags=kilons_irq_save();
+    for(unsigned i=0;i<IO_RECORDS;i++)if(io_maps[i].used) {
+        uint64_t expected=IO_BASE+(uint64_t)io_maps[i].first*PAGE_SIZE+
+                          (io_maps[i].phys&4095ULL);
+        if(va!=expected || length!=io_maps[i].length)continue;
+        for(unsigned n=0;n<io_maps[i].pages;n++) {
+            unsigned slot=io_maps[i].first+n;
+            io_pt[slot/512U][slot%512U]=0;
+            io_used[slot]=0;
+            flush(IO_BASE+(uint64_t)slot*PAGE_SIZE);
+        }
+        io_maps[i].used=false;
+        kilons_irq_restore(flags);
+        return true;
+    }
+    kilons_irq_restore(flags);
+    return false;
+}
 
 /* A process has private PML4/PDPT/PD/PT pages. Kernel identity mappings
  * remain supervisor-only; only the dedicated user PDE has U/S set. The
@@ -264,6 +351,18 @@ static bool share_valid(unsigned id,uint64_t pa) {
     return id && id<=SHARED_SLOTS && shared_frames[id].refs && shared_frames[id].pa==pa;
 }
 static bool last_reference(unsigned id,uint64_t pa);
+bool vm_space_futex_pin(const struct vm_space *s,uint64_t address,unsigned *id,uint64_t *pa) {
+    const uint64_t base=USER_BASE+ANON_FIRST*4096ULL;
+    if(!id || !pa || (address&3U) || address<base ||
+       address>=base+ANON_COUNT*4096ULL || !vm_space_check(s,address,4,false))return false;
+    unsigned page=(unsigned)((address-base)/4096ULL);
+    unsigned slot=s->shared[page];
+    uint64_t frame=s->owned[ANON_FIRST+page];
+    if(!share_valid(slot,frame) || shared_frames[slot].refs==UINT32_MAX)return false;
+    shared_frames[slot].refs++;
+    *id=slot;*pa=frame;
+    return true;
+}
 unsigned vm_shared_cache_create(uint64_t pa) {
     if(!pa || !page_is_allocated(pa) || !page_is_mapped(pa))return 0;
     return share_create(pa);
@@ -413,11 +512,15 @@ static bool vm_space_chain_ok(const struct vm_space *s) {
 /* Hash set used only during the interrupt-serialized address-space audit. */
 #define AUDIT_SLOTS 65536U
 static uint64_t audit_frames[AUDIT_SLOTS];
-static bool audit_frame_insert(uint64_t pa) {
+static uint16_t audit_shared_ids[AUDIT_SLOTS];
+static bool audit_frame_insert(uint64_t pa,unsigned shared_id) {
     unsigned slot=(unsigned)(((pa>>12)*UINT64_C(11400714819323198485))>>(64-16));
     for(unsigned n=0;n<AUDIT_SLOTS;n++,slot=(slot+1U)&(AUDIT_SLOTS-1U)) {
-        if(audit_frames[slot]==pa)return false;
-        if(!audit_frames[slot]){audit_frames[slot]=pa;return true;}
+        if(audit_frames[slot]==pa)
+            return shared_id && audit_shared_ids[slot]==shared_id;
+        if(!audit_frames[slot]){
+            audit_frames[slot]=pa;audit_shared_ids[slot]=(uint16_t)shared_id;return true;
+        }
     }
     return false;
 }
@@ -452,7 +555,11 @@ static bool vm_space_validate_inner(const struct vm_space *s) {
         if(s->cow[i] && ((e&W) || !share_valid(s->cow[i],e&ADDR) ||
            (cow_writable(s,i) && (!(e&U) || !(e&VM_NX)))))return false;
         if(!s->cow[i] && cow_writable(s,i))return false;
-        if(!audit_frame_insert(e&ADDR))return false;
+        unsigned shared_id=anonymous?s->shared[i-ANON_FIRST]:0;
+        /* Two MAP_SHARED views may alias the same frame in one process.
+         * Only the same live shared-cache identity may authorize an alias. */
+        if(shared_id && (s->cow[i] || !share_valid(shared_id,e&ADDR)))return false;
+        if(!audit_frame_insert(e&ADDR,shared_id))return false;
     }
     for(unsigned j=0;j<ANON_COUNT;j++) {
         uint64_t entry=LEAF(s,ANON_FIRST+j);
@@ -715,7 +822,7 @@ bool vm_space_mapping_read(const struct vm_space *space,uint64_t addr,void *dst,
     if(!space || (!dst && length) || addr>UINT64_MAX-length)return false;
     if(!length)return true;
     uint64_t end=addr+length;
-    if(addr<base || end>limit || !vm_space_validate(space))return false;
+    if(addr<base || end>limit || !vm_space_chain_ok(space))return false;
     unsigned first=(unsigned)((addr-base)/4096ULL);
     unsigned last=(unsigned)((end-1-base)/4096ULL);
     unsigned pages=last-first+1;
@@ -727,7 +834,10 @@ bool vm_space_mapping_read(const struct vm_space *space,uint64_t addr,void *dst,
         unsigned page=(unsigned)((current-base)/4096ULL);
         unsigned index=ANON_FIRST+page;
         uint64_t pa=space->owned[index];
-        if(!pa || !(LEAF(space,index)&P) || (LEAF(space,index)&ADDR)!=(pa&ADDR))return false;
+        uint64_t leaf=LEAF(space,index);
+        unsigned id=space->shared[page];
+        if(!pa || !(leaf&P) || (leaf&ADDR)!=(pa&ADDR) || !page_is_mapped(pa) ||
+           (id && !share_valid(id,pa)))return false;
         size_t offset=(size_t)(current&4095ULL),count=4096-offset;
         if(count>length-done)count=length-done;
         const unsigned char *src=(const unsigned char *)phys_ptr((pa&ADDR)+offset);

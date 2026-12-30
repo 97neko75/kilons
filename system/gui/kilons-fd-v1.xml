@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kilons_fd_v1">
+  <interface name="kilons_fd_manager_v1" version="1">
+    <description summary="kilons shared-file transport">
+      On kilons, bind this interface before importing a shared file or asking
+      for a keyboard. Import a path created with mkstemp using the
+      /tmp/kilons-wl-XXXXXX template, then send the normal Wayland request
+      containing the fd with the fd omitted from the wire. Keep the file
+      until a display sync has completed. The file must be owned by the
+      compositor's user. An export event precedes a keyboard keymap event.
+      Open the exported path as a read-only fd and use it as the keymap fd.
+      The exported path remains valid until the keyboard is released.
+    </description>
+    <request name="import_file">
+      <arg name="path" type="string"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <event name="export_file">
+      <arg name="path" type="string"/>
+    </event>
+  </interface>
+</protocol>

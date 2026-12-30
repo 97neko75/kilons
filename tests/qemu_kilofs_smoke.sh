@@ -14,7 +14,7 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 124 ];then cat "$log";exit 1;fi
 for marker in \
     'ISO rootfs module mounted read-only at /mnt/disk' \
     'started /sbin/init' \
-    'pks$ ';do
+    '@kilons';do
     if ! grep -Fq "$marker" "$log";then cat "$log";exit 1;fi
 done
 if grep -Eq 'CPU exception|selftest FAIL|regression FAIL' "$log";then cat "$log";exit 1;fi

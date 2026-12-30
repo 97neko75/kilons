@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-int errno;
+_Thread_local int errno;
 int main(void)
 {
     char *end;

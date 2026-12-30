@@ -43,20 +43,23 @@ int main(int argc,char **argv){
     image.data[0]^=0x01U;
     assert(mount_image(&image)<0&&vfs_errno()==K_EINVAL);
     image.data[0]^=0x01U;
-    /* The recovery image holds exactly two distinct ELF executables. */
-    unsigned tested=0;
+    /* Only init and sh are mandatory for boot; other recovery tools may be damaged. */
+    unsigned tested=0,required=0;
     for(size_t off=KFS_DATA_START*KFS_BLOCK;off+64<=image.bytes;off+=KFS_BLOCK){
         if(memcmp(image.data+off,"\177ELF",4))continue;
         image.data[off+18]^=1;
         assert(mount_image(&image)==0);
-        assert(vfs_use_boot_root()<0 && vfs_errno()==K_EINVAL);
-        assert(vfs_access("/sbin/init",1)<0);
+        if(vfs_use_boot_root()<0) {
+            assert(vfs_errno()==K_EINVAL);
+            assert(vfs_access("/sbin/init",1)<0);
+            required++;
+        }
         image.data[off+18]^=1;
         assert(mount_image(&image)==0); /* discard cached sectors */
         assert(vfs_use_boot_root()==0);
         tested++;
     }
-    assert(tested==2);
+    assert(tested>=5 && required==2);
     assert(vfs_access("/sbin/init",1)==0);
 
     free(image.data);

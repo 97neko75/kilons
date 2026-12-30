@@ -4,12 +4,30 @@
 #include "../../../include/dirent.h"
 #include <kilons/ramfs.h>
 #include <kilons/block.h>
+#include "../../../include/install_marker.h"
 #include <kilons/iso9660.h>
 #include <kilons/kerrno.h>
 #include <kilons/fat32_vfs.h>
 #include <kilons/kilofs.h>
 #include <kilons/kilofs_block.h>
 #include <kilons/irq_guard.h>
+#include <kilons/ac97.h>
+#include <kilons/virgl.h>
+#include "../../../include/sys/soundcard.h"
+#pragma weak virtio_gpu_session_open
+#pragma weak virtio_gpu_session_close
+#pragma weak virtio_gpu_control
+#pragma weak ac97_available
+#pragma weak ac97_claim
+#pragma weak ac97_release
+#pragma weak ac97_write
+#pragma weak ac97_writable
+#pragma weak ac97_control
+#pragma weak ac97_capture_claim
+#pragma weak ac97_capture_release
+#pragma weak ac97_capture_ready
+#pragma weak ac97_capture_read
+#pragma weak ac97_capture_control
 #include <stdint.h>
 /* Small mount-based kernel VFS. Mount selection and descriptors belong here;
  * backing filesystems implement the operations and know no absolute paths. */
@@ -73,6 +91,9 @@ static const struct fs_ops fat_ops={
 };
 static char fat_mount_path[256];
 static char kilofs_mount_path[256];
+/* Track the backing devices independently of the mount paths so an installer
+ * cannot overwrite a mounted partition or its parent disk. */
+static int fat_mount_disk=-1,kilofs_mount_disk=-1;
 static struct kilofs diskfs;
 static int persistent_boot_allowed;
 static struct kfs_block_context diskctx;
@@ -132,39 +153,80 @@ __attribute__((weak)) bool input_open(void){return false;}
 __attribute__((weak)) void input_close(void){}
 __attribute__((weak)) bool input_ready(void){return false;}
 __attribute__((weak)) int input_read(void *p,size_t n){(void)p;(void)n;return -K_ENXIO;}
-/* Static device nodes. Each open description owns its claim until the
+/* Device nodes. Each open description owns its claim until the
  * final close, including references inherited through fork and dup. */
 #define DEV_HANDLES 64
-static struct {unsigned kind,flags;size_t offset;} dev_handles[DEV_HANDLES];
+static struct {unsigned kind,flags;size_t offset;bool claimed;} dev_handles[DEV_HANDLES];
+static int install_handle=-1;
+/* A disk under installation must not be mounted while the write claim is
+ * active, including through a partition device. Called under VFS_GUARD. */
+static int install_conflicts_with_mount(int block_id) {
+    if(install_handle<0 || install_handle>=DEV_HANDLES ||
+       !dev_handles[install_handle].claimed)return 0;
+    int disk=(int)dev_handles[install_handle].kind-7;
+    struct block_identity id;
+    return block_id==disk || (block_identity(block_id,&id) && id.parent==(uint32_t)disk);
+}
+static uint32_t cred_uid,cred_gid;
 static int dev_kind(const char *p) {
-    const char *names[]={"","fb0","input","input/event0"};
+    const char *names[]={"","fb0","input","input/event0","dsp","mixer","gpu0"};
     if(!p)return -1;
     if(*p=='/')p++;
-    for(unsigned i=0;i<4;i++) {
+    for(unsigned i=0;i<7;i++) {
         unsigned j=0;while(p[j] && names[i][j] && p[j]==names[i][j])j++;
         if(!p[j] && !names[i][j])return (int)i;
     }
+    if(p[0]=='d' && p[1]=='i' && p[2]=='s' && p[3]=='k' && p[4]) {
+        unsigned id=0,j=4;
+        if(p[j]=='0' && p[j+1])return -1;
+        for(;p[j];j++) {
+            if(p[j]<'0' || p[j]>'9' || id>=64)return -1;
+            id=id*10+(unsigned)(p[j]-'0');
+        }
+        if(id<block_count())return 7+(int)id;
+    }
     return -1;
 }
-static int dev_stat(const char *p,struct ramfs_info *out) {
-    int k=dev_kind(p);if(k<0 || !out)return -K_ENOENT;
+static int dev_stat_kind(int k,struct ramfs_info *out) {
+    if(k<0 || !out)return -K_ENOENT;
     *out=(struct ramfs_info){0};
     out->is_dir=(k==0 || k==2);out->mode=out->is_dir?0555U:(0020000U|0660U);
     /* Raw input and framebuffer access belong to the local session.
      * Keep other users out of these exclusive devices. */
     if(!out->is_dir){out->uid=KILONS_SESSION_UID;out->gid=KILONS_SESSION_GID;}
     out->ino=(unsigned)k+1;out->links=1;out->size=k==1?framebuffer_size():0;
+    if(k>=7) {
+        uint64_t sectors;bool writable;
+        if(!block_info(k-7,&sectors,&writable) || sectors>SIZE_MAX/512)return -K_EIO;
+        struct block_identity id;
+        bool install=block_identity(k-7,&id) && (id.flags&BLOCK_ID_INSTALLABLE);
+        out->mode=0060000U|(install?0600U:0440U);out->uid=0;out->gid=0;
+        out->size=(size_t)sectors*512;out->blocks=sectors>UINT32_MAX?UINT32_MAX:(unsigned)sectors;
+    }
     return 0;
+}
+static int dev_stat(const char *p,struct ramfs_info *out) {
+    return dev_stat_kind(dev_kind(p),out);
 }
 static int dev_open(const char *p,unsigned flags,int create,unsigned mode) {
     (void)create;(void)mode;
-    int k=dev_kind(p);if(k!=1 && k!=3)return -K_ENOENT;
+    int k=dev_kind(p);if(k!=1 && k!=3 && k!=4 && k!=5 && k!=6 && k<7)return -K_ENOENT;
+    if(k>=7 && (flags&VFS_WRITE)) {
+        struct block_identity id;
+        if(cred_uid || !block_identity(k-7,&id) || !(id.flags&BLOCK_ID_INSTALLABLE))return -K_EROFS;
+    }
+    if(k==6 && (!virtio_gpu_session_open || !(flags&VFS_WRITE)))return -K_ENXIO;
+    if((k==4 || k==5) && (!ac97_available || !ac97_available()))return -K_ENXIO;
+    if(k==4 && (!!(flags&VFS_READ)==!!(flags&VFS_WRITE)))return -K_EACCES;
     if(k==1 && !framebuffer_available())return -K_ENXIO;
     if(k==3 && (flags&VFS_WRITE))return -K_EACCES;
     for(unsigned i=0;i<DEV_HANDLES;i++)if(!dev_handles[i].kind) {
+        if(k==6) {int rc=virtio_gpu_session_open();if(rc<0)return rc;}
         if(k==1 && (flags&VFS_WRITE) && !framebuffer_claim())return -K_EBUSY;
         if(k==3 && !input_open())return -K_EBUSY;
-        dev_handles[i].kind=(unsigned)k;dev_handles[i].flags=flags;dev_handles[i].offset=0;
+        if(k==4 && (flags&VFS_READ) && (!ac97_capture_claim || !ac97_capture_claim()))return -K_EBUSY;
+        if(k==4 && (flags&VFS_WRITE) && (!ac97_claim || !ac97_claim()))return -K_EBUSY;
+        dev_handles[i].kind=(unsigned)k;dev_handles[i].flags=flags;dev_handles[i].offset=0;dev_handles[i].claimed=false;
         return (int)i;
     }
     return -K_ENFILE;
@@ -174,34 +236,90 @@ static int dev_close(int fd) {
     if(!dev_valid(fd))return -K_EBADF;
     if(dev_handles[fd].kind==1 && (dev_handles[fd].flags&VFS_WRITE))framebuffer_release();
     if(dev_handles[fd].kind==3)input_close();
-    dev_handles[fd].kind=0;return 0;
+    if(dev_handles[fd].kind==6 && virtio_gpu_session_close)virtio_gpu_session_close();
+    if(dev_handles[fd].kind==4 && (dev_handles[fd].flags&VFS_READ) && ac97_capture_release)ac97_capture_release();
+    if(dev_handles[fd].kind==4 && (dev_handles[fd].flags&VFS_WRITE) && ac97_release)ac97_release();
+    if(dev_handles[fd].claimed)install_handle=-1;
+    dev_handles[fd].kind=0;dev_handles[fd].claimed=false;return 0;
 }
 static int dev_read(int fd,void *p,size_t n) {
     if(!dev_valid(fd))return -K_EBADF;
+    if(dev_handles[fd].kind>=7) {
+        if(!(dev_handles[fd].flags&VFS_READ))return -K_EBADF;
+        int disk=(int)dev_handles[fd].kind-7;
+        uint64_t sectors;bool writable;
+        if(!block_info(disk,&sectors,&writable) || sectors>SIZE_MAX/512)return -K_EIO;
+        size_t total=(size_t)sectors*512,off=dev_handles[fd].offset,done=0;
+        uint8_t sector[512],*dst=p;
+        if(off>=total)return 0;
+        if(n>total-off)n=total-off;
+        if(n>0x7fffffffU)n=0x7fffffffU;
+        while(done<n) {
+            if(!block_read(disk,(off+done)/512,sector))break;
+            size_t start=(off+done)%512,take=512-start;
+            if(take>n-done)take=n-done;
+            for(size_t j=0;j<take;j++)dst[done+j]=sector[start+j];
+            done+=take;
+        }
+        dev_handles[fd].offset+=done;
+        return done?(int)done:n?-K_EIO:0;
+    }
+    if(dev_handles[fd].kind==4)
+        return (dev_handles[fd].flags&VFS_READ) && ac97_capture_read?ac97_capture_read(p,n):-K_EBADF;
+    if(dev_handles[fd].kind==5 || dev_handles[fd].kind==6)return -K_EBADF;
     int rc=dev_handles[fd].kind==1?framebuffer_read(dev_handles[fd].offset,p,n):input_read(p,n);
     if(rc>0 && dev_handles[fd].kind==1)dev_handles[fd].offset+=(size_t)rc;
     return rc;
 }
 static int dev_write(int fd,const void *p,size_t n) {
-    if(!dev_valid(fd) || dev_handles[fd].kind!=1)return -K_EBADF;
+    if(!dev_valid(fd))return -K_EBADF;
+    if(dev_handles[fd].kind==4)
+        return (dev_handles[fd].flags&VFS_WRITE) && ac97_write?ac97_write(p,n):-K_EBADF;
+    if(dev_handles[fd].kind>=7) {
+        if(!dev_handles[fd].claimed || !(dev_handles[fd].flags&VFS_WRITE))return -K_EACCES;
+        if((dev_handles[fd].offset%512) || (n%512) || n>0x7fffffffU)return -K_EINVAL;
+        int disk=(int)dev_handles[fd].kind-7;
+        uint64_t sectors;bool writable;
+        size_t off=dev_handles[fd].offset,done=0;
+        if(!block_info(disk,&sectors,&writable) || !writable || off/512>sectors ||
+           n/512>sectors-off/512)return -K_EINVAL;
+        const uint8_t *src=p;
+        while(done<n && block_write(disk,(off+done)/512,src+done))done+=512;
+        dev_handles[fd].offset+=done;
+        return done?(int)done:n?-K_EIO:0;
+    }
+    if(dev_handles[fd].kind!=1)return -K_EBADF;
     int rc=framebuffer_write(dev_handles[fd].offset,p,n);
     if(rc>0)dev_handles[fd].offset+=(size_t)rc;
     return rc;
 }
 static int dev_seek(int fd,size_t offset) {
     if(!dev_valid(fd))return -K_EBADF;
+    if(dev_handles[fd].kind>=7) {
+        struct ramfs_info info;
+        if(dev_stat_kind((int)dev_handles[fd].kind,&info)<0 || offset>info.size)return -K_EINVAL;
+        dev_handles[fd].offset=offset;return 0;
+    }
     if(dev_handles[fd].kind!=1)return -K_ESPIPE;
     if(offset>framebuffer_size())return -K_EINVAL;
     dev_handles[fd].offset=offset;return 0;
 }
 static int dev_fstat(int fd,struct ramfs_info *out) {
     if(!dev_valid(fd))return -K_EBADF;
-    return dev_stat(dev_handles[fd].kind==1?"fb0":"input/event0",out);
+    return dev_stat_kind((int)dev_handles[fd].kind,out);
 }
 static int dev_readdir(const char *p,unsigned i,struct ramfs_dirent *out) {
     int k=dev_kind(p);const char *name=NULL;
-    if(k==0)name=i==0?"fb0":i==1?"input":NULL;
+    if(k==0)name=i==0?"fb0":i==1?"input":i==2?"dsp":i==3?"mixer":i==4?"gpu0":NULL;
     if(k==2)name=i==0?"event0":NULL;
+    if(k==0 && i>=5 && i-5<block_count()) {
+        unsigned id=i-5;char digits[12];unsigned n=0;
+        do {digits[n++]=(char)('0'+id%10);id/=10;}while(id);
+        const char prefix[]="disk";
+        for(unsigned j=0;j<4;j++)out->name[j]=prefix[j];
+        for(unsigned j=0;j<n;j++)out->name[4+j]=digits[n-1-j];
+        out->name[4+n]=0;out->is_dir=0;return 1;
+    }
     if(!name)return 0;
     unsigned n=0;while(name[n]){out->name[n]=name[n];n++;}out->name[n]=0;
     out->is_dir=k==0 && i==1;return 1;
@@ -282,7 +400,7 @@ struct dentry_cache { char path[256]; unsigned inode_slot; int valid; };
 static struct inode_cache inode_cache[INODE_SLOTS];
 static struct dentry_cache dentry_cache[DENTRY_SLOTS];
 static unsigned inode_hand,dentry_hand;
-static uint32_t cred_uid,cred_gid;
+
 static int last_errno;
 /* VFS state is owned by one kernel dispatcher today. This nested guard
  * closes the interrupt re-entry window around mount, dentry/inode-cache and
@@ -533,6 +651,7 @@ int vfs_symlink(const char *target,const char *path) {
 int vfs_mount_fat32(const char *path,int block_id) {
     VFS_GUARD;
     if(cred_uid!=0)return fail(K_EACCES);
+    if(install_conflicts_with_mount(block_id))return fail(K_EBUSY);
     char full[256];struct ramfs_info info;
     if(checked(path,full,0,0)<0)return -1;
     int rc=raw_stat(full,&info);if(rc<0)return fail(backend_errno(rc,K_ENOENT));
@@ -541,15 +660,18 @@ int vfs_mount_fat32(const char *path,int block_id) {
     if(fat32_vfs_attach(block_id)<0)return fail(K_EINVAL);
     copy_path(fat_mount_path,full);
     if(mount_fs(fat_mount_path,&fat_ops)<0){fat_mount_path[0]=0;return fail(K_ENOSPC);}
+    fat_mount_disk=block_id;
     cache_invalidate();last_errno=0;return 0;
 }
 static int slot(int fd) { return fd>=3 && fd<3+FD_COUNT && fds[fd-3].refs; }
 /* Normal mounts are read-only. Tests may use the registered RAM disk;
  * persistent writes require the explicit boot path and a flushable device. */
-static int mount_kilofs(const char *path,int block_id,int writable,int persistent){
+static int mount_kilofs(const char *path,int block_id,int writable,int persistent,
+                        int *recovered,int recover){
     VFS_GUARD;
     char full[256];struct ramfs_info info;
     if(cred_uid!=0)return fail(K_EACCES);
+    if(install_conflicts_with_mount(block_id))return fail(K_EBUSY);
     if(checked(path,full,0,0)<0)return -1;
     int rc=raw_stat(full,&info);if(rc<0)return fail(backend_errno(rc,K_ENOENT));
     if(!info.is_dir)return fail(K_ENOTDIR);
@@ -560,7 +682,19 @@ static int mount_kilofs(const char *path,int block_id,int writable,int persisten
     if(rc<0)return fail(backend_errno(rc,K_EIO));
     /* Verify device durability before allowing a writable mount. */
     if(writable && !block_flush(block_id))return fail(K_EIO);
-    rc=kfs_mount(&diskfs,dev,!writable);
+    if(recover==2) {
+        /* A read-only fallback is safe only when the complete tree and
+         * allocation maps agree. Never mark a dirty volume clean here. */
+        rc=kfs_mount_check(&diskfs,dev,1);
+        if(rc==0) {
+            unsigned errors=0;int structural=0;
+            rc=kfs_fsck_assess(&diskfs,&errors,&structural);
+            if(rc<0 || errors || structural) {
+                (void)kfs_unmount(&diskfs);
+                if(rc==0)rc=-K_EIO;
+            } else if(recovered)*recovered=2;
+        }
+    } else rc=recover?kfs_mount_recover(&diskfs,dev,recovered):kfs_mount(&diskfs,dev,!writable);
     if(rc<0)return fail(backend_errno(rc,K_EIO));
     copy_path(kilofs_mount_path,full);
     if(mount_fs(kilofs_mount_path,&kfs_ops)<0){
@@ -570,14 +704,22 @@ static int mount_kilofs(const char *path,int block_id,int writable,int persisten
     }
     for(int i=0;i<MOUNT_COUNT;i++)if(mounts[i].active&&mounts[i].ops==&kfs_ops)
         mounts[i].readonly=!writable;
+    kilofs_mount_disk=block_id;
     persistent_boot_allowed=persistent && writable;
     cache_invalidate();last_errno=0;return 0;
 }
 int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk) {
-    return mount_kilofs(path,block_id,!!rw_test_ramdisk,0);
+    return mount_kilofs(path,block_id,!!rw_test_ramdisk,0,0,0);
 }
 int vfs_mount_kilofs_persistent(const char *path,int block_id) {
-    return mount_kilofs(path,block_id,1,1);
+    return mount_kilofs(path,block_id,1,1,0,0);
+}
+int vfs_mount_kilofs_boot(const char *path,int block_id,int *recovered) {
+    if(recovered)*recovered=0;
+    if(mount_kilofs(path,block_id,1,1,recovered,1)==0)return 0;
+    /* Some firmware exposes a disk without a durable flush operation.
+     * Permit a checked read-only root so that recovery tools can run. */
+    return mount_kilofs(path,block_id,0,0,recovered,2);
 }
 /* Reject missing or incompatible boot programs before changing either
  * mount. The ELF loader still validates every segment before execution. */
@@ -655,6 +797,9 @@ int vfs_fsync(int fd){
     VFS_GUARD;
     if(!slot(fd))return fail(K_EBADF);
     struct descriptor *d=&fds[fd-3];
+    if(d->ops==&dev_ops && dev_valid(d->backend_fd) && dev_handles[d->backend_fd].claimed) {
+        if(!block_flush((int)dev_handles[d->backend_fd].kind-7))return fail(K_EIO);
+    }
     if(d->ops==&kfs_ops){int rc=kfs_sync(&diskfs);if(rc<0)return fail(backend_errno(rc,K_EIO));}
     /* Volatile RAMFS has no persistent device. Read-only disk has no dirtied data. */
     last_errno=0;return 0;
@@ -681,6 +826,8 @@ void vfs_init(void) {
     VFS_GUARD;
     for(int i=0;i<FD_COUNT;i++) fds[i]=(struct descriptor){0};
     for(int i=0;i<MOUNT_COUNT;i++) mounts[i].active=0;
+    install_handle=-1;
+    fat_mount_disk=kilofs_mount_disk=-1;
     persistent_boot_allowed=0;inode_hand=0;dentry_hand=0;last_errno=0;fat_mount_path[0]=0;kilofs_mount_path[0]=0;cache_invalidate();vfs_set_credentials(0,0);
     /* The device namespace is independent of the root filesystem. */
     for(unsigned i=0;i<DEV_HANDLES;i++)dev_handles[i].kind=0;
@@ -890,6 +1037,41 @@ int vfs_device_kind(int fd) {
     if(!slot(fd) || fds[fd-3].ops!=&dev_ops)return 0;
     int h=fds[fd-3].backend_fd;
     return dev_valid(h)?(int)dev_handles[h].kind:0;
+}
+int vfs_block_identity(int fd,struct block_identity *out) {
+    if(!slot(fd) || fds[fd-3].ops!=&dev_ops)return -K_ENOTTY;
+    int h=fds[fd-3].backend_fd;
+    if(!dev_valid(h) || dev_handles[h].kind<7)return -K_ENOTTY;
+    return block_identity((int)dev_handles[h].kind-7,out)?0:-K_EIO;
+}
+int vfs_audio_control(int fd,unsigned long request,void *value) {
+    int kind=vfs_device_kind(fd);
+    if((kind!=4 && kind!=5) || !ac97_control ||
+       (kind==5)!=(kilons_sound_is_mixer(request)!=0))return -K_ENOTTY;
+    if(kind==5 && kilons_sound_ioctl_kind(request)==4) {
+        int h=fds[fd-3].backend_fd;
+        if(!(dev_handles[h].flags&VFS_WRITE))return -K_EACCES;
+    }
+    if(kind==4) {
+        int h=fds[fd-3].backend_fd;
+        if(dev_handles[h].flags&VFS_READ)
+            return ac97_capture_control?ac97_capture_control(request,value):-K_ENOTTY;
+    }
+    return ac97_control(request,value);
+}
+int vfs_audio_readable(int fd) {
+    if(vfs_device_kind(fd)!=4 || !ac97_capture_ready)return 0;
+    int h=fds[fd-3].backend_fd;
+    return (dev_handles[h].flags&VFS_READ) && ac97_capture_ready();
+}
+int vfs_audio_writable(int fd) {
+    if(vfs_device_kind(fd)!=4 || !ac97_writable)return 0;
+    int h=fds[fd-3].backend_fd;
+    return (dev_handles[h].flags&VFS_WRITE) && ac97_writable();
+}
+int vfs_gpu_control(int fd,unsigned long request,void *out) {
+    if(vfs_device_kind(fd)!=6 || !virtio_gpu_control)return -K_ENOTTY;
+    return virtio_gpu_control(request,out);
 }
 int vfs_framebuffer_info(int fd,unsigned long request,void *out) {
     if(vfs_device_kind(fd)!=1)return -K_ENOTTY;
@@ -1609,4 +1791,50 @@ int vfs_selftest(void) {
     if(vfs_rmdir("/")!=-1 || vfs_unlink("/")!=-1) TEST_FAIL();
     return ok;
 #undef TEST_FAIL
+}
+
+static int mounted_on_disk(int mounted,int disk) {
+    if(mounted<0)return 0;
+    if(mounted==disk)return 1;
+    struct block_identity id;
+    return block_identity(mounted,&id) && id.parent==(uint32_t)disk;
+}
+/* Mode 0 requires blank boundaries, 1 resumes a matching installation, and
+ * 2 permits replacement after the installer has obtained confirmation.
+ * All modes reject mounted disks and their parent devices. */
+int vfs_install_claim(int fd,int mode) {
+    VFS_GUARD;
+    if(cred_uid || !slot(fd) || fds[fd-3].ops!=&dev_ops)return -K_EACCES;
+    int h=fds[fd-3].backend_fd;
+    if(!dev_valid(h) || dev_handles[h].kind<7 || !(dev_handles[h].flags&VFS_WRITE))return -K_EACCES;
+    if(install_handle>=0)return -K_EBUSY;
+    int disk=(int)dev_handles[h].kind-7;
+    struct block_identity id;
+    if(!block_identity(disk,&id) || id.parent!=UINT32_MAX || id.sectors<2048 ||
+       (id.flags&BLOCK_ID_INSTALL_SOURCE) ||
+       (id.flags&(BLOCK_ID_INSTALLABLE|BLOCK_ID_WRITABLE|BLOCK_ID_FLUSH))!=
+       (BLOCK_ID_INSTALLABLE|BLOCK_ID_WRITABLE|BLOCK_ID_FLUSH))return -K_EACCES;
+    if(mode<0 || mode>2)return -K_EINVAL;
+    if(mounted_on_disk(fat_mount_disk,disk) || mounted_on_disk(kilofs_mount_disk,disk))
+        return -K_EBUSY;
+    uint8_t sector[512];
+    if(mode==1) {
+        if(!block_read(disk,KILONS_INSTALL_MARKER_LBA,sector))return -K_EIO;
+        const char magic[]=KILONS_INSTALL_MARKER_MAGIC;
+        for(unsigned i=0;i<8;i++)if(sector[i]!=(uint8_t)magic[i])return -K_EACCES;
+        uint64_t n=0,inv=0;
+        for(unsigned i=0;i<8;i++){n|=(uint64_t)sector[8+i]<<(8*i);inv|=(uint64_t)sector[16+i]<<(8*i);}
+        if(n!=id.sectors || inv!=~n)return -K_EACCES;
+        dev_handles[h].claimed=true;install_handle=h;return 0;
+    }
+    if(mode==2) {
+        dev_handles[h].claimed=true;install_handle=h;return 0;
+    }
+    for(unsigned i=0;i<2048;i++) {
+        uint64_t lba=i<1024?i:id.sectors-(2048-i);
+        if(!block_read(disk,lba,sector))return -K_EIO;
+        for(unsigned j=0;j<512;j++)if(sector[j])return -K_EEXIST;
+    }
+    dev_handles[h].claimed=true;install_handle=h;
+    return 0;
 }

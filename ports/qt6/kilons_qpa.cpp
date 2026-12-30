@@ -2,6 +2,8 @@
 // Requires matching Qt private headers and libraries.
 #include <QtCore/QSocketNotifier>
 #include <QtCore/QByteArray>
+#include <QtCore/QDirIterator>
+#include <QtCore/QFile>
 #include <QtGui/QImage>
 #include <QtGui/QWindow>
 #include <QtGui/QRegion>
@@ -24,6 +26,15 @@
 #include <algorithm>
 #include <cstring>
 #include <utility>
+#if !defined(QT_NO_OPENGL) && defined(KILONS_QT_VIRGL)
+#define KILONS_QPA_OPENGL 1
+#include <QtGui/QOpenGLContext>
+#include <QtGui/QOffscreenSurface>
+#include <qpa/qplatformopenglcontext.h>
+#include <qpa/qplatformoffscreensurface.h>
+#include <qpa/qplatformsurface.h>
+#include "kilons_gl_bridge.h"
+#endif
 extern "C" {
 #include "../../system/gui/client.h"
 }
@@ -45,6 +56,17 @@ class KilonsFonts final : public QFreeTypeFontDatabase {
 public:
     QString fontDir() const override { return QStringLiteral("/usr/share/fonts"); }
     QFont defaultFont() const override { return QFont(QStringLiteral("DejaVu Sans"),10); }
+    void populateFontDatabase() override {
+        // Host distributions commonly keep fonts in subdirectories. Kilons
+        // installs its fonts directly in fontDir().
+        QDirIterator files(fontDir(), {QStringLiteral("*.ttf"), QStringLiteral("*.otf"),
+                                       QStringLiteral("*.ttc"), QStringLiteral("*.otc")},
+                           QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
+        while (files.hasNext()) {
+            const QByteArray path = QFile::encodeName(files.next());
+            addTTFile(QByteArray(), path);
+        }
+    }
 };
 
 /* The input device reports translated PS/2 set-1 keys using Linux key
@@ -267,7 +289,51 @@ public:
                      image.width(),image.height(),int(image.bytesPerLine()/4)};
         (void)kg_client_present(&client_,s,{rect.x(),rect.y(),rect.width(),rect.height()});
     }
+    void presentGL(const unsigned char *rgba,int width,int height,int stride) {
+        if(!connected() || !rgba || width<1 || height<1)return;
+        QImage image(width,height,QImage::Format_RGB32);
+        if(image.isNull())return;
+        for(int y=0;y<height;y++) {
+            auto *out=reinterpret_cast<QRgb *>(image.scanLine(y));
+            const auto *in=rgba+size_t(height-1-y)*stride*4;
+            for(int x=0;x<width;x++,in+=4)out[x]=qRgb(in[0],in[1],in[2]);
+        }
+        present(image,image.rect());
+    }
 };
+
+#ifdef KILONS_QPA_OPENGL
+class KilonsOffscreenSurface final : public QPlatformOffscreenSurface {
+public:
+    explicit KilonsOffscreenSurface(QOffscreenSurface *surface) : QPlatformOffscreenSurface(surface) {}
+    bool isValid() const override { return true; }
+    QSurfaceFormat format() const override {
+        QSurfaceFormat f=offscreenSurface()->requestedFormat();
+        f.setRenderableType(QSurfaceFormat::OpenGLES);
+        f.setVersion(2,0);
+        return f;
+    }
+};
+
+/* One offscreen virgl context per process. The driver owns the GPU session.
+   Window sizes are limited by the backing target. */
+class KilonsOpenGLContext final : public QPlatformOpenGLContext {
+    QSurfaceFormat format_;
+    void *gpu_=nullptr;
+    QByteArray pixels_;
+    bool current_=false;
+public:
+    static constexpr int extent=512;
+    explicit KilonsOpenGLContext(QOpenGLContext *context);
+    ~KilonsOpenGLContext() override;
+    QSurfaceFormat format() const override { return format_; }
+    bool isValid() const override { return gpu_!=nullptr; }
+    bool makeCurrent(QPlatformSurface *surface) override;
+    void doneCurrent() override;
+    void swapBuffers(QPlatformSurface *surface) override;
+    QFunctionPointer getProcAddress(const char *name) override;
+};
+#endif
 
 class KilonsBackingStore final : public QPlatformBackingStore {
     QImage image_;
@@ -315,6 +381,9 @@ public:
     }
     bool hasCapability(Capability cap) const override {
         if(cap==MultipleWindows || cap==NonFullScreenWindows || cap==WindowActivation)return true;
+#ifdef KILONS_QPA_OPENGL
+        if(cap==OpenGL)return true;
+#endif
         return QPlatformIntegration::hasCapability(cap);
     }
     QPlatformWindow *createPlatformWindow(QWindow *w) const override { return new KilonsWindow(w); }
@@ -324,7 +393,62 @@ public:
     QPlatformFontDatabase *fontDatabase() const override { return &fonts_; }
     QPlatformClipboard *clipboard() const override { return &clipboard_; }
     QAbstractEventDispatcher *createEventDispatcher() const override { return createUnixEventDispatcher(); }
+#ifdef KILONS_QPA_OPENGL
+    QPlatformOffscreenSurface *createPlatformOffscreenSurface(QOffscreenSurface *surface) const override {
+        return new KilonsOffscreenSurface(surface);
+    }
+    QPlatformOpenGLContext *createPlatformOpenGLContext(QOpenGLContext *context) const override {
+        if(context->shareContext())return nullptr;
+        return new KilonsOpenGLContext(context);
+    }
+#endif
 };
+
+#ifdef KILONS_QPA_OPENGL
+KilonsOpenGLContext::KilonsOpenGLContext(QOpenGLContext *context)
+    : format_(context->format()) {
+    format_.setRenderableType(QSurfaceFormat::OpenGLES);
+    format_.setVersion(2,0);
+    format_.setDepthBufferSize(24);
+    format_.setStencilBufferSize(8);
+    format_.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+    gpu_=kilons_qgl_create(extent,extent);
+    if(gpu_)pixels_.resize(extent*extent*4);
+}
+KilonsOpenGLContext::~KilonsOpenGLContext() {
+    if(gpu_)kilons_qgl_destroy(gpu_);
+}
+bool KilonsOpenGLContext::makeCurrent(QPlatformSurface *surface) {
+    if(!gpu_ || pixels_.size()!=extent*extent*4 || !surface)return false;
+    const QSize size=surface->surface()->size();
+    if(surface->surface()->surfaceClass()==QSurface::Window &&
+       (size.width()<1 || size.height()<1 || size.width()>extent || size.height()>extent))
+        return false;
+    kilons_qgl_current(gpu_);
+    if(!current_) {
+        kilons_qgl_viewport(size.width()>0?size.width():extent,size.height()>0?size.height():extent);
+        current_=true;
+    }
+    return true;
+}
+void KilonsOpenGLContext::doneCurrent() {
+    kilons_qgl_current(nullptr);
+}
+void KilonsOpenGLContext::swapBuffers(QPlatformSurface *surface) {
+    if(!gpu_ || !surface || surface->surface()->surfaceClass()!=QSurface::Window)return;
+    auto *window=static_cast<QWindow *>(surface->surface());
+    QSize size=window->size();
+    if(!window->handle() || size.width()<1 || size.height()<1 ||
+       size.width()>extent || size.height()>extent)return;
+    kilons_qgl_current(gpu_);
+    if(!kilons_qgl_read(extent,extent,pixels_.data()))return;
+    static_cast<KilonsWindow *>(window->handle())->presentGL(
+        reinterpret_cast<const unsigned char *>(pixels_.constData()),size.width(),size.height(),extent);
+}
+QFunctionPointer KilonsOpenGLContext::getProcAddress(const char *name) {
+    return reinterpret_cast<QFunctionPointer>(kilons_qgl_proc(name));
+}
+#endif
 
 class KilonsPlugin final : public QPlatformIntegrationPlugin {
     Q_OBJECT

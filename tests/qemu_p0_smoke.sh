@@ -25,8 +25,8 @@ for required in \
   'RAMFS regression PASS' \
   'independent CR3 mappings selftest PASS' \
   'kilons: P0 BOOT first user syscall nr=' \
-  'kilons PKS: Ring 3 interactive shell' \
-  'pks$ '; do
+  '(PKS)' \
+  '@kilons'; do
   if ! grep -Fq "$required" "$log"; then
     cat "$log";echo "MISSING BOOT MARKER: $required" >&2;exit 1
   fi

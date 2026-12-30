@@ -1,16 +1,15 @@
-#ifdef __cplusplus
-extern "C" {
-#endif
 #ifndef KILONS_SYS_MMAN_H
 #define KILONS_SYS_MMAN_H
 #include <stddef.h>
-#include "types.h"
+#include <sys/types.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define PROT_NONE 0
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define PROT_EXEC 4
-
 #define MAP_SHARED 1
 #define MAP_PRIVATE 2
 #define MAP_FIXED 16
@@ -25,9 +24,10 @@ void *mmap(void *,size_t,int,int,int,off_t);
 int munmap(void *,size_t);
 int mprotect(void *,size_t,int);
 int msync(void *,size_t,int);
-
-#endif
+int shm_open(const char *,int,mode_t);
+int shm_unlink(const char *);
 
 #ifdef __cplusplus
 }
+#endif
 #endif

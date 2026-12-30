@@ -1,5 +1,9 @@
 #ifndef KILONS_LIMITS_H
 #define KILONS_LIMITS_H
+#ifdef __TINYC__
+#include <bits/tcc_abi.h>
+#endif
+
 
 #define CHAR_BIT __CHAR_BIT__
 #define SCHAR_MAX __SCHAR_MAX__
@@ -26,6 +30,8 @@
 #define ULLONG_MAX (LLONG_MAX*2ULL+1ULL)
 #define SSIZE_MAX LONG_MAX
 #define MB_LEN_MAX 4
+#define RE_DUP_MAX 255
+#define CHARCLASS_NAME_MAX 14
 #define PATH_MAX 256
 #define NAME_MAX 127
 #define OPEN_MAX KILONS_OPEN_MAX

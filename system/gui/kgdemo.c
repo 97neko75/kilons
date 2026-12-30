@@ -1,9 +1,16 @@
+#ifdef KILONS_FREETYPE
+#include "font.h"
+#endif
 /* Interactive graphical demo using the public client API. */
 #include "app.h"
 #include <poll.h>
 #include <stdio.h>
 #include <errno.h>
 int main(void) {
+#ifdef KILONS_FREETYPE
+    (void)kg_font_init("/usr/share/fonts/DejaVuSans.ttf",16);
+#endif
+
     struct kg_client client;
     struct kg_surface s={0};
     if(kg_app_size(&s,400,240)<0)return 1;

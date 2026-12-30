@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <kilons/vm.h>
 #include <kilons/user_signal.h>
+#include "../include/ucontext_abi.h"
 #include <kilons/memory.h>
 #include <assert.h>
 #include <stdint.h>
@@ -109,16 +110,42 @@ static void check_signal_frames(void) {
     signal_queue(&state,SIGUSR2);
     assert(!signal_ready(&state));
     live.rip=action.handler+2;
-    assert(!signal_return(&state,&live) && state.depth==1);
+    assert(!signal_return(&state,&vm,&live) && state.depth==1);
     live.rip=trampoline+KILONS_SIGNAL_RESTORER_BYTES;
-    assert(signal_return(&state,&live) && !memcmp(&live,&interrupted,sizeof live));
-    assert(signal_ready(&state)==SIGUSR2 && !signal_return(&state,&live));
+    assert(signal_return(&state,&vm,&live) && !memcmp(&live,&interrupted,sizeof live));
+    assert(signal_ready(&state)==SIGUSR2 && !signal_return(&state,&vm,&live));
     live.rsp=VM_USER_BASE+16;
     assert(!signal_enter(&state,&vm,&live,SIGUSR1) && !state.depth);
     live.rsp=0;
     assert(!signal_enter(&state,&vm,&live,SIGUSR1) && !state.depth);
     signal_after_exec(&state);
     assert(!state.actions[SIGUSR1].handler && signal_ready(&state)==SIGUSR2);
+    signal_discard(&state,SIGUSR2);
+    action.flags=KILONS_SA_SIGINFO;
+    action.mask=0;
+    assert(vm_space_copyout(&vm,data,&action,sizeof action));
+    assert(signal_action(&state,&vm,&call)==0);
+    struct kilons_siginfo queued={.si_signo=SIGUSR1,.si_code=KILONS_SI_QUEUE,.si_value={.sival_int=123}};
+    assert(!signal_queue_info(&state,SIGUSR1,&queued,true));
+    queued.si_value.sival_int=456;
+    assert(!signal_queue_info(&state,SIGUSR1,&queued,true));
+    assert(signal_take(&state,SIGUSR1,&queued) && queued.si_value.sival_int==123);
+    assert(signal_take(&state,SIGUSR1,&queued) && queued.si_value.sival_int==456);
+    assert(!signal_take(&state,SIGUSR1,&queued));
+    state.delivery=queued;
+    live=interrupted;
+    assert(signal_enter(&state,&vm,&live,SIGUSR1) && live.rdx && live.rsi);
+    kilons_ucontext_t context;
+    assert(vm_space_copyin(&vm,&context,live.rdx,sizeof context));
+    assert(context.uc_mcontext.rip==interrupted.rip && context.uc_mcontext.rsp==interrupted.rsp);
+    assert(vm_space_copyin(&vm,&queued,live.rsi,sizeof queued) && queued.si_value.sival_int==456);
+    context.uc_mcontext.rax=12345;
+    context.uc_sigmask=1UL<<SIGUSR2;
+    assert(vm_space_copyout(&vm,live.rdx,&context,sizeof context));
+    live.rip=trampoline+KILONS_SIGNAL_RESTORER_BYTES;
+    interrupted.rax=12345;
+    assert(signal_return(&state,&vm,&live) && !memcmp(&live,&interrupted,sizeof live));
+    assert(state.mask==(1UL<<SIGUSR2));
     vm_space_destroy(&vm);
 }
 int main(void){
@@ -127,6 +154,15 @@ int main(void){
     if(pool==MAP_FAILED){puts("low-address test memory unavailable");return 77;}
     boot_tables();
     assert(vm_init() && vm_user_init());
+    /* Device mappings may be unaligned, must not alias, and must be unmapped
+     * with the exact original span. They never claim allocator-owned pages. */
+    assert(!vm_ioremap(0x1000,4096) && !vm_ioremap(UINT64_MAX,2));
+    void *mmio=vm_ioremap(0xfebf0123ULL,6000);
+    assert(mmio && vm_translate((uintptr_t)mmio)==0xfebf0123ULL);
+    assert(vm_translate((uintptr_t)mmio+5999)==0xfebf0123ULL+5999);
+    assert(!vm_ioremap(0xfebf1000ULL,4096));
+    assert(!vm_iounmap(mmio,5999) && vm_iounmap(mmio,6000));
+    assert(!vm_translate((uintptr_t)mmio) && !vm_iounmap(mmio,6000));
     check_signal_frames();
     assert(vm_space_selftest()); /* Includes clone/private copy and anonymous mapping */
     /* Every step of address-space creation must unwind partial allocations. */
@@ -441,6 +477,35 @@ int main(void){
         assert(remaining==before);
     }
     /* Exercise mappings across bitmap words, including holes and clone. */
+    /* Multiple mappings of the same file page must remain valid aliases
+     * within one address space and across fork. Private aliases are forbidden. */
+    {
+        unsigned before=remaining;
+        struct vm_space target={0},copy={0};
+        assert(vm_space_create(&target));
+        uint64_t frame=page_alloc();
+        assert(frame && page_claim_mapping(frame));
+        memset((void *)(uintptr_t)frame,0,PAGE);
+        unsigned id=vm_shared_cache_create(frame);
+        assert(id);
+        uint16_t ids[]={(uint16_t)id};
+        uint64_t frames[]={frame};
+        int64_t a=vm_space_map_shared_region(&target,1,0,false,3,frames,ids);
+        int64_t b=vm_space_map_shared_region(&target,1,0,false,3,frames,ids);
+        assert(a>0 && b>0 && a!=b && vm_space_validate(&target));
+        unsigned char value=0x5a,got=0;
+        assert(vm_space_copyout(&target,(uint64_t)a,&value,1));
+        assert(vm_space_copyin(&target,&got,(uint64_t)b,1) && got==value);
+        assert(vm_space_clone(&copy,&target) && vm_space_validate(&copy));
+        assert(vm_space_anon_protection(&copy,(uint64_t)b,1,0)==0);
+        assert(!vm_space_check(&copy,(uint64_t)b,1,false));
+        assert(vm_space_mapping_read(&copy,(uint64_t)b,&got,1) && got==value);
+        assert(vm_space_unmap_anonymous(&target,(uint64_t)a,1));
+        assert(vm_space_unmap_anonymous(&target,(uint64_t)b,1));
+        vm_space_destroy(&copy);vm_space_destroy(&target);
+        assert(vm_shared_cache_references(id,frame)==1);
+        assert(vm_shared_cache_release(id,frame) && remaining==before);
+    }
     {
         unsigned before=remaining;
         struct vm_space target={0},copy={0};
@@ -511,8 +576,8 @@ int main(void){
     assert(!vm_space_check(&bad,VM_USER_BASE,1,false));
     words(bad.pt)[0]=pte;
     vm_space_destroy(&bad);
-    /* 3 firmware bootstrap pages + 2 kernel PT pages remain intentionally. */
-    assert(remaining==POOL_FRAMES-5);
+    /* 3 bootstrap pages, 2 test/heap PTs and 8 device-window PTs. */
+    assert(remaining==POOL_FRAMES-13);
     assert(munmap(pool,POOL_FRAMES*PAGE)==0);
     puts("P0 VM poison-frame / table failure / clone rollback / ownership PASS");
     return 0;

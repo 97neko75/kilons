@@ -3,7 +3,7 @@
 #include <string.h>
 #include "../system/libc/env.h"
 #include "../system/libc/unistd.h"
-int errno;
+_Thread_local int errno;
 static char attempted[8][256];
 static unsigned calls;
 static const char *script;

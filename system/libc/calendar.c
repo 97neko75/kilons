@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include "locale_internal.h"
 
 static const char *const months[]={"January","February","March","April","May","June",
                                    "July","August","September","October","November","December"};
@@ -182,3 +183,15 @@ char *ctime_r(const time_t *restrict t,char *restrict out)
     return localtime_r(t,&date)?asctime_r(&date,out):NULL;
 }
 char *ctime(const time_t *t) {return ctime_r(t,timestamp);}
+
+double difftime(time_t end,time_t beginning)
+{
+    return (double)((long double)end-(long double)beginning);
+}
+
+size_t strftime_l(char *restrict buf,size_t size,const char *restrict format,
+                  const struct tm *restrict date,locale_t locale)
+{
+    if(!kilons_locale_is_valid(locale)){errno=EINVAL;return 0;}
+    return strftime(buf,size,format,date);
+}

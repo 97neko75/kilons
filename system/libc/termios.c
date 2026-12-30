@@ -1,6 +1,9 @@
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <termios.h>
+#include <pty.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include "syscall_internal.h"
 
@@ -9,6 +12,8 @@ static int tty_call(int fd,int code,long arg)
     return (int)k_posix_result(k_syscall3(KILONS_SYS_TTY,fd,code,arg));
 }
 
+int tcgetwinsize(int fd,struct winsize *size) {return ioctl(fd,TIOCGWINSZ,size);}
+int tcsetwinsize(int fd,const struct winsize *size) {return ioctl(fd,TIOCSWINSZ,size);}
 int tcgetattr(int fd,struct termios *attr) {return tty_call(fd,KILONS_TCGET,(long)attr);}
 int tcsetattr(int fd,int action,const struct termios *attr)
 {
@@ -39,4 +44,21 @@ int cfsetospeed(struct termios *attr,speed_t speed)
 {
     if(speed!=B38400){errno=EINVAL;return -1;}
     attr->c_ospeed=speed;return 0;
+}
+
+int ttyname_r(int fd,char *buf,size_t len) {
+    int saved=errno;
+    char name[KILONS_TTYNAME_MAX];
+    if(!buf)return EINVAL;
+    if(tty_call(fd,KILONS_TTYNAME,(long)name)<0) {
+        int error=errno;errno=saved;return error==EBADF?EBADF:ENOTTY;
+    }
+    size_t n=strlen(name)+1;
+    if(n>len){errno=saved;return ERANGE;}
+    memcpy(buf,name,n);errno=saved;return 0;
+}
+char *ttyname(int fd) {
+    static _Thread_local char name[64];
+    int rc=ttyname_r(fd,name,sizeof name);
+    if(rc){errno=rc;return NULL;}return name;
 }

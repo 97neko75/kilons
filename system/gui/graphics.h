@@ -12,6 +12,8 @@ struct kg_rect kg_clip(struct kg_rect,struct kg_rect);
 struct kg_rect kg_union(struct kg_rect,struct kg_rect);
 void kg_fill(struct kg_surface,struct kg_rect,uint32_t);
 void kg_blit(struct kg_surface,int,int,struct kg_surface,struct kg_rect,int);
+typedef int (*kg_text_renderer)(struct kg_surface,int,int,const char *,uint32_t,struct kg_rect);
+void kg_set_text_renderer(kg_text_renderer);
 void kg_text(struct kg_surface,int,int,const char *,uint32_t,struct kg_rect);
 #ifdef __cplusplus
 }

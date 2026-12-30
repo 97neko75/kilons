@@ -20,6 +20,10 @@ long ring3_mprotect(uint64_t address,uint64_t length,uint64_t prot);
 long ring3_msync(uint64_t address,uint64_t length,uint64_t flags);
 void ring3_shared_file_write(unsigned device,uint64_t inode,uint64_t offset,
                              const void *data,uint64_t length);
+/* Keep ordinary file reads coherent with stores through MAP_SHARED. */
+void ring3_shared_file_read(unsigned device,uint64_t inode,uint64_t offset,
+                            void *data,uint64_t length);
+void ring3_shared_file_truncate(unsigned device,uint64_t inode,uint64_t size);
 int ring3_wait_status(uint32_t caller,int child,int *status);
 /* Deliver a line-discipline signal to every member of a foreground group. */
 int ring3_terminal_signal(uint32_t pgid,int sig);

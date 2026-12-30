@@ -3,6 +3,10 @@ extern "C" {
 #endif
 #ifndef KILONS_FLOAT_H
 #define KILONS_FLOAT_H
+#ifdef __TINYC__
+#include <bits/tcc_abi.h>
+#endif
+
 #define FLT_RADIX __FLT_RADIX__
 #define FLT_MANT_DIG __FLT_MANT_DIG__
 #define DBL_MANT_DIG __DBL_MANT_DIG__

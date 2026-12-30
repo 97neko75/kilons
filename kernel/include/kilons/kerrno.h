@@ -29,4 +29,7 @@
 #define K_EDEADLK 35
 #define K_ENOLCK 37
 #define K_ENOTSUP 95
+#define K_ENOTSOCK 88
+#define K_ENOTCONN 107
+#define K_ENOBUFS 105
 #endif

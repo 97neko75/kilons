@@ -237,6 +237,16 @@ static char decode(uint8_t sc) {
 #define KB_SIZE 128u
 static volatile unsigned head, tail;
 static char buffer[KB_SIZE];
+void keyboard_feed_scancode(uint8_t sc) {
+    uint64_t flags=kilons_irq_save();
+    input_key_scancode(sc);
+    char ch=decode(sc);
+    if(ch && !input_grabbed()) {
+        unsigned next=(head+1u)%KB_SIZE;
+        if(next!=tail){buffer[head]=ch;head=next;}
+    }
+    kilons_irq_restore(flags);
+}
 void keyboard_service(void) {
     if (!port_ready) return;
     uint64_t flags = kilons_irq_save();
@@ -254,14 +264,7 @@ void keyboard_service(void) {
             extended = shift = ctrl = eof_latched = pause_left = 0;
             continue;
         }
-        input_key_scancode(sc);
-        char ch = decode(sc);
-        if(input_grabbed())continue;
-        if (!ch) continue;
-        unsigned next = (head + 1u) % KB_SIZE;
-        if (next == tail) continue;
-        buffer[head] = ch;
-        head = next;
+        keyboard_feed_scancode(sc);
     }
     kilons_irq_restore(flags);
 }

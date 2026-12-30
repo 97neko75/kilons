@@ -25,7 +25,7 @@ static void temp_suffix(char *suffix,uint64_t serial)
     for(unsigned i=0;i<6;i++){suffix[i]=alphabet[serial%62];serial/=62;}
 }
 
-static int temporary(char *pattern,int directory)
+static int temporary(char *pattern,int directory,int flags)
 {
     size_t len=strlen(pattern);
     if(len<6 || strcmp(pattern+len-6,"XXXXXX")){errno=EINVAL;return -1;}
@@ -35,7 +35,7 @@ static int temporary(char *pattern,int directory)
         (uint64_t)getpid()*104729+temp_serial++;
     for(unsigned tries=0;tries<256;tries++) {
         temp_suffix(pattern+len-6,serial+tries);
-        int result=directory?mkdir(pattern,0700):open(pattern,O_RDWR|O_CREAT|O_EXCL,0600);
+        int result=directory?mkdir(pattern,0700):open(pattern,O_RDWR|O_CREAT|O_EXCL|flags,0600);
         if(result>=0)return result;
         if(errno!=EEXIST)break;
     }
@@ -43,5 +43,12 @@ static int temporary(char *pattern,int directory)
     return -1;
 }
 
-int mkstemp(char *pattern){return temporary(pattern,0);}
-char *mkdtemp(char *pattern){return temporary(pattern,1)<0?NULL:pattern;}
+int mkstemp(char *pattern){return temporary(pattern,0,0);}
+int mkostemp(char *pattern,int flags)
+{
+    const int allowed=O_APPEND|O_SYNC|O_DSYNC|O_RSYNC|O_CLOEXEC|O_CLOFORK;
+    if(flags&~allowed){errno=EINVAL;return -1;}
+    return temporary(pattern,0,flags);
+}
+char *mkdtemp(char *pattern){return temporary(pattern,1,0)<0?NULL:pattern;}
+

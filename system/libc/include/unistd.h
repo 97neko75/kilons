@@ -22,6 +22,10 @@ extern char *optarg;
 extern int opterr,optind,optopt;
 int getopt(int,char *const [],const char *);
 int close(int);
+#define POSIX_CLOSE_RESTART 0
+int posix_close(int,int);
+#define GETENTROPY_MAX 256
+int getentropy(void *,size_t);
 void sync(void);
 int fsync(int);
 int fdatasync(int);
@@ -31,7 +35,14 @@ int fdatasync(int);
 #define F_TEST 3
 int lockf(int, int, off_t);
 int isatty(int);
+char *ttyname(int);
+int ttyname_r(int,char *,size_t);
+char *getlogin(void);
+int getlogin_r(char *,size_t);
+pid_t tcgetpgrp(int);
+int tcsetpgrp(int,pid_t);
 pid_t fork(void);
+pid_t _Fork(void);
 pid_t vfork(void) __attribute__((returns_twice));
 pid_t getpid(void);
 pid_t getppid(void);
@@ -64,6 +75,10 @@ uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+int getresuid(uid_t *,uid_t *,uid_t *);
+int getresgid(gid_t *,gid_t *,gid_t *);
+int setresuid(uid_t,uid_t,uid_t);
+int setresgid(gid_t,gid_t,gid_t);
 int getgroups(int,gid_t []);
 #define F_OK 0
 #define R_OK 4

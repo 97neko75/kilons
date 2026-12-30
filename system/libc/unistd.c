@@ -1,7 +1,19 @@
 #include "syscall_internal.h"
+#include "cancel_internal.h"
+#include "atfork_internal.h"
 #include <stdarg.h>
+#include <termios.h>
 #include "unistd.h"
 #include "bits/posix_io.h"
+#include "../../include/tls_abi.h"
+#include "../../include/identity_abi.h"
+void *__tls_get_addr(const struct kilons_tls_index *index) {
+    struct kilons_tcb *tcb;
+    __asm__ volatile("movq %%fs:0,%0" : "=r"(tcb));
+    if(!tcb || !index || !index->module || index->module>KILONS_TLS_MODULES)return NULL;
+    uint64_t base=tcb->dtv[index->module-1];
+    return base?(void *)(uintptr_t)(base+index->offset):NULL;
+}
 long k_syscall3(long nr,long a,long b,long c) {
     register long ax __asm__("rax")=nr;
     register long di __asm__("rdi")=a;
@@ -26,14 +38,18 @@ long k_syscall6(long nr,long a,long b,long c,long d,long e,long f) {
                      : "rcx","r11","memory","cc");
     return ax;
 }
-int errno;
+_Thread_local int errno;
 long k_posix_result(long value) {
     if(value<0 && value>=-4095) {errno=(int)-value;return -1;}
     return value;
 }
 #define posix_result k_posix_result
-long write(int fd,const void *buf,size_t n) {return posix_result(k_syscall3(1,fd,(long)buf,(long)n));}
-long read(int fd,void *buf,size_t n) {return posix_result(k_syscall3(0,fd,(long)buf,(long)n));}
+long write(int fd,const void *buf,size_t n) {
+    k_cancel_enter();long rc=k_syscall3(1,fd,(long)buf,(long)n);k_cancel_leave();return posix_result(rc);
+}
+long read(int fd,void *buf,size_t n) {
+    k_cancel_enter();long rc=k_syscall3(0,fd,(long)buf,(long)n);k_cancel_leave();return posix_result(rc);
+}
 int open(const char *path,int flags,...) {
     int mode=0;
     if(flags&O_CREAT){va_list ap;va_start(ap,flags);mode=va_arg(ap,int);va_end(ap);}
@@ -124,12 +140,17 @@ void sync(void){(void)k_syscall3(162,0,0,0);}
 int fdatasync(int fd){return fsync(fd);}
 int fsync(int fd){return (int)posix_result(k_syscall3(74,fd,0,0));}
 int isatty(int fd){
-    struct stat st;
-    if(fstat(fd,&st)<0)return 0;
-    if(S_ISCHR(st.st_mode))return 1;
-    errno=25;return 0;
+    struct termios attr;
+    return tcgetattr(fd,&attr)==0;
 }
 int close(int fd) {return (int)posix_result(k_syscall3(3,fd,0,0));}
+int posix_close(int fd,int flag) {
+    if(flag){errno=EINVAL;return -1;}
+    return close(fd);
+}
+int getentropy(void *buffer,size_t length) {
+    return (int)posix_result(k_syscall3(KILONS_SYS_GETENTROPY,(long)buffer,(long)length,0));
+}
 int pipe(int fds[2]) {return (int)posix_result(k_syscall3(22,(long)fds,0,0));}
 int dup(int fd) {return (int)posix_result(k_syscall3(32,fd,0,0));}
 int dup2(int oldfd,int newfd) {return (int)posix_result(k_syscall3(33,oldfd,newfd,0));}
@@ -187,6 +208,18 @@ uid_t getuid(void) {return (uid_t)k_syscall3(102,0,0,0);}
 uid_t geteuid(void) {return (uid_t)k_syscall3(107,0,0,0);}
 gid_t getgid(void) {return (gid_t)k_syscall3(104,0,0,0);}
 gid_t getegid(void) {return (gid_t)k_syscall3(108,0,0,0);}
+int getresuid(uid_t *real,uid_t *effective,uid_t *saved) {
+    return (int)posix_result(k_syscall3(KILONS_SYS_GETRESUID,(long)real,(long)effective,(long)saved));
+}
+int getresgid(gid_t *real,gid_t *effective,gid_t *saved) {
+    return (int)posix_result(k_syscall3(KILONS_SYS_GETRESGID,(long)real,(long)effective,(long)saved));
+}
+int setresuid(uid_t real,uid_t effective,uid_t saved) {
+    return (int)posix_result(k_syscall3(KILONS_SYS_SETRESUID,real,effective,saved));
+}
+int setresgid(gid_t real,gid_t effective,gid_t saved) {
+    return (int)posix_result(k_syscall3(KILONS_SYS_SETRESGID,real,effective,saved));
+}
 pid_t getpgid(pid_t pid) {return (pid_t)posix_result(k_syscall3(121,pid,0,0));}
 pid_t getpgrp(void) {return getpgid(0);}
 int setpgid(pid_t pid,pid_t group) {return (int)posix_result(k_syscall3(109,pid,group,0));}
@@ -219,8 +252,40 @@ int ftruncate(int fd,off_t length) {return (int)posix_result(k_syscall3(77,fd,(l
 int chmod(const char *path,unsigned mode){return (int)posix_result(k_syscall3(90,(long)path,mode,0));}
 int getpid(void) {return (int)posix_result(k_syscall3(39,0,0,0));}
 int getppid(void) {return (int)posix_result(k_syscall3(110,0,0,0));}
-int vfork(void) {return (int)posix_result(k_syscall3(58,0,0,0));}
-int fork(void) {return (int)posix_result(k_syscall3(57,0,0,0));}
+void k_exit_before_fork(void);
+void k_exit_after_parent_fork(void);
+void k_exit_after_fork(void);
+void k_dl_before_fork(void) __attribute__((weak));
+void k_dl_after_parent_fork(void) __attribute__((weak));
+void k_dl_after_fork(void) __attribute__((weak));
+void k_malloc_before_fork(void);
+void k_malloc_after_parent_fork(void);
+void k_malloc_after_fork(void);
+static int fork_call(int number) {
+    if(k_dl_before_fork)k_dl_before_fork();
+    k_exit_before_fork();
+    k_malloc_before_fork();
+    long result=k_syscall3(number,0,0,0);
+    if(result==0){k_malloc_after_fork();k_exit_after_fork();if(k_dl_after_fork)k_dl_after_fork();}
+    else {k_malloc_after_parent_fork();k_exit_after_parent_fork();if(k_dl_after_parent_fork)k_dl_after_parent_fork();}
+    return (int)posix_result(result);
+}
+int vfork(void) {return fork_call(58);}
+/* _Fork deliberately skips user atfork handlers and libc lock processing. */
+int _Fork(void) {return (int)posix_result(k_syscall3(57,0,0,0));}
+int fork(void) {
+    struct kilons_atfork_set set;
+    k_atfork_prepare(&set);
+    if(k_dl_before_fork)k_dl_before_fork();
+    k_exit_before_fork();
+    k_malloc_before_fork();
+    k_atfork_lock();
+    long result=k_syscall3(57,0,0,0);
+    if(result==0){k_malloc_after_fork();k_exit_after_fork();if(k_dl_after_fork)k_dl_after_fork();}
+    else {k_malloc_after_parent_fork();k_exit_after_parent_fork();if(k_dl_after_parent_fork)k_dl_after_parent_fork();}
+    k_atfork_complete(&set,result==0);
+    return (int)posix_result(result);
+}
 int execve(const char *path,char *const argv[],char *const envp[]) {
     return (int)posix_result(k_syscall3(59,(long)path,(long)argv,(long)envp));
 }

@@ -67,6 +67,27 @@ static void desktop_session(void) {
         if(pid<0 || pid==child)break;
     }
 }
+/* A saved configuration is optional. DHCP remains the default when the
+ * file is absent or invalid. Start before the interactive session. */
+static void configure_network(void) {
+    if(access("/etc/network.conf",F_OK)<0)return;
+    int child=fork();
+    if(child==0) {
+        char *args[]={"ip","load",0};
+        execve("/bin/ip",args,environ);
+        _exit(127);
+    }
+    int status=0;
+    if(child<0) {
+        static const char error[]="init: cannot load network configuration\n";
+        write(2,error,sizeof error-1);return;
+    }
+    while(waitpid(child,&status,0)<0 && errno==EINTR){}
+    if(!WIFEXITED(status) || WEXITSTATUS(status)) {
+        static const char error[]="init: network configuration failed; check /etc/network.conf\n";
+        write(2,error,sizeof error-1);
+    }
+}
 int main(int argc,char **argv){
     struct termios initial;
     int flags[3],result=-1;
@@ -74,6 +95,22 @@ int main(int argc,char **argv){
     /* Init shares the initial foreground group with its first shell. */
     if(signal(SIGINT,SIG_IGN)==SIG_ERR || signal(SIGQUIT,SIG_IGN)==SIG_ERR)return 1;
     for(int i=0;i<3;i++)if((flags[i]=fcntl(i,F_GETFL))<0)return 1;
+    configure_network();
+    if(argc>1 && !strcmp(argv[1],"--installer")) {
+        int child=fork();
+        if(child==0) {
+            char *args[]={"kilons-install",0};
+            execve("/bin/kilons-install",args,environ);
+            _exit(127);
+        }
+        if(child>0) {
+            int status;
+            while(waitpid(child,&status,0)<0 && errno==EINTR){}
+        } else {
+            static const char error[]="init: cannot start installer\n";
+            write(2,error,sizeof error-1);
+        }
+    }
     if(argc>1 && !strcmp(argv[1],"--desktop"))desktop_session();
     while((result=session())==0){
         /* A killed editor or shell cannot restore its own console. */

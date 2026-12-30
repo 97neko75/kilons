@@ -4,6 +4,8 @@
 #include <kilons/posix.h>
 #include <kilons/record_lock.h>
 #include "../include/fcntl_flags.h"
+#include "../include/socket_message.h"
+#include "../include/local_socket.h"
 #include <kilons/kerrno.h>
 #include "../include/sys/stat.h"
 #include <kilons/vfs.h>
@@ -247,12 +249,56 @@ static void relative_io_test(void) {
     posix_task_exec_close(1);
     assert(call(3,18,0,0)==-9 && call(3,pf[0],0,0)==-9 && call(3,pf[1],0,0)==-9);
 }
+static void rights_test(void) {
+    int pair[2],file=(int)call(2,(long)"/tmp/rights-test",O_CREAT|O_RDWR|O_TRUNC,0600);
+    assert(file>=0);
+    assert(call(1,file,(long)"hello",5)==5 && call(8,file,0,0)==0);
+    assert(posix_socket_message(KILONS_SYS_SOCKETPAIR,AF_UNIX,SOCK_STREAM,0,
+                                (long)pair,0,0)==0);
+    struct kilons_iovec iov={(uintptr_t)"X",1};
+    union {uint64_t align;unsigned char bytes[24];} control={0};
+    struct kilons_cmsghdr header={20,SOL_SOCKET,KILONS_SCM_RIGHTS};
+    memcpy(control.bytes,&header,sizeof header);
+    memcpy(control.bytes+sizeof header,&file,sizeof file);
+    struct kilons_msghdr msg={.iov=(uintptr_t)&iov,.iovlen=1,
+                              .control=(uintptr_t)&control,.controllen=sizeof control};
+    assert(posix_socket_message(KILONS_SYS_SENDMSG,pair[0],(long)&msg,0,0,0,0)==1);
+    assert(call(3,file,0,0)==0); /* The queued reference keeps the file open. */
+    char byte=0; iov=(struct kilons_iovec){(uintptr_t)&byte,1};
+    memset(&control,0,sizeof control);
+    msg=(struct kilons_msghdr){.iov=(uintptr_t)&iov,.iovlen=1,
+                              .control=(uintptr_t)&control,.controllen=sizeof control};
+    assert(posix_socket_message(KILONS_SYS_RECVMSG,pair[1],(long)&msg,
+                                KILONS_MSG_CMSG_CLOEXEC,0,0,0)==1 && byte=='X');
+    int received=-1;
+    memcpy(&received,control.bytes+sizeof header,sizeof received);
+    assert(received>=0 && call(72,received,F_GETFD,0)==FD_CLOEXEC);
+    char text[6]={0};
+    assert(call(0,received,(long)text,5)==5 && !strcmp(text,"hello"));
+    assert(call(3,received,0,0)==0);
+    /* A plain read discards queued rights, and a short control buffer reports truncation. */
+    file=(int)call(2,(long)"/tmp/rights-test",O_RDONLY,0);
+    assert(file>=0);
+    iov=(struct kilons_iovec){(uintptr_t)"Y",1};
+    memcpy(control.bytes,&header,sizeof header);
+    memcpy(control.bytes+sizeof header,&file,sizeof file);
+    msg=(struct kilons_msghdr){.iov=(uintptr_t)&iov,.iovlen=1,
+                              .control=(uintptr_t)&control,.controllen=sizeof control};
+    assert(posix_socket_message(KILONS_SYS_SENDMSG,pair[0],(long)&msg,0,0,0,0)==1);
+    iov=(struct kilons_iovec){(uintptr_t)&byte,1};
+    msg=(struct kilons_msghdr){.iov=(uintptr_t)&iov,.iovlen=1};
+    assert(posix_socket_message(KILONS_SYS_RECVMSG,pair[1],(long)&msg,0,0,0,0)==1);
+    assert((msg.flags&KILONS_MSG_CTRUNC) && byte=='Y');
+    assert(call(3,file,0,0)==0 && call(3,pair[0],0,0)==0 && call(3,pair[1],0,0)==0);
+    assert(call(87,(long)"/tmp/rights-test",0,0)==0);
+}
 int main(void) {
     assert(process_create_child(1,0) && process_start(1));
     process_set_reaper(1);
     assert(process_create_child(2,1));
     ramfs_init();vfs_init();
     posix_task_begin(1);
+    rights_test();
     assert(call(105,0,0,0)==-1 && call(106,0,0,0)==-1);
     assert(call(117,1000,0,0)==0 && call(119,1000,0,0)==0);
     posix_exec_ids(04000,0,0);

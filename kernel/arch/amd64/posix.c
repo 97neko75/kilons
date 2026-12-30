@@ -2,24 +2,34 @@
 #include <stddef.h>
 #include <kilons/vfs.h>
 #include <kilons/identity.h>
+#include <kilons/boot_module.h>
+#pragma weak boot_module_installer_requested
 #include "../../../include/fcntl_flags.h"
 #include <kilons/record_lock.h>
 #include "../../../include/sys/stat.h"
 #include <kilons/console.h>
+#ifdef KILONS_HOST_TEST
+#define console_tty_putc console_putc
+#endif
 #include <kilons/posix.h>
+#include "../../../include/sys/soundcard.h"
 #include <kilons/vm.h>
 #include <kilons/keyboard.h>
 #include <kilons/input.h>
 #include <sys/fb.h>
+#include "../../../include/sys/virtio_gpu.h"
 #include <kilons/ring3.h>
 #include <kilons/power.h>
 #include <kilons/process.h>
 #include <kilons/memory.h>
 #include <kilons/interrupt.h>
+#include <kilons/net.h>
 #include <kilons/kerrno.h>
 #include <kilons/heap.h>
 #include <kilons/version.h>
 #include "../../../include/uname_abi.h"
+#include "../../../include/boot_log.h"
+#include "../../../include/identity_abi.h"
 #include "../../../include/signal_numbers.h"
 /* Prototype int 0x80 ABI. POSIX specifies semantics, not syscall numbers. */
 #define ENOSYS 38
@@ -38,11 +48,11 @@
 #define EPIPE 32
 #define ESPIPE 29
 #define TASK_IO_INITIAL_SLOTS 16U
+#include "../../../include/block_identity.h"
 #include "../../../include/local_socket.h"
 #include "../../../include/internet_socket.h"
 #include "../../../include/resource_abi.h"
 #include "../../../include/usage_abi.h"
-#include "local_socket.h"
 struct task_fd { int backend; unsigned mode; int used; };
 struct tty_deadline {uint64_t start,sequence;bool armed;};
 struct task_io {
@@ -67,6 +77,7 @@ struct kernel_pipe {
 };
 static struct kernel_pipe pipes[PIPE_SLOTS];
 #include "fifo.h"
+#include "local_socket.h"
 static int pipe_id(int backend) {
     if(backend>=0) {
         struct fifo_open *f=fifo_for(backend);
@@ -123,6 +134,7 @@ static int pipe_write_data(int backend,const char *buffer,unsigned size,bool ato
     p->count+=n;return (int)n;
 }
 
+static void store_user(uint64_t,const void *,size_t);
 static unsigned terminal_flags[3];
 static const char *terminal_sequence="";
 /* The keyboard driver reports local key events. The terminal delivers CSI
@@ -167,8 +179,16 @@ static int find_free_fd(unsigned minimum) {
     }
     return -EMFILE;
 }
+static unsigned descriptor_flags(uint64_t);
+static void store_user(uint64_t,const void *,size_t);
+static int user_range(uint64_t,uint64_t,int);
+#include "pty.inc"
 static struct task_io *lookup_io(uint32_t pid) {
     for(unsigned i=0;i<io_capacity;i++)if(io[i].pid==pid && pid)return &io[i];
+    /* Threads share the leader's descriptor table, cwd and credentials. */
+    uint32_t group=process_thread_group(pid);
+    if(group && group!=pid)
+        for(unsigned i=0;i<io_capacity;i++)if(io[i].pid==group)return &io[i];
     return NULL;
 }
 static bool grow_task_io(void) {
@@ -322,11 +342,22 @@ bool posix_io_should_wait(uint32_t pid,uint64_t fd,bool write,uint64_t bytes){
     struct task_io *task=lookup_io(pid);
     if(!task || fd>=task->fd_capacity || !task->fd[fd].used || !bytes)return false;
     int backend=task->fd[fd].backend,id=pipe_id(backend);
+    unsigned side;
+    struct pty_pair *pty=pty_for(backend,&side);
+    if(pty) {
+        if(pty->flags[side]&O_NONBLOCK)return false;
+        short ready=pty_poll(backend,write?POLLOUT:POLLIN);
+        return !(ready&(write?POLLOUT:POLLIN)) && !(ready&(POLLHUP|POLLERR));
+    }
     if(!write && backend==-1)return terminal_wait(&task->input_timer,bytes);
     struct endpoint *s=endpoint(backend);
     if(s)return !(s->flags&O_NONBLOCK) && !(write?socket_can_write(s):socket_can_read(s));
     if(!write && vfs_device_kind(backend)==3)
         return !vfs_get_nonblock(backend) && !input_ready();
+    if(!write && vfs_device_kind(backend)==4)
+        return !vfs_get_nonblock(backend) && !vfs_audio_readable(backend);
+    if(write && vfs_device_kind(backend)==4)
+        return !vfs_get_nonblock(backend) && !vfs_audio_writable(backend);
     if(id<0 || !pipe_accepts(backend,write))return false;
     struct kernel_pipe *p=&pipes[id];
     if(pipe_nonblock(backend))return false;
@@ -347,7 +378,8 @@ int posix_poll(uint32_t pid,struct pollfd *fds,unsigned count,bool selecting) {
             const short readable=POLLIN|POLLRDNORM;
             const short writable=POLLOUT|POLLWRNORM;
             short available=0;
-            if(endpoint(backend))events=socket_poll(endpoint(backend),fds[i].events,selecting);
+            if(pty_for(backend,NULL))events=pty_poll(backend,fds[i].events);
+            else if(endpoint(backend))events=socket_poll(endpoint(backend),fds[i].events,selecting);
             else if(id>=0) {
                 struct kernel_pipe *p=&pipes[id];
                 if(pipe_accepts(backend,true)) {
@@ -361,6 +393,10 @@ int posix_poll(uint32_t pid,struct pollfd *fds,unsigned count,bool selecting) {
                 }
             } else if(backend==-1) {
                 if(terminal_ready())available=readable;
+                available|=writable;
+            } else if(vfs_device_kind(backend)==4) {
+                if(vfs_audio_readable(backend))available|=readable;
+                if(vfs_audio_writable(backend))available=writable;
             } else if(vfs_device_kind(backend)==3) {
                 if(input_ready())available=readable;
             } else if(backend>=0)available=readable|writable;
@@ -399,7 +435,8 @@ static int fd_release(unsigned fd) {
         int rc=close_description(backend);
         if(rc<0){int err=vfs_errno();return -(err?err:EBADF);}
         if(locked){record_close(task_pid,file);if(last)record_close(-backend,file);}
-    } else if(pipe_id(backend)>=0)pipe_release(backend);
+    } else if(pty_for(backend,NULL))pty_unref(backend);
+    else if(pipe_id(backend)>=0)pipe_release(backend);
     else if(endpoint(backend))socket_release(endpoint(backend));
     task_fds[fd].used=0;
     if(active_io)active_io->fd_flags[fd]=0;
@@ -432,9 +469,10 @@ void posix_task_end(void) {
 void posix_task_activate(uint32_t pid) {
     task_active=0;task_fds=NULL;task_pid=0;active_io=NULL;
     vfs_set_credentials(0,0);
-    for(unsigned i=0;i<io_capacity;i++) if(io[i].pid==pid && pid) {
-        task_fds=io[i].fd;task_pid=pid;task_active=1;active_io=&io[i];
-        vfs_set_credentials(io[i].uid,io[i].gid);return;
+    struct task_io *entry=lookup_io(pid);
+    if(entry && pid) {
+        task_fds=entry->fd;task_pid=pid;task_active=1;active_io=entry;
+        vfs_set_credentials(entry->uid,entry->gid);return;
     }
 }
 bool posix_task_begin(uint32_t pid) {
@@ -456,11 +494,13 @@ bool posix_task_begin(uint32_t pid) {
     if(slot->cwd_fd>=0 && vfs_cwd_retain(slot->cwd_fd)<0) {
         posix_task_activate(0);clear_task_io(slot);return false;
     }
-    slot->uid=parent?parent->uid:KILONS_SESSION_UID;
-    slot->gid=parent?parent->gid:KILONS_SESSION_GID;
+    bool installer=!parent && boot_module_installer_requested && boot_module_installer_requested();
+    slot->uid=parent?parent->uid:installer?0:KILONS_SESSION_UID;
+    slot->gid=parent?parent->gid:installer?0:KILONS_SESSION_GID;
     slot->ruid=parent?parent->ruid:slot->uid;
     slot->rgid=parent?parent->rgid:slot->gid;
-    slot->suid=slot->uid;slot->sgid=slot->gid;
+    slot->suid=parent?parent->suid:slot->uid;
+    slot->sgid=parent?parent->sgid:slot->gid;
     slot->mask=parent?parent->mask:0022;
     for(unsigned i=0;i<active_io->fd_capacity;i++) {task_fds[i].used=0;task_fds[i].mode=0;task_fds[i].backend=-1;active_io->fd_flags[i]=0;}
     /* Standard terminal descriptors are task-local. */
@@ -537,18 +577,21 @@ bool posix_task_clone(uint32_t parent,uint32_t child) {
             for(unsigned j=0;j<i;j++)if(dst->fd[j].used) {
                 int prior=dst->fd[j].backend;
                 if(prior>=0)(void)close_description(prior);
+                else if(pty_for(prior,NULL))pty_unref(prior);
                 else if(pipe_id(prior)>=0)pipe_release(prior);
                 else if(endpoint(prior))socket_release(endpoint(prior));
             }
             if(dst->cwd_fd>=0)(void)vfs_cwd_release(dst->cwd_fd);
             clear_task_io(dst);return false;
         }
-        if(pipe_id(backend)>=0)pipe_retain(backend);
+        if(pty_for(backend,NULL))pty_ref(backend);
+        else if(pipe_id(backend)>=0)pipe_retain(backend);
         else if(endpoint(backend))endpoint(backend)->refs++;
     }
     return true;
 }
 void posix_task_discard(uint32_t pid) {
+    if(process_thread_group(pid) && process_thread_group(pid)!=pid)return;
     record_exit(pid);
     struct task_io *entry=lookup_io(pid);
     if(!entry)return;
@@ -558,6 +601,7 @@ void posix_task_discard(uint32_t pid) {
         int locked=backend>=0 && vfs_lock_file(backend,&file);
         int last=locked && vfs_last_reference(backend);
         if(backend>=0)(void)close_description(backend);
+        else if(pty_for(backend,NULL))pty_unref(backend);
         else if(pipe_id(backend)>=0)pipe_release(backend);
         else if(endpoint(backend))socket_release(endpoint(backend));
         if(locked){record_close(pid,file);if(last)record_close(-backend,file);}
@@ -667,6 +711,23 @@ long posix_openat(int dirfd,uint64_t name,uint64_t flags,unsigned mode) {
         vf=VFS_READ|VFS_EXEC;
         if(access==O_SEARCH)vf|=VFS_DIRECTORY;
     }
+    if(pty_path(full)) {
+        if(access!=2 || (flags&(O_CREAT|O_TRUNC|O_DIRECTORY)))return -EINVAL;
+        return pty_open_path(full,vf,(unsigned)flags);
+    }
+    {
+        const char console[]="/dev/console";
+        unsigned i=0;
+        while(console[i] && full[i]==console[i])i++;
+        if(!console[i] && !full[i]) {
+            if(access>2 || (flags&(O_CREAT|O_TRUNC|O_DIRECTORY)))return -EINVAL;
+            int fd=find_free_fd(0);
+            if(fd<0)return fd;
+            task_fds[fd]=(struct task_fd){-1,vf,1};
+            active_io->fd_flags[fd]=descriptor_flags(flags);
+            return fd;
+        }
+    }
     int free_fd=find_free_fd(0);
     if(free_fd<0)return free_fd;
     if((flags&0300)==0300)vf|=VFS_EXCLUSIVE;
@@ -683,6 +744,10 @@ long posix_openat(int dirfd,uint64_t name,uint64_t flags,unsigned mode) {
     } else if((flags&O_TRUNC) && vfs_ftruncate(backend,0)<0) {
         int err=vfs_errno();
         (void)vfs_close(backend);return -(long)err;
+    }
+    if(flags&O_TRUNC) {
+        struct vfs_info info;
+        if(vfs_fstat(backend,&info)==0)ring3_shared_file_truncate(info.dev,info.ino,0);
     }
     task_fds[free_fd].backend=backend;
     task_fds[free_fd].mode=(access==O_SEARCH || access==O_EXEC)?access:vf;
@@ -808,7 +873,12 @@ static long transfer(bool writing,uint64_t a,uint64_t b,uint64_t c,bool pipe_ato
      * later invalid page. Never touch bytes outside validated pages. */
     uint64_t done=0;
     int backend=task_fds[a].backend;
-    if(writing && (backend==-2 || backend==-3)) {
+    if(pty_for(backend,NULL)) {
+        uint64_t part=4096U-(b&4095U);
+        if(part>c)part=c;
+        return pty_transfer(backend,writing,b,part);
+    }
+    if(writing && terminal_backend(backend)) {
         int job_control=posix_terminal_write_check(task_pid);
         if(job_control)return job_control;
     }
@@ -861,8 +931,8 @@ static long transfer(bool writing,uint64_t a,uint64_t b,uint64_t c,bool pipe_ato
         char *buffer=(char *)(uintptr_t)address;
         int result=0;
         if(writing) {
-            if(backend==-2 || backend==-3) {
-                for(uint64_t j=0;j<count;j++)console_putc(buffer[j]);
+            if(terminal_backend(backend)) {
+                for(uint64_t j=0;j<count;j++)console_tty_putc(buffer[j]);
                 result=(int)count;
             } else if(pipe_id(backend)>=0) {
                 result=pipe_write_data(backend,buffer,(unsigned)count,false);
@@ -892,8 +962,17 @@ static long transfer(bool writing,uint64_t a,uint64_t b,uint64_t c,bool pipe_ato
             if(pipe_id(backend)>=0) {
                 result=pipe_read_data(backend,buffer,(unsigned)count);
             } else {
+                struct vfs_info before={0};
+                int regular=vfs_fstat(backend,&before)==0 && !before.is_dir &&
+                            !vfs_fifo_inode(backend) && !vfs_device_kind(backend);
                 result=vfs_read(backend,buffer,(size_t)count);
                 if(result<0)result=-vfs_errno();
+                else if(result>0 && regular) {
+                    int64_t end=vfs_offset(backend);
+                    if(end>=result)
+                        ring3_shared_file_read(before.dev,before.ino,
+                                               (uint64_t)(end-result),buffer,(uint64_t)result);
+                }
             }
         }
         if(result<=0)return done?(long)done:result;
@@ -1020,7 +1099,7 @@ long posix_vector_io(bool writing,int fd,uint64_t vector,int count,int64_t offse
 /* IPv4 loopback uses the standard sockaddr_in byte layout. Addresses are
  * kept as four network-order bytes in a uint32_t on AMD64. */
 #define IPV4_LOOPBACK 0x0100007fU
-#define UDP_PACKET_LIMIT SOCKET_CAPACITY
+#define UDP_PACKET_LIMIT NET_UDP_MAX
 static unsigned next_ephemeral=49152;
 static int ipv4_address(uint64_t address,uint64_t size,uint32_t *ip,unsigned *port) {
     if(size<16)return -EINVAL;
@@ -1054,23 +1133,52 @@ static bool ipv4_port_used(struct endpoint *self,unsigned type,uint32_t ip,unsig
     }
     return false;
 }
+/* sockaddr addresses are stored as network-order bytes on AMD64. */
+static uint32_t ipv4_host(uint32_t address) { return __builtin_bswap32(address); }
+static bool ipv4_loopback(uint32_t address) { return net_is_loopback(ipv4_host(address)); }
+static int ipv4_net_bind(struct endpoint *s,uint32_t ip,unsigned port) {
+    if(s->net_attached)return 0;
+    if(!net_ready() || ipv4_loopback(ip))return -101;
+    int handle;
+    if(s->type==SOCK_DGRAM)handle=net_udp_bind(ipv4_host(ip),(uint16_t)port);
+    else {
+        handle=net_tcp_open();
+        if(handle>=0) {
+            int rc=net_tcp_bind(handle,ipv4_host(ip),(uint16_t)port);
+            if(rc<0){net_tcp_close(handle);return rc;}
+        }
+    }
+    if(handle<0)return handle;
+    s->net_handle=handle;s->net_attached=true;
+    return 0;
+}
 static int ipv4_bind(struct endpoint *s,uint32_t ip,unsigned port) {
-    if(ip && ip!=IPV4_LOOPBACK)return -99;
+    if(ip && ip!=IPV4_LOOPBACK && !net_is_loopback(ipv4_host(ip)) &&
+       (!net_ready() || ipv4_host(ip)!=net_config_get().address))return -99;
     if(s->local_port)return -22;
-    if(!port) {
+    bool automatic=!port;
+    if(automatic) {
         unsigned attempts=16384;
         do {
             port=next_ephemeral++;
             if(next_ephemeral>65535)next_ephemeral=49152;
-            if(!ipv4_port_used(s,s->type,ip,port))break;
+            if(!ipv4_port_used(s,s->type,ip,port)) {
+                int rc=net_ready() && !ipv4_loopback(ip)?ipv4_net_bind(s,ip,port):0;
+                if(rc==0)break;
+                if(rc!=-98)return rc;
+            }
             port=0;
         }while(--attempts);
         if(!port)return -98;
     } else if(ipv4_port_used(s,s->type,ip,port))return -98;
+    if(!automatic && net_ready() && !ipv4_loopback(ip)) {
+        int rc=ipv4_net_bind(s,ip,port);
+        if(rc<0)return rc;
+    }
     s->local_addr=ip;s->local_port=port;s->state=SOCK_BOUND;return 0;
 }
 static struct endpoint *udp_destination(uint32_t ip,unsigned port,uint32_t source,unsigned source_port) {
-    if(ip!=IPV4_LOOPBACK)return NULL;
+    if(!ipv4_loopback(ip))return NULL;
     for(unsigned i=0;i<SOCKET_PAIRS*2;i++) {
         struct endpoint *s=&sockets[i];
         if(!s->refs || s->family!=AF_INET || s->type!=SOCK_DGRAM ||
@@ -1088,38 +1196,72 @@ static long datagram_io(struct endpoint *s,bool writing,uint64_t buf,uint64_t si
         if(address){int rc=ipv4_address(address,length,&ip,&port);if(rc<0)return rc;}
         else if(s->state!=SOCK_CONNECTED)return -89;
         if(!ip)ip=IPV4_LOOPBACK;
-        if(ip!=IPV4_LOOPBACK)return -101;
         if(!port)return -22;
         if(size>UDP_PACKET_LIMIT)return -90;
         if(size && !user_range(buf,size,0))return -EFAULT;
         if(!s->local_port){int rc=ipv4_bind(s,0,0);if(rc<0)return rc;}
+        if(!ipv4_loopback(ip)) {
+            int rc=ipv4_net_bind(s,s->local_addr,s->local_port);
+            if(rc<0)return rc;
+            return net_udp_sendto(s->net_handle,(const void *)(uintptr_t)buf,(size_t)size,
+                                  ipv4_host(ip),(uint16_t)port);
+        }
         uint32_t source=s->local_addr?s->local_addr:IPV4_LOOPBACK;
         struct endpoint *dst=udp_destination(ip,port,source,s->local_port);
         /* UDP drops packets for absent or full receivers. */
-        if(!dst || dst->packet_count==16 || size>SOCKET_CAPACITY-dst->count)return (long)size;
+        if(!dst || dst->packet_count==16 || size>NET_UDP_MAX-dst->count)return (long)size;
         unsigned tail=(dst->packet_head+dst->packet_count)%16;
         dst->packets[tail].length=(unsigned)size;dst->packets[tail].address=source;
         dst->packets[tail].port=s->local_port;
         const unsigned char *src=(const unsigned char *)(uintptr_t)buf;
-        for(unsigned i=0;i<size;i++)dst->bytes[(dst->head+dst->count+i)%SOCKET_CAPACITY]=src[i];
+        for(unsigned i=0;i<size;i++)dst->bytes[(dst->head+dst->count+i)%NET_UDP_MAX]=src[i];
         dst->count+=(unsigned)size;dst->packet_count++;return (long)size;
     }
-    if(!s->packet_count)return -EAGAIN;
+    if(!s->packet_count) {
+        if(!s->net_attached)return -EAGAIN;
+        size_t cap=size>NET_UDP_MAX?NET_UDP_MAX:(size_t)size;
+        if(cap && !user_range(buf,cap,1))return -EFAULT;
+        struct net_peer source={0};
+        int rc=net_udp_recvfrom(s->net_handle,(void *)(uintptr_t)buf,cap,&source,
+                                (flags&MSG_PEEK)!=0);
+        if(rc>=0 && address) {
+            int name_rc=ipv4_name(address,length,ipv4_host(source.address),source.port);
+            if(name_rc<0)return name_rc;
+        }
+        return rc;
+    }
     unsigned index=s->packet_head,full=s->packets[index].length;
     unsigned copied=size<full?(unsigned)size:full;
     if(copied && !user_range(buf,copied,1))return -EFAULT;
     if(address){int rc=ipv4_name(address,length,s->packets[index].address,s->packets[index].port);
         if(rc<0)return rc;}
     unsigned char *dst=(unsigned char *)(uintptr_t)buf;
-    for(unsigned i=0;i<copied;i++)dst[i]=s->bytes[(s->head+i)%SOCKET_CAPACITY];
+    for(unsigned i=0;i<copied;i++)dst[i]=s->bytes[(s->head+i)%NET_UDP_MAX];
     if(!(flags&MSG_PEEK)) {
-        s->head=(s->head+full)%SOCKET_CAPACITY;s->count-=full;
+        s->head=(s->head+full)%NET_UDP_MAX;s->count-=full;
         s->packet_head=(index+1)%16;s->packet_count--;
     }
     return (long)copied;
 }
 static long internet_socket_call(uint64_t nr,struct endpoint *s,uint64_t b,uint64_t c,uint64_t d) {
+    int status=socket_net_update(s);
+    if(nr==KILONS_SYS_CONNECT && s->connect_pending) {
+        if(status<0) {
+            s->connect_pending=false;socket_net_close(s);s->state=SOCK_BOUND;
+            return status;
+        }
+        if(s->state==SOCK_CONNECTED){s->connect_pending=false;return 0;}
+        return -EAGAIN;
+    }
     if(nr==KILONS_SYS_GETSOCKNAME || nr==KILONS_SYS_GETPEERNAME) {
+        if(status<0 && nr==KILONS_SYS_GETPEERNAME)return status;
+        if(s->net_attached && s->type==SOCK_STREAM && s->state==SOCK_CONNECTED) {
+            struct net_peer local={0},remote={0};
+            if(!net_tcp_name(s->net_handle,&local,&remote)) {
+                s->local_addr=ipv4_host(local.address);s->local_port=local.port;
+                s->remote_addr=ipv4_host(remote.address);s->remote_port=remote.port;
+            }
+        }
         if(nr==KILONS_SYS_GETPEERNAME && s->state!=SOCK_CONNECTED)return -107;
         return ipv4_name(b,c,nr==KILONS_SYS_GETPEERNAME?s->remote_addr:s->local_addr,
                          nr==KILONS_SYS_GETPEERNAME?s->remote_port:s->local_port);
@@ -1130,13 +1272,38 @@ static long internet_socket_call(uint64_t nr,struct endpoint *s,uint64_t b,uint6
         if(s->state!=SOCK_BOUND && s->state!=SOCK_LISTENING)return -22;
         int backlog=(int)b;
         s->backlog=backlog<=0?1U:(unsigned)backlog>KILONS_LISTEN_MAX?KILONS_LISTEN_MAX:(unsigned)backlog;
+        if(s->net_attached) {
+            int rc=net_tcp_listen(s->net_handle,s->backlog);
+            if(rc<0)return rc;
+        }
         s->state=SOCK_LISTENING;return 0;
     }
     if(nr==KILONS_SYS_ACCEPT || nr==KILONS_SYS_ACCEPT4) {
         if(s->type!=SOCK_STREAM || s->state!=SOCK_LISTENING)return -22;
         unsigned flags=nr==KILONS_SYS_ACCEPT4?(unsigned)d:0;
         if(flags&~(SOCK_CLOEXEC|SOCK_CLOFORK|SOCK_NONBLOCK))return -EINVAL;
-        if(!s->queued)return -EAGAIN;
+        if(!s->queued) {
+            if(!s->net_attached)return -EAGAIN;
+            int fd=find_free_fd(0);if(fd<0)return fd;
+            int index=socket_allocate();if(index<0)return -K_ENFILE;
+            struct net_peer remote={0},local={0};
+            int handle=net_tcp_accept(s->net_handle,&remote);
+            if(handle<0)return handle;
+            struct endpoint *accepted=&sockets[index];
+            accepted->refs=1;accepted->family=AF_INET;accepted->type=SOCK_STREAM;
+            accepted->state=SOCK_CONNECTED;accepted->accepted=true;
+            accepted->net_attached=true;accepted->net_handle=handle;
+            (void)net_tcp_name(handle,&local,NULL);
+            accepted->local_addr=ipv4_host(local.address);accepted->local_port=local.port;
+            accepted->remote_addr=ipv4_host(remote.address);accepted->remote_port=remote.port;
+            if(b) {
+                int rc=ipv4_name(b,c,accepted->remote_addr,accepted->remote_port);
+                if(rc<0){socket_release(accepted);return rc;}
+            }
+            accepted->flags=flags&SOCK_NONBLOCK;
+            task_fds[fd]=(struct task_fd){SOCKET_BASE-index,VFS_READ|VFS_WRITE,1};
+            active_io->fd_flags[fd]=descriptor_flags(flags);return fd;
+        }
         int fd=find_free_fd(0);if(fd<0)return fd;
         unsigned index=s->pending[s->queue_head];
         if(index>=SOCKET_PAIRS*2)return -K_EIO;
@@ -1155,12 +1322,27 @@ static long internet_socket_call(uint64_t nr,struct endpoint *s,uint64_t b,uint6
         return ipv4_bind(s,ip,port);
     }
     if(s->type==SOCK_STREAM && s->state==SOCK_CONNECTED)return -106;
+    if(s->state==SOCK_CONNECTING)return -115;
     if(s->state!=SOCK_NEW && s->state!=SOCK_BOUND &&
        !(s->type==SOCK_DGRAM && s->state==SOCK_CONNECTED))return -22;
     if(!ip)ip=IPV4_LOOPBACK;
-    if(ip!=IPV4_LOOPBACK)return -101;
     if(!port)return -22;
-    if(!s->local_port){rc=ipv4_bind(s,0,0);if(rc<0)return rc;}
+    if(!s->local_port){rc=ipv4_bind(s,ipv4_loopback(ip)?ip:0,0);if(rc<0)return rc;}
+    if(!ipv4_loopback(ip)) {
+        rc=ipv4_net_bind(s,s->local_addr,s->local_port);
+        if(rc<0)return rc;
+        if(s->type==SOCK_DGRAM) {
+            rc=net_udp_connect(s->net_handle,ipv4_host(ip),(uint16_t)port);
+            if(rc<0)return rc;
+            s->remote_addr=ip;s->remote_port=port;s->state=SOCK_CONNECTED;return 0;
+        }
+        rc=net_tcp_connect(s->net_handle,ipv4_host(ip),(uint16_t)port);
+        if(rc!=-115){socket_net_close(s);return rc;}
+        s->remote_addr=ip;s->remote_port=port;s->state=SOCK_CONNECTING;
+        if(s->flags&O_NONBLOCK)return -115;
+        s->connect_pending=true;return -EAGAIN;
+    }
+    socket_net_close(s);
     if(s->type==SOCK_DGRAM) {
         if(!s->local_addr)s->local_addr=IPV4_LOOPBACK;
         s->remote_addr=ip;s->remote_port=port;s->state=SOCK_CONNECTED;return 0;
@@ -1220,6 +1402,10 @@ static int unix_name(uint64_t addr,uint64_t lenptr,const char *path)
     return 0;
 }
 
+static struct kilons_ucred socket_credentials(void)
+{
+    return (struct kilons_ucred){(int)process_thread_group(task_pid),active_io->uid,active_io->gid};
+}
 static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
     if(nr==KILONS_SYS_SOCKET) {
@@ -1231,7 +1417,7 @@ static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         int fd=find_free_fd(0);if(fd<0)return fd;
         int index=socket_allocate();if(index<0)return -K_ENFILE;
         struct endpoint *s=&sockets[index];s->refs=1;s->flags=b&SOCK_NONBLOCK;
-        s->family=(unsigned)a;s->type=type;
+        s->family=(unsigned)a;s->type=type;s->owner=socket_credentials();
         task_fds[fd]=(struct task_fd){SOCKET_BASE-index,VFS_READ|VFS_WRITE,1};
         active_io->fd_flags[fd]=descriptor_flags(b);return fd;
     }
@@ -1247,7 +1433,7 @@ static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         if(s->state!=SOCK_BOUND && s->state!=SOCK_LISTENING)return -22;
         int backlog=(int)b;
         s->backlog=backlog<=0?1U:(unsigned)backlog>KILONS_LISTEN_MAX?KILONS_LISTEN_MAX:(unsigned)backlog;
-        s->state=SOCK_LISTENING;return 0;
+        s->owner=socket_credentials();s->state=SOCK_LISTENING;return 0;
     }
     if(nr==KILONS_SYS_BIND || nr==KILONS_SYS_CONNECT) {
         if(nr==KILONS_SYS_BIND && s->state!=SOCK_NEW)return -22;
@@ -1280,6 +1466,8 @@ static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
         struct endpoint *other=peer(s);
         if(other->refs)return -K_ENFILE;
         other->refs=1;other->state=SOCK_CONNECTED;
+        s->owner=socket_credentials();s->peer_cred=l->owner;
+        other->owner=l->owner;other->peer_cred=s->owner;
         s->state=SOCK_CONNECTED;s->waiting_listener=-1;
         for(unsigned i=0;i<sizeof other->address;i++){other->address[i]=l->address[i];if(!other->address[i])break;}
         unsigned tail=(l->queue_head+l->queued)%KILONS_LISTEN_MAX;
@@ -1304,8 +1492,12 @@ static long unix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64
     return -ENOSYS;
 }
 
+#include "socket_message.inc"
+
 long posix_socket_message(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
     if(!task_active)return -ENOSYS;
+    if(nr==KILONS_SYS_SENDMSG || nr==KILONS_SYS_RECVMSG)
+        return posix_stream_message(nr==KILONS_SYS_RECVMSG,(int)a,b,(unsigned)c);
     if(nr==KILONS_SYS_SOCKET || nr==KILONS_SYS_BIND || nr==KILONS_SYS_LISTEN ||
        nr==KILONS_SYS_CONNECT || nr==KILONS_SYS_ACCEPT || nr==KILONS_SYS_ACCEPT4 ||
        nr==KILONS_SYS_GETSOCKNAME || nr==KILONS_SYS_GETPEERNAME)
@@ -1325,7 +1517,7 @@ long posix_socket_message(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t 
             side->refs=1;side->count=side->head=0;
             side->flags=b&SOCK_NONBLOCK;
             side->shut_read=side->shut_write=false;
-            side->state=SOCK_CONNECTED;
+            side->state=SOCK_CONNECTED;side->owner=side->peer_cred=socket_credentials();
             task_fds[fds[i]]=(struct task_fd){SOCKET_BASE-index-i,VFS_READ|VFS_WRITE,1};
             active_io->fd_flags[fds[i]]=descriptor_flags(b);
         }
@@ -1346,15 +1538,29 @@ long posix_socket_message(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t 
         if(!user_range(e,sizeof(unsigned),1))return -EFAULT;
         unsigned size=0;
         for(unsigned i=0;i<sizeof size;i++)((unsigned char *)&size)[i]=((const unsigned char *)(uintptr_t)e)[i];
+        if(c==SO_PEERCRED) {
+            if(side->family!=AF_UNIX || side->state!=SOCK_CONNECTED)return -107;
+            if(size>sizeof(side->peer_cred))size=sizeof(side->peer_cred);
+            if(size && !user_range(d,size,1))return -EFAULT;
+            store_user(d,&side->peer_cred,size);store_user(e,&size,sizeof size);return 0;
+        }
+        if(size>sizeof(int))size=sizeof(int);
+        if(size && !user_range(d,size,1))return -EFAULT;
         int value;
         switch(c) {
         case SO_TYPE:value=(int)side->type;break;
-        case SO_ERROR:value=0;break;
+        case SO_ERROR: {
+            int rc=side->net_attached && side->type==SOCK_DGRAM ?
+                net_udp_take_error(side->net_handle) : socket_net_update(side);
+            value=rc<0?-rc:0;
+            if(rc<0 && side->net_attached && side->type==SOCK_STREAM) {
+                socket_net_close(side);side->connect_pending=false;side->state=SOCK_BOUND;
+            }
+            break;
+        }
         case SO_RCVBUF:case SO_SNDBUF:value=SOCKET_CAPACITY;break;
         default:return -92;
         }
-        if(size>sizeof value)size=sizeof value;
-        if(size && !user_range(d,size,1))return -EFAULT;
         store_user(d,&value,size);
         store_user(e,&size,sizeof size);
         return 0;
@@ -1379,10 +1585,121 @@ long posix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,u
 
 long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
     if(!task_active) return -ENOSYS;
+    if(nr==KILONS_SYS_BOOT_LOG) {
+#ifdef KILONS_HOST_TEST
+        (void)a;(void)b;(void)c;
+        return -ENOSYS;
+#else
+        if(c>4096)return -EINVAL;
+        if(!c)return 0;
+        if(!user_range(b,c,1))return -EFAULT;
+        char bytes[256];
+        size_t n=console_log_read((size_t)a,bytes,c<sizeof bytes?(size_t)c:sizeof bytes);
+        if(n)store_user(b,bytes,n);
+        return (long)n;
+#endif
+    }
+    if(nr==KILONS_SYS_GETENTROPY) {
+        if(b>256)return -EINVAL;
+        if(!b)return 0;
+        if(!user_range(a,b,1))return -EFAULT;
+        unsigned eax=1,ebx,ecx,edx;
+        __asm__ volatile("cpuid" : "+a"(eax),"=b"(ebx),"=c"(ecx),"=d"(edx));
+        if(!(ecx&(1U<<30)))return -K_EIO;
+        unsigned char bytes[256];
+        for(unsigned i=0;i<b;) {
+            uint64_t value=0;
+            unsigned char ready=0;
+            for(unsigned attempt=0;attempt<10 && !ready;attempt++)
+                __asm__ volatile("rdrand %0; setc %1" : "=r"(value),"=qm"(ready) :: "cc");
+            if(!ready)return -K_EIO;
+            for(unsigned j=0;j<8 && i<b;j++,i++)bytes[i]=(unsigned char)(value>>(j*8));
+        }
+        store_user(a,bytes,(size_t)b);
+        return 0;
+    }
+    if(nr==KILONS_SYS_GETRESUID || nr==KILONS_SYS_GETRESGID) {
+        if(!user_range(a,sizeof(uint32_t),1) || !user_range(b,sizeof(uint32_t),1) ||
+           !user_range(c,sizeof(uint32_t),1))return -EFAULT;
+        uint32_t real=nr==KILONS_SYS_GETRESUID?active_io->ruid:active_io->rgid;
+        uint32_t effective=nr==KILONS_SYS_GETRESUID?active_io->uid:active_io->gid;
+        uint32_t saved=nr==KILONS_SYS_GETRESUID?active_io->suid:active_io->sgid;
+        store_user(a,&real,sizeof real);store_user(b,&effective,sizeof effective);
+        store_user(c,&saved,sizeof saved);
+        return 0;
+    }
+    if(nr==KILONS_SYS_SETRESUID || nr==KILONS_SYS_SETRESGID) {
+        int group=nr==KILONS_SYS_SETRESGID;
+        uint32_t *real=group?&active_io->rgid:&active_io->ruid;
+        uint32_t *effective=group?&active_io->gid:&active_io->uid;
+        uint32_t *saved=group?&active_io->sgid:&active_io->suid;
+        uint32_t values[]={(uint32_t)a,(uint32_t)b,(uint32_t)c};
+        if(active_io->uid!=0) {
+            for(unsigned i=0;i<3;i++)
+                if(values[i]!=UINT32_MAX && values[i]!=*real &&
+                   values[i]!=*effective && values[i]!=*saved)return -K_EPERM;
+        }
+        if(values[0]!=UINT32_MAX)*real=values[0];
+        if(values[1]!=UINT32_MAX)*effective=values[1];
+        if(values[2]!=UINT32_MAX)*saved=values[2];
+        vfs_set_credentials(active_io->uid,active_io->gid);
+        return 0;
+    }
     if(nr<=1)return transfer(nr==1,a,b,c,true);
     if(nr==KILONS_SYS_TTY) {
         if(!valid_fd(a))return -EBADF;
         int backend=task_fds[a].backend;
+        if(pty_for(backend,NULL))return pty_control(backend,b,c);
+        if(b==KILONS_BLKINSTALLCLAIM || b==KILONS_BLKINSTALLRECOVER || b==KILONS_BLKINSTALLOVERWRITE)
+            return vfs_install_claim(backend,b==KILONS_BLKINSTALLRECOVER?1:b==KILONS_BLKINSTALLOVERWRITE?2:0);
+        if(b==KILONS_BLKGETSIZE64 || b==KILONS_BLKGETIDENTITY) {
+            struct block_identity id;
+            int rc=vfs_block_identity(backend,&id);
+            if(rc<0)return rc;
+            if(b==KILONS_BLKGETSIZE64) {
+                uint64_t bytes=id.sectors*512;
+                if(id.sectors>UINT64_MAX/512)return -EINVAL;
+                if(!user_range(c,sizeof bytes,1))return -EFAULT;
+                store_user(c,&bytes,sizeof bytes);
+            } else {
+                if(!user_range(c,sizeof id,1))return -EFAULT;
+                store_user(c,&id,sizeof id);
+            }
+            return 0;
+        }
+        if(vfs_device_kind(backend)==6) {
+            /* The syscall is serialized on the bootstrap CPU. Keep the large
+             * transfer buffer off the kernel stack and never DMA user memory. */
+            static union {struct kgpu_caps caps;struct kgpu_texture texture;
+                struct kgpu_destroy destroy;struct kgpu_submit submit;
+                struct kgpu_transfer transfer;struct kgpu_chunk chunk;} data;
+            size_t size=kgpu_ioctl_size(b);
+            if(!size)return -K_ENOTTY;
+            int output=(b==KGPU_GET_CAPS || b==KGPU_READ);
+            int input=(b!=KGPU_GET_CAPS);
+            if((input && !user_range(c,size,0)) || (output && !user_range(c,size,1)))return -EFAULT;
+            unsigned char *dst=(unsigned char *)&data;
+            if(input)for(size_t i=0;i<size;i++)dst[i]=((const unsigned char *)(uintptr_t)c)[i];
+            else for(size_t i=0;i<size;i++)dst[i]=0;
+            int rc=vfs_gpu_control(backend,b,&data);
+            if(!rc && output)store_user(c,&data,size);
+            return rc;
+        }
+        if(vfs_device_kind(backend)==4 || vfs_device_kind(backend)==5) {
+            int kind=kilons_sound_ioctl_kind(b);
+            if(!kind)return -K_ENOTTY;
+            if(kind==1)return vfs_audio_control(backend,b,NULL);
+            size_t size=(b==SNDCTL_DSP_GETOSPACE || b==SNDCTL_DSP_GETISPACE)?sizeof(audio_buf_info):sizeof(int);
+            union {audio_buf_info space;int value;} data={0};
+            if(!user_range(c,size,1) || (kind==4 && !user_range(c,size,0)))return -EFAULT;
+            if(kind==4) {
+                const unsigned char *src=(const unsigned char *)(uintptr_t)c;
+                for(size_t j=0;j<size;j++)((unsigned char *)&data)[j]=src[j];
+            }
+            int rc=vfs_audio_control(backend,b,&data);
+            if(!rc)store_user(c,&data,size);
+            return rc;
+        }
         if(b==FBIOGET_VSCREENINFO || b==FBIOGET_FSCREENINFO) {
             union {struct fb_var_screeninfo var;struct fb_fix_screeninfo fix;} data;
             size_t size=b==FBIOGET_VSCREENINFO?sizeof data.var:sizeof data.fix;
@@ -1482,8 +1799,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         int64_t stamp[2];
         stamp[0]=(int64_t)(ticks/100);
         stamp[1]=(int64_t)((ticks%100)*10000000ULL);
-        if(a==0){stamp[0]=file_now();stamp[1]=0;}
-        if(nr==229){stamp[0]=a?0:1;stamp[1]=a?10000000L:0;}
+        if(a==0)wall_clock_read(&stamp[0],&stamp[1]);
+        if(nr==229){stamp[0]=0;stamp[1]=10000000L;}
         store_user(b,stamp,sizeof stamp);
         return 0;
     }
@@ -1526,7 +1843,11 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         unsigned type=0;
         if(!valid_fd(a))return -EBADF;
         int backend=task_fds[a].backend;
-        if(backend>=0){
+        if(pty_for(backend,NULL)) {
+            unsigned side;struct pty_pair *p=pty_for(backend,&side);
+            type=0020000U;info.mode=0620;info.dev=8;
+            info.ino=100U+(unsigned)(p-ptys)*2U+side;info.links=1;
+        } else if(backend>=0){
             if(vfs_fstat(backend,&info)<0)return -vfs_errno();
         } else if(endpoint(backend)) {
             type=0140000U;info.ino=SOCKET_BASE-backend+1;info.dev=7;info.links=1;
@@ -1566,14 +1887,22 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         if(rc)return rc;
         if(b>INT64_MAX)return -EINVAL;
         if(b>active_io->file_soft)return -27;
-        return vfs_truncate_from(base,path,(size_t)b)<0?-vfs_errno():0;
+        struct vfs_info info;
+        if(vfs_stat_from(base,path,&info,0)<0)return -vfs_errno();
+        if(vfs_truncate_from(base,path,(size_t)b)<0)return -vfs_errno();
+        ring3_shared_file_truncate(info.dev,info.ino,b);
+        return 0;
     }
     if(nr==77) { /* ftruncate(fd,length) */
         if(!valid_fd(a) || task_fds[a].backend<0 ||
            !(task_fds[a].mode&VFS_WRITE)) return -EBADF;
         if(b>INT64_MAX) return -EINVAL;
         if(b>active_io->file_soft)return -27;
-        return vfs_ftruncate(task_fds[a].backend,(size_t)b)<0 ? -(long)vfs_errno() : 0;
+        struct vfs_info info;
+        if(vfs_fstat(task_fds[a].backend,&info)<0)return -vfs_errno();
+        if(vfs_ftruncate(task_fds[a].backend,(size_t)b)<0)return -vfs_errno();
+        ring3_shared_file_truncate(info.dev,info.ino,b);
+        return 0;
     }
     if(nr==3) { /* close */
         if(a>=FD_MAX) return -EBADF;
@@ -1596,7 +1925,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         /* Retain source before closing dup2 target; failed ref acquisition
          * must never destroy a perfectly valid target descriptor. */
         if(task_fds[a].backend>=0 && vfs_retain(task_fds[a].backend)<0)return -EBADF;
-        if(pipe_id(task_fds[a].backend)>=0)pipe_retain(task_fds[a].backend);
+        if(pty_for(task_fds[a].backend,NULL))pty_ref(task_fds[a].backend);
+        else if(pipe_id(task_fds[a].backend)>=0)pipe_retain(task_fds[a].backend);
         else if(endpoint(task_fds[a].backend))endpoint(task_fds[a].backend)->refs++;
         if(nr!=32 && task_fds[target].used)(void)fd_release((unsigned)target);
         task_fds[target]=task_fds[a];
@@ -1635,7 +1965,10 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             if(task_fds[a].backend>=0 && vfs_get_append(task_fds[a].backend)>0)acc|=02000;
             if(task_fds[a].backend>=0 && vfs_get_nonblock(task_fds[a].backend)>0)acc|=O_NONBLOCK;
             int id=pipe_id(task_fds[a].backend);
-            if(id>=0 && task_fds[a].backend<0)acc|=pipes[id].status[pipe_accepts(task_fds[a].backend,true)];
+            unsigned side;
+            struct pty_pair *pty=pty_for(task_fds[a].backend,&side);
+            if(pty)acc|=pty->flags[side];
+            else if(id>=0 && task_fds[a].backend<0)acc|=pipes[id].status[pipe_accepts(task_fds[a].backend,true)];
             else if(endpoint(task_fds[a].backend))acc|=endpoint(task_fds[a].backend)->flags;
             else if(task_fds[a].backend<0)acc|=terminal_flags[-1-task_fds[a].backend];
             return acc;
@@ -1644,6 +1977,9 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             const unsigned known=O_ACCMODE|O_APPEND|O_NONBLOCK|O_SYNC|O_NOCTTY|O_CREAT|
                                  O_EXCL|O_TRUNC|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_CLOFORK;
             if(c&~(uint64_t)known)return -EINVAL;
+            unsigned side;
+            struct pty_pair *pty=pty_for(task_fds[a].backend,&side);
+            if(pty){pty->flags[side]=c&O_NONBLOCK;return 0;}
             int id=pipe_id(task_fds[a].backend);
             if(id>=0 && task_fds[a].backend<0){
                 pipes[id].status[pipe_accepts(task_fds[a].backend,true)]=c&(O_NONBLOCK|O_APPEND);
@@ -1668,7 +2004,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             if(to<0)return to;
             int backend=task_fds[a].backend;
             if(backend>=0 && vfs_retain(backend)<0)return -EBADF;
-            if(pipe_id(backend)>=0)pipe_retain(backend);
+            if(pty_for(backend,NULL))pty_ref(backend);
+            else if(pipe_id(backend)>=0)pipe_retain(backend);
             else if(endpoint(backend))endpoint(backend)->refs++;
             task_fds[to]=task_fds[a];
             active_io->fd_flags[to]=b==F_DUPFD_CLOEXEC?FD_CLOEXEC:b==F_DUPFD_CLOFORK?FD_CLOFORK:0;return to;
@@ -1736,8 +2073,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
     if(nr==108)return active_io->gid;
     if(nr==105 || nr==106 || nr==117 || nr==119)
         return set_identity(nr==106 || nr==119,nr==117 || nr==119,(unsigned)a);
-    if(nr==39) return (long)task_pid;
-    if(nr==110) return (long)process_parent_of(task_pid);
+    if(nr==39) return (long)process_thread_group(task_pid);
+    if(nr==110) return (long)process_parent_of(process_thread_group(task_pid));
     if(nr==61) { /* waitpid(pid,status,0|WNOHANG), including pid=-1 */
         if(c>1)return -EINVAL;
         if(b && !user_range(b,sizeof(int),1))return -EFAULT;

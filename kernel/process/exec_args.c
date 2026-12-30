@@ -35,8 +35,13 @@ int exec_args_read(struct exec_args *args,const struct vm_space *source,uint64_t
     return append_vector(args,source,envp);
 }
 bool exec_args_stack(const struct exec_args *args,struct vm_space *space,uint64_t top,uint64_t *rsp) {
+    return exec_args_stack_aux(args,space,top,rsp,NULL,0);
+}
+bool exec_args_stack_aux(const struct exec_args *args,struct vm_space *space,uint64_t top,
+                         uint64_t *rsp,const struct exec_aux *aux,unsigned count) {
     if(!args||!space||!rsp || args->used>EXEC_ARG_BYTES || args->argc>args->count)return false;
-    uint64_t header=((uint64_t)args->count+5U)*sizeof(uint64_t);
+    if(count>16 || (count && !aux))return false;
+    uint64_t header=((uint64_t)args->count+5U+2U*count)*sizeof(uint64_t);
     if(top<args->used) return false;
     uint64_t strings=top-args->used;
     if(strings<header)return false;
@@ -61,8 +66,13 @@ bool exec_args_stack(const struct exec_args *args,struct vm_space *space,uint64_
             if(offset>=args->used)return false;
         } while(args->text[offset++]);
     }
-    uint64_t tail[3]={0}; /* envp terminator and AT_NULL auxiliary pair */
-    if(!vm_space_copyout(space,slot,tail,sizeof tail))return false;
+    uint64_t zero=0;
+    if(!vm_space_copyout(space,slot,&zero,sizeof zero))return false; /* envp terminator */
+    slot+=sizeof zero;
+    if(count && !vm_space_copyout(space,slot,aux,count*sizeof *aux))return false;
+    slot+=count*sizeof *aux;
+    struct exec_aux end={0};
+    if(!vm_space_copyout(space,slot,&end,sizeof end))return false;
     *rsp=frame;
     return true;
 }

@@ -3,7 +3,10 @@
 #include <kilons/io.h>
 #define ATA 0x1f0U
 #define CTRL 0x3f6U
-#define WAIT_LIMIT 200000U
+/* PIO commands can remain busy while the virtual or physical disk completes
+ * host I/O. The old 200000 port-read limit expired under QEMU write load.
+ * Syscalls can run with interrupts masked, so do not rely on PIT ticks here. */
+#define WAIT_LIMIT 20000000U
 static uint32_t identified_sectors;
 static int flush_supported;
 static void settle(void){for(unsigned i=0;i<4;i++)(void)inb(CTRL);}

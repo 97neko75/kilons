@@ -253,3 +253,77 @@ int kfs_mount(struct kilofs *fs,struct kfs_device dev,int readonly){
 int kfs_mount_check(struct kilofs *fs,struct kfs_device dev,int readonly){
     return mount_volume(fs,dev,readonly,1);
 }
+
+int kfs_mount_recover(struct kilofs *fs,struct kfs_device dev,int *recovered){
+    KFS_GUARD(fs);
+    if(recovered)*recovered=0;
+    int rc=kfs_mount(fs,dev,0);
+    if(rc!=-K_EBUSY)return rc;
+    /* Inspect without writes. This also validates every superblock and group
+     * descriptor. Never guess at duplicate blocks or broken directory trees. */
+    rc=kfs_mount_check(fs,dev,1);if(rc<0)return rc;
+    unsigned errors=0;int structural=0;
+    rc=kfs_fsck_assess(fs,&errors,&structural);
+    int close_rc=kfs_unmount(fs);
+    if(rc<0)return rc;
+    if(close_rc<0)return close_rc;
+    if(structural)return -K_EIO;
+    /* The caller owns the device exclusively. Mark dirty before repairs,
+     * then publish CLEAN only after a successful check and durable flush. */
+    rc=kfs_mount_check(fs,dev,0);if(rc<0)return rc;
+    if(errors)rc=kfs_fsck_repair(fs,&errors);
+    if(rc<0 || errors){
+        fs->mounted=0; /* Leave the on-disk volume dirty on failure. */
+        return rc<0?rc:-K_EIO;
+    }
+    rc=kfs_unmount(fs);if(rc<0){fs->mounted=0;return rc;}
+    rc=kfs_mount(fs,dev,0);
+    if(!rc && recovered)*recovered=1;
+    return rc;
+}
+
+int kfs_grow(struct kilofs *fs,uint32_t blocks) {
+    KFS_GUARD(fs);
+    if(!fs || !fs->mounted || fs->readonly || blocks<=fs->dev.total_blocks)
+        return -K_EINVAL;
+    /* Growth changes allocation geometry and is restricted to offline use. */
+    for(unsigned i=0;i<KFS_HANDLES;i++)if(fs->handles[i].used)return -K_EBUSY;
+    struct kfs_device enlarged=fs->dev;enlarged.total_blocks=blocks;
+    int rc=valid_device(enlarged,1);if(rc<0)return rc;
+    unsigned errors=0;
+    rc=kfs_fsck(fs,&errors);if(rc<0 || errors)return rc<0?rc:-K_EIO;
+    rc=kfs_sync(fs);if(rc<0)return rc;
+    uint32_t old=fs->dev.total_blocks;
+    unsigned old_groups=fs->groups,new_groups=(blocks+KFS_GROUP_BLOCKS-1)/KFS_GROUP_BLOCKS;
+    /* New group metadata is written before it is published in the table. */
+    for(unsigned g=old_groups;g<new_groups;g++) {
+        uint32_t base=kfs_group_base(g),len=blocks-base;
+        if(len>KFS_GROUP_BLOCKS)len=KFS_GROUP_BLOCKS;
+        kfs_zero(fs->scratch,KFS_BLOCK);
+        for(unsigned i=0;i<KFS_GROUP_META;i++)kfs_setbit(fs->scratch,i);
+        for(unsigned i=len;i<KFS_GROUP_BLOCKS;i++)kfs_setbit(fs->scratch,i);
+        rc=kfs_write_home(fs,base+2,fs->scratch);if(rc<0)return rc;
+        kfs_zero(fs->scratch,KFS_BLOCK);
+        for(unsigned i=3;i<KFS_GROUP_META;i++) {
+            rc=kfs_write_home(fs,base+i,fs->scratch);if(rc<0)return rc;
+        }
+    }
+    rc=flush_device(fs);if(rc<0)return rc;
+    if(old%KFS_GROUP_BLOCKS) {
+        unsigned group=old/KFS_GROUP_BLOCKS,from=old%KFS_GROUP_BLOCKS;
+        unsigned end=blocks-kfs_group_base(group);
+        if(end>KFS_GROUP_BLOCKS)end=KFS_GROUP_BLOCKS;
+        rc=kfs_cache_read(fs,kfs_bitmap_block(group,0),fs->scratch);if(rc<0)return rc;
+        for(unsigned i=from;i<end;i++) {
+            if(!kfs_bit(fs->scratch,i))return -K_EIO;
+            kfs_clearbit(fs->scratch,i);
+        }
+        rc=kfs_cache_write(fs,kfs_bitmap_block(group,0),fs->scratch);if(rc<0)return rc;
+        rc=kfs_cache_flush(fs);if(rc<0)return rc;
+    }
+    fs->dev.total_blocks=blocks;fs->groups=new_groups;
+    fs->inode_count=new_groups*KFS_GROUP_INODES;
+    rc=group_table_write(fs);if(rc<0)return rc;
+    rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)return rc;
+    return 0;
+}

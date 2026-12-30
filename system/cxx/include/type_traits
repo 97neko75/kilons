@@ -1,0 +1,79 @@
+#ifndef KILONS_CXX_TYPE_TRAITS
+#define KILONS_CXX_TYPE_TRAITS
+#include <stddef.h>
+namespace std {
+template<class T,T V> struct integral_constant {
+    static constexpr T value=V;
+    using value_type=T;
+    using type=integral_constant;
+    constexpr operator value_type() const noexcept { return value; }
+    constexpr value_type operator()() const noexcept { return value; }
+};
+template<bool V> using bool_constant=integral_constant<bool,V>;
+using true_type=bool_constant<true>;
+using false_type=bool_constant<false>;
+template<bool,class T=void> struct enable_if {};
+template<class T> struct enable_if<true,T> { using type=T; };
+template<bool B,class T=void> using enable_if_t=typename enable_if<B,T>::type;
+template<bool,class T,class F> struct conditional { using type=T; };
+template<class T,class F> struct conditional<false,T,F> { using type=F; };
+template<bool B,class T,class F> using conditional_t=typename conditional<B,T,F>::type;
+template<class T> struct remove_const { using type=T; };
+template<class T> struct remove_const<const T> { using type=T; };
+template<class T> struct remove_volatile { using type=T; };
+template<class T> struct remove_volatile<volatile T> { using type=T; };
+template<class T> struct remove_cv { using type=typename remove_const<typename remove_volatile<T>::type>::type; };
+template<class T> using remove_cv_t=typename remove_cv<T>::type;
+template<class T> struct remove_reference { using type=T; };
+template<class T> struct remove_reference<T&> { using type=T; };
+template<class T> struct remove_reference<T&&> { using type=T; };
+template<class T> using remove_reference_t=typename remove_reference<T>::type;
+template<class T> struct add_lvalue_reference { using type=T&; };
+template<> struct add_lvalue_reference<void> { using type=void; };
+template<class T> using add_lvalue_reference_t=typename add_lvalue_reference<T>::type;
+template<class T> struct remove_extent { using type=T; };
+template<class T,size_t N> struct remove_extent<T[N]> { using type=T; };
+template<class T> struct remove_extent<T[]> { using type=T; };
+template<class T> struct is_array:false_type {};
+template<class T,size_t N> struct is_array<T[N]>:true_type {};
+template<class T> struct is_array<T[]>:true_type {};
+template<class T> struct is_lvalue_reference:false_type {};
+template<class T> struct is_lvalue_reference<T&>:true_type {};
+template<class T> struct is_rvalue_reference:false_type {};
+template<class T> struct is_rvalue_reference<T&&>:true_type {};
+template<class A,class B> struct is_same:false_type {};
+template<class A> struct is_same<A,A>:true_type {};
+template<class T> struct is_const:false_type {};
+template<class T> struct is_const<const T>:true_type {};
+template<class T> struct is_void:is_same<void,remove_cv_t<T>> {};
+template<class T> struct is_pointer:false_type {};
+template<class T> struct is_pointer<T*>:true_type {};
+template<class T> struct is_integral:false_type {};
+#define KILONS_INTEGRAL(T) template<> struct is_integral<T>:true_type {};
+KILONS_INTEGRAL(bool) KILONS_INTEGRAL(char) KILONS_INTEGRAL(signed char)
+KILONS_INTEGRAL(unsigned char) KILONS_INTEGRAL(short) KILONS_INTEGRAL(unsigned short)
+KILONS_INTEGRAL(int) KILONS_INTEGRAL(unsigned) KILONS_INTEGRAL(long)
+KILONS_INTEGRAL(unsigned long) KILONS_INTEGRAL(long long) KILONS_INTEGRAL(unsigned long long)
+KILONS_INTEGRAL(wchar_t) KILONS_INTEGRAL(char16_t) KILONS_INTEGRAL(char32_t)
+#undef KILONS_INTEGRAL
+template<class T> struct is_floating_point:false_type {};
+template<> struct is_floating_point<float>:true_type {};
+template<> struct is_floating_point<double>:true_type {};
+template<> struct is_floating_point<long double>:true_type {};
+template<class T> struct is_enum:bool_constant<__is_enum(T)> {};
+template<class T> struct is_class:bool_constant<__is_class(T)> {};
+template<class A,class B> struct is_base_of:bool_constant<__is_base_of(A,B)> {};
+template<class T> struct is_trivially_copyable:bool_constant<__is_trivially_copyable(T)> {};
+template<class T,class... A> struct is_constructible:bool_constant<__is_constructible(T,A...)> {};
+template<class T> struct is_default_constructible:is_constructible<T> {};
+template<class T> struct is_copy_constructible:is_constructible<T,const T&> {};
+template<class T> struct is_move_constructible:is_constructible<T,T&&> {};
+template<class T> struct decay {
+    using U=remove_reference_t<T>;
+    using type=conditional_t<is_array<U>::value,typename remove_extent<U>::type*,remove_cv_t<U>>;
+};
+template<class T> using decay_t=typename decay<T>::type;
+template<class A,class B> constexpr bool is_same_v=false;
+template<class T> constexpr bool is_same_v<T,T> = true;
+}
+#endif

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Exec=/bin/kgterm
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;

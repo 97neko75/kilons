@@ -1,4 +1,5 @@
 #include "syscall_internal.h"
+#include "cancel_internal.h"
 #include "time.h"
 #include "unistd.h"
 int clock_gettime(int clock_id,struct timespec *out){
@@ -7,7 +8,9 @@ int clock_gettime(int clock_id,struct timespec *out){
     return (int)rc;
 }
 int nanosleep(const struct timespec *req,struct timespec *rem){
+    k_cancel_enter();
     long rc=k_syscall3(35,(long)req,(long)rem,0);
+    k_cancel_leave();
     if(rc<0){errno=(int)-rc;return -1;}
     return 0;
 }
@@ -17,6 +20,18 @@ int nanosleep(const struct timespec *req,struct timespec *rem){
 int clock_getres(clockid_t id,struct timespec *result)
 {
     return (int)k_posix_result(k_syscall3(229,id,(long)result,0));
+}
+
+int timespec_get(struct timespec *result,int base)
+{
+    if(base!=TIME_UTC || !result)return 0;
+    return clock_gettime(CLOCK_REALTIME,result)==0?base:0;
+}
+
+int timespec_getres(struct timespec *result,int base)
+{
+    if(base!=TIME_UTC)return 0;
+    return clock_getres(CLOCK_REALTIME,result)==0?base:0;
 }
 
 time_t time(time_t *result)

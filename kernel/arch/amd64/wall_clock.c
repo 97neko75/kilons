@@ -42,3 +42,10 @@ void wall_clock_init(void) {
     kilons_irq_restore(flags);
 }
 int64_t file_now(void) { return epoch+(int64_t)((interrupt_ticks()-start_tick)/100); }
+
+/* Realtime and monotonic timestamps share the PIT anchor. */
+void wall_clock_read(int64_t *seconds,int64_t *nanoseconds) {
+    uint64_t ticks=interrupt_ticks()-start_tick;
+    *seconds=epoch+(int64_t)(ticks/100);
+    *nanoseconds=(int64_t)((ticks%100)*10000000ULL);
+}

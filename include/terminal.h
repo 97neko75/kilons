@@ -1,5 +1,12 @@
 #ifndef KILONS_TERMINAL_H
 #define KILONS_TERMINAL_H
+/* Terminal ioctl numbers shared with the PTY driver. */
+#define KILONS_TIOCGPTN 0x80045430UL
+#define KILONS_TIOCSPTLCK 0x40045431UL
+#define KILONS_TIOCGPTLCK 0x80045439UL
+#define KILONS_TIOCGWINSZ 0x5413UL
+#define KILONS_TIOCSWINSZ 0x5414UL
+#define KILONS_TIOCSCTTY 0x540eUL
 typedef unsigned int tcflag_t;
 typedef unsigned int speed_t;
 typedef unsigned char cc_t;
@@ -44,6 +51,8 @@ typedef unsigned char cc_t;
 #define KILONS_TCGETPGRP 8
 #define KILONS_TCSETPGRP 9
 #define KILONS_TCGETSID 10
+#define KILONS_TTYNAME 11
+#define KILONS_TTYNAME_MAX 32
 #define KILONS_MAX_CANON 1024
 #define KILONS_SYS_TTY 16
 struct termios {

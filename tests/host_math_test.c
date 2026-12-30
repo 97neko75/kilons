@@ -4,7 +4,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
-int errno;
+_Thread_local int errno;
 int main(void)
 {
     assert(FLT_RADIX==2 && DBL_MANT_DIG==53 && LDBL_MANT_DIG==64);

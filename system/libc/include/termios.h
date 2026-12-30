@@ -5,7 +5,10 @@ extern "C" {
 #define KILONS_TERMIOS_H
 #include <sys/types.h>
 #include "bits/terminal.h"
+#include "bits/winsize.h"
 
+int tcgetwinsize(int,struct winsize *);
+int tcsetwinsize(int,const struct winsize *);
 int tcgetattr(int,struct termios *);
 int tcsetattr(int,int,const struct termios *);
 int tcdrain(int);

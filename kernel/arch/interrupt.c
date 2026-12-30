@@ -34,7 +34,7 @@ static void print_hex(uint64_t v) {
     console_write("0x");
     for (int i = 60; i >= 0; i -= 4) console_putc(digits[(v >> i) & 15]);
 }
-static void panic_halt(void) { for (;;) __asm__ volatile("cli; hlt"); }
+static void panic_halt(void) { console_boot_abort(); for (;;) __asm__ volatile("cli; hlt"); }
 int interrupt_dispatch(const struct frame *f) {
     uint64_t n = f->vector;
     if (n < 32) {

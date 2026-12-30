@@ -3,6 +3,7 @@ extern "C" {
 #endif
 #ifndef KILONS_SYS_TYPES_H
 #define KILONS_SYS_TYPES_H
+#include <stdint.h>
 typedef long ssize_t;
 typedef long off_t;
 typedef long blksize_t;

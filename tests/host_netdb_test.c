@@ -6,7 +6,15 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-int errno;
+_Thread_local int errno;
+static int resolve_calls;
+int kilons_resolve_ipv4(const char *name,uint32_t *address)
+{
+    resolve_calls++;
+    if(strcmp(name,"example.test"))return -2;
+    *address=htonl(0x0a020304U);
+    return 0;
+}
 int main(void)
 {
     struct in_addr ip;
@@ -28,6 +36,11 @@ int main(void)
     assert(!getnameinfo(result->ai_addr,result->ai_addrlen,host,sizeof host,service,sizeof service,NI_NUMERICHOST|NI_NUMERICSERV));
     assert(!strcmp(host,"127.0.0.1") && !strcmp(service,"80"));
     freeaddrinfo(result);
+    hints.ai_flags=0;
+    assert(!getaddrinfo("example.test","80",&hints,&result));
+    assert(resolve_calls==1 && ((struct sockaddr_in *)result->ai_addr)->sin_addr.s_addr==htonl(0x0a020304U));
+    freeaddrinfo(result);
+    assert(getaddrinfo("missing.test","80",&hints,&result)==EAI_NONAME && !result);
     hints.ai_flags=AI_NUMERICHOST;
     assert(getaddrinfo("localhost","80",&hints,&result)==EAI_NONAME && !result);
     hints.ai_flags=AI_PASSIVE|AI_NUMERICSERV;hints.ai_socktype=0;

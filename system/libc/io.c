@@ -4,15 +4,18 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include "syscall_internal.h"
+#include "cancel_internal.h"
 
 ssize_t readv(int fd,const struct iovec *vec,int count)
 {
-    return k_posix_result(k_syscall3(KILONS_SYS_READV,fd,(long)vec,count));
+    k_cancel_enter();long rc=k_syscall3(KILONS_SYS_READV,fd,(long)vec,count);k_cancel_leave();
+    return k_posix_result(rc);
 }
 
 ssize_t writev(int fd,const struct iovec *vec,int count)
 {
-    return k_posix_result(k_syscall3(KILONS_SYS_WRITEV,fd,(long)vec,count));
+    k_cancel_enter();long rc=k_syscall3(KILONS_SYS_WRITEV,fd,(long)vec,count);k_cancel_leave();
+    return k_posix_result(rc);
 }
 
 ssize_t preadv(int fd,const struct iovec *vec,int count,off_t offset)

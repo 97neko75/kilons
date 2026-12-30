@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Sound
+Exec=/bin/kgmixer
+Icon=audio-volume-high
+Categories=Settings;AudioVideo;

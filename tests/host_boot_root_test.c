@@ -16,6 +16,8 @@ static bool sector(void *context,uint64_t lba,uint8_t dst[512]){
 static void check_link(const char *a,const char *b,unsigned links){
     struct vfs_info x,y;
     assert(vfs_stat(a,&x)==0 && vfs_stat(b,&y)==0);
+    if(!(x.dev==y.dev && x.ino==y.ino && x.links==links && y.links==links))
+        fprintf(stderr,"link %s %s: dev %u/%u ino %llu/%llu links %u/%u expected %u\n",a,b,x.dev,y.dev,(unsigned long long)x.ino,(unsigned long long)y.ino,x.links,y.links,links);
     assert(x.dev==y.dev && x.ino==y.ino && x.links==links && y.links==links);
 }
 int main(int argc,char **argv){
@@ -47,6 +49,10 @@ int main(int argc,char **argv){
         assert(vfs_close(extra)==0);
     }
     assert(vfs_access("/sbin/init",1)==0 && vfs_close(init)==0);
+    /* Only the administrator group may execute the privileged IP tool. */
+    struct vfs_info ip;
+    assert(vfs_stat("/bin/ip",&ip)==0 && ip.uid==0 && ip.gid==KILONS_SESSION_GID &&
+           (ip.mode&07777U)==04750U && vfs_access("/bin/ip",1)==0);
     int font=vfs_open("/usr/share/fonts/DejaVuSans.ttf",VFS_READ,0);
     assert(font>=3 && vfs_read(font,magic,4)==4);
     assert((unsigned char)magic[0]==0 && (unsigned char)magic[1]==1);
@@ -66,6 +72,21 @@ int main(int argc,char **argv){
     }
     assert(!rc && found && entries==argc-3 && vfs_close(directory)==0);
     check_link("/bin/sh","/bin/pks",2);
+    /* Each selected applet is an executable hard link to the multiplexer. */
+    FILE *applets=fopen("ports/toybox/applets.txt","r");assert(applets);
+    char names[64][64],name[64];unsigned count=0;
+    while(fgets(name,sizeof name,applets)){
+        size_t n=strcspn(name,"\r\n");name[n]=0;
+        assert(n && n<sizeof names[0] && count<64);
+        strcpy(names[count++],name);
+    }
+    assert(!ferror(applets) && !fclose(applets) && count);
+    for(unsigned i=0;i<count;i++){
+        char path[128];
+        assert(strlen(names[i])<sizeof names[0]);
+        snprintf(path,sizeof path,"/usr/toybox/bin/%.63s",names[i]);
+        check_link("/bin/toybox",path,count+1);
+    }
     if(test){
         check_link("/bin/kregress","/bin/stress",3);
         check_link("/bin/kregress","/bin/test19",3);

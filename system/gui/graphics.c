@@ -51,7 +51,10 @@ void kg_blit(struct kg_surface dst,int x,int y,struct kg_surface src,struct kg_r
         dst.pixels[di]=alpha?over(pixel,dst.pixels[di]):pixel;
     }
 }
+static kg_text_renderer text_renderer;
+void kg_set_text_renderer(kg_text_renderer renderer) {text_renderer=renderer;}
 void kg_text(struct kg_surface s,int x,int y,const char *text,uint32_t color,struct kg_rect clip) {
+    if(text_renderer && text_renderer(s,x,y,text,color,clip))return;
     if(!valid(s) || !text)return;
     clip=kg_clip(clip,bounds(s));
     int64_t pen=x,right=(int64_t)clip.x+clip.w,bottom=(int64_t)clip.y+clip.h;

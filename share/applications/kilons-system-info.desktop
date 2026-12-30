@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=System information
+Name[zh_CN]=系统信息
+Exec=/bin/uname -a
+Terminal=true
+Icon=computer
+Categories=System;

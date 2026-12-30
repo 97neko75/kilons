@@ -2,10 +2,60 @@
 #include <stdint.h>
 #include <kilons/ramfs.h>
 #include <kilons/kerrno.h>
-/* Static, bounded RAM filesystem. No heap dependency and no disk I/O. */
+#if __STDC_HOSTED__
+#include <stdlib.h>
+#else
+#include <kilons/heap.h>
+#endif
+/* Sparse RAM files allocate zeroed pages on demand. File metadata and the
+ * namespace are bounded independently of the resident data budget. */
 #define NAME_CAP 127
-#define DIR_CAP 16
-struct file { uint8_t data[RAMFS_FILE_CAPACITY]; size_t size; int used; unsigned links; unsigned opens; unsigned mode; uint32_t uid,gid; uint64_t ino; struct file_times times; };
+#define DIR_CAP 64
+struct ram_page { struct ram_page *next; size_t index; uint8_t data[RAMFS_PAGE_SIZE]; };
+struct file { struct ram_page *pages; size_t size; unsigned page_count; int used; unsigned links; unsigned opens; unsigned mode; uint32_t uid,gid; uint64_t ino; struct file_times times; };
+static unsigned resident_pages;
+#ifdef KILONS_RAMFS_TEST
+static int page_allocation_budget=-1;
+void ramfs_test_allocation_budget(int budget) { page_allocation_budget=budget; }
+unsigned ramfs_test_resident_pages(void) { return resident_pages; }
+#endif
+static struct ram_page *allocate_page(void) {
+    if(resident_pages>=RAMFS_PAGE_LIMIT)return NULL;
+#ifdef KILONS_RAMFS_TEST
+    if(page_allocation_budget==0)return NULL;
+    if(page_allocation_budget>0)page_allocation_budget--;
+#endif
+#if __STDC_HOSTED__
+    struct ram_page *p=malloc(sizeof *p);
+#else
+    struct ram_page *p=kmalloc(sizeof *p);
+#endif
+    if(!p)return NULL;
+    p->next=NULL;p->index=0;
+    for(size_t i=0;i<RAMFS_PAGE_SIZE;i++)p->data[i]=0;
+    resident_pages++;return p;
+}
+static void release_page(struct ram_page *p) {
+    if(!p)return;
+#if __STDC_HOSTED__
+    free(p);
+#else
+    (void)kfree(p);
+#endif
+    resident_pages--;
+}
+static void release_file_pages(struct file *f) {
+    while(f->pages) {
+        struct ram_page *p=f->pages;f->pages=p->next;release_page(p);
+    }
+    f->page_count=0;
+}
+/* The linked list stays sorted by file page index. */
+static struct ram_page **page_link(struct file *f,size_t index) {
+    struct ram_page **p=&f->pages;
+    while(*p && (*p)->index<index)p=&(*p)->next;
+    return p;
+}
 struct directory { char name[NAME_CAP+1]; int used; unsigned mode; uint32_t uid,gid; uint64_t ino; struct file_times times; };
 static uint32_t current_uid,current_gid;
 static struct file_times root_times;
@@ -129,7 +179,10 @@ void ramfs_init(void) {
     for(int i=0;i<ENTRY_CAP;i++)entries[i].used=0;
     root_times=file_created();root_uid=root_gid=0;root_mode=0755;
     current_uid=0;current_gid=0;next_ino=2;
-    for(int i=0;i<RAMFS_MAX_FILES;i++) { files[i].used=0; files[i].size=0; files[i].links=0; files[i].opens=0; }
+    for(int i=0;i<RAMFS_MAX_FILES;i++) {
+        release_file_pages(&files[i]);
+        files[i].used=0;files[i].size=0;files[i].links=0;files[i].opens=0;
+    }
     for(int i=0;i<RAMFS_MAX_OPEN;i++) handles[i].used=0;
     for(int i=0;i<DIR_CAP;i++) dirs[i].used=0;
     (void)ramfs_mkdir("tmp");
@@ -150,6 +203,7 @@ int ramfs_open_mode(const char *name,unsigned flags,int create,unsigned mode) {
         if(idx>=0) {
             struct file *file=&files[idx];
             file->size=0; file->used=1; file->links=0; file->opens=0;
+            file->pages=NULL;file->page_count=0;
             file->mode=mode&07777U; file->uid=current_uid;file->gid=current_gid;
             file->ino=next_ino; file->times=file_created();
             int rc=add_entry(name,idx);
@@ -194,8 +248,9 @@ int ramfs_symlink(const char *target,const char *name) {
     int fd=ramfs_open_mode(name,RAMFS_WRITE,1,0777);
     if(fd<0)return -K_ENOSPC;
     struct file *link=&files[handles[fd].file];
-    for(size_t i=0;i<n;i++)link->data[i]=(uint8_t)target[i];
-    link->size=n;
+    if(ramfs_write(fd,target,n)!=(int)n) {
+        (void)ramfs_close(fd);(void)ramfs_unlink(name);return -K_ENOSPC;
+    }
     link->mode=0120777;
     return ramfs_close(fd);
 }
@@ -206,14 +261,18 @@ int ramfs_readlink(const char *name,char *buf,size_t cap) {
     if((link->mode&0170000)!=0120000)return -K_EINVAL;
     if(!buf&&cap)return -K_EFAULT;
     size_t n=link->size<cap?link->size:cap;
-    for(size_t i=0;i<n;i++)buf[i]=(char)link->data[i];
-    return (int)n;
+    size_t done=0;
+    for(struct ram_page *p=link->pages;p && done<n;p=p->next)
+        for(size_t i=0;i<RAMFS_PAGE_SIZE && done<n;i++)buf[done++]=(char)p->data[i];
+    return (int)done;
 }
 int ramfs_close(int fd) {
     if(fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used) return -1;
     int idx=handles[fd].file; handles[fd].used=0;
     if(files[idx].opens) files[idx].opens--;
-    if(!files[idx].opens && !files[idx].links) { files[idx].used=0; files[idx].size=0; }
+    if(!files[idx].opens && !files[idx].links) {
+        release_file_pages(&files[idx]);files[idx].used=0;files[idx].size=0;
+    }
     return 0;
 }
 int ramfs_read(int fd,void *buffer,size_t count) {
@@ -224,23 +283,47 @@ int ramfs_read(int fd,void *buffer,size_t count) {
     if(h->offset>f->size) return 0;
     size_t n=f->size-h->offset; if(count<n) n=count;
     if(n>2147483647U) n=2147483647U;
-    for(size_t i=0;i<n;i++) ((uint8_t*)buffer)[i]=f->data[h->offset+i];
-    h->offset+=n; return (int)n;
+    size_t done=0;
+    struct ram_page **link=page_link(f,h->offset/RAMFS_PAGE_SIZE);
+    while(done<n) {
+        size_t pos=h->offset+done,index=pos/RAMFS_PAGE_SIZE,off=pos%RAMFS_PAGE_SIZE;
+        size_t part=RAMFS_PAGE_SIZE-off;if(part>n-done)part=n-done;
+        if(*link && (*link)->index==index) {
+            for(size_t i=0;i<part;i++)((uint8_t *)buffer)[done+i]=(*link)->data[off+i];
+            link=&(*link)->next;
+        } else {
+            for(size_t i=0;i<part;i++)((uint8_t *)buffer)[done+i]=0;
+        }
+        done+=part;
+    }
+    h->offset+=done;return (int)done;
 }
 int ramfs_write(int fd,const void *buffer,size_t count) {
     if(fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used || !(handles[fd].flags&RAMFS_WRITE) || (!buffer && count)) return -1;
     struct handle *h=&handles[fd]; struct file *f=&files[h->file];
     if((f->mode&0170000U)==0010000U)return -K_ESPIPE;
-    if(h->offset>RAMFS_FILE_CAPACITY) return -1;
-    size_t n=RAMFS_FILE_CAPACITY-h->offset; if(count<n) n=count;
-    if(n) {
-        if(current_uid)f->mode&=~06000U;
-        f->times.modify=f->times.change=file_now();
-        for(size_t i=f->size;i<h->offset;i++) f->data[i]=0;
-        for(size_t i=0;i<n;i++) f->data[h->offset+i]=((const uint8_t*)buffer)[i];
+    if(!count)return 0;
+    if(h->offset>=RAMFS_FILE_CAPACITY)return -K_ENOSPC;
+    size_t n=RAMFS_FILE_CAPACITY-h->offset;if(count<n)n=count;
+    if(n>2147483647U)n=2147483647U;
+    size_t done=0;
+    struct ram_page **link=page_link(f,h->offset/RAMFS_PAGE_SIZE);
+    while(done<n) {
+        size_t pos=h->offset+done,index=pos/RAMFS_PAGE_SIZE,off=pos%RAMFS_PAGE_SIZE;
+        size_t part=RAMFS_PAGE_SIZE-off;if(part>n-done)part=n-done;
+        if(!*link || (*link)->index!=index) {
+            struct ram_page *page=allocate_page();
+            if(!page)break;
+            page->index=index;page->next=*link;*link=page;f->page_count++;
+        }
+        for(size_t i=0;i<part;i++)(*link)->data[off+i]=((const uint8_t *)buffer)[done+i];
+        done+=part;link=&(*link)->next;
     }
-    h->offset+=n; if(n && h->offset>f->size) f->size=h->offset;
-    return (int)n;
+    if(!done)return -K_ENOSPC;
+    if(current_uid)f->mode&=~06000U;
+    f->times.modify=f->times.change=file_now();
+    h->offset+=done;if(h->offset>f->size)f->size=h->offset;
+    return (int)done;
 }
 int ramfs_seek(int fd,size_t offset) {
     if(fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used) return -1;
@@ -253,7 +336,9 @@ int ramfs_unlink(const char *name) {
     touch_parent(name);
     files[idx].links--;
     files[idx].times.change=file_now();
-    if(!files[idx].opens && !files[idx].links) { files[idx].used=0; files[idx].size=0; }
+    if(!files[idx].opens && !files[idx].links) {
+        release_file_pages(&files[idx]);files[idx].used=0;files[idx].size=0;
+    }
     return 0;
 }
 /* Size changes preserve the inode and all existing open handles. */
@@ -261,7 +346,20 @@ static int resize_file(int idx, size_t size) {
     if(idx<0 || size>RAMFS_FILE_CAPACITY) return -1;
     struct file *f=&files[idx];
     if((f->mode&0170000U)==0010000U)return -K_EINVAL;
-    if(size>f->size) for(size_t i=f->size;i<size;i++) f->data[i]=0;
+    if(size<f->size) {
+        size_t first_removed=(size+RAMFS_PAGE_SIZE-1)/RAMFS_PAGE_SIZE;
+        struct ram_page **link=page_link(f,first_removed);
+        while(*link) {
+            struct ram_page *page=*link;*link=page->next;
+            release_page(page);f->page_count--;
+        }
+        size_t tail=size%RAMFS_PAGE_SIZE;
+        if(tail) {
+            struct ram_page **last=page_link(f,size/RAMFS_PAGE_SIZE);
+            if(*last && (*last)->index==size/RAMFS_PAGE_SIZE)
+                for(size_t i=tail;i<RAMFS_PAGE_SIZE;i++)(*last)->data[i]=0;
+        }
+    }
     if(current_uid)f->mode&=~06000U;
     f->size=size; f->times.modify=f->times.change=file_now();
     return 0;
@@ -340,7 +438,7 @@ int ramfs_stat(const char *name, struct ramfs_info *info) {
     }
     int idx=lookup(name);
     if (idx<0) return -1;
-    info->is_dir=0; info->size=files[idx].size;info->mode=files[idx].mode;info->uid=files[idx].uid;info->gid=files[idx].gid;info->ino=files[idx].ino;info->links=files[idx].links;info->times=files[idx].times;info->blocks=(files[idx].size+511)/512;return 0;
+    info->is_dir=0; info->size=files[idx].size;info->mode=files[idx].mode;info->uid=files[idx].uid;info->gid=files[idx].gid;info->ino=files[idx].ino;info->links=files[idx].links;info->times=files[idx].times;info->blocks=files[idx].page_count*(RAMFS_PAGE_SIZE/512);return 0;
 }
 static int child_name(const char *parent, const char *candidate, char *out, size_t cap) {
     size_t prefix=0;
@@ -387,7 +485,7 @@ int ramfs_selftest(void) {
 
 int ramfs_fstat(int fd,struct ramfs_info *out) {
     if(!out || fd<0 || fd>=RAMFS_MAX_OPEN || !handles[fd].used)return -1;
-    struct file *f=&files[handles[fd].file];out->is_dir=0;out->size=f->size;out->mode=f->mode;out->uid=f->uid;out->gid=f->gid;out->ino=f->ino;out->links=f->links;out->times=f->times;out->blocks=(f->size+511)/512;return 0;
+    struct file *f=&files[handles[fd].file];out->is_dir=0;out->size=f->size;out->mode=f->mode;out->uid=f->uid;out->gid=f->gid;out->ino=f->ino;out->links=f->links;out->times=f->times;out->blocks=f->page_count*(RAMFS_PAGE_SIZE/512);return 0;
 }
 
 /* Only the permission bits are mutable in this early RAMFS.
@@ -432,17 +530,16 @@ int ramfs_chmod(const char *name,unsigned mode) {
     return -1;
 }
 
-/* RAMFS has fixed-size file slots. Only unused slots are available to
- * arbitrary new files, so report their capacity as free. */
+/* Report the resident page budget separately from available inodes. */
 void ramfs_space(struct kilons_statvfs *out) {
     unsigned free_files=0,free_dirs=0;
     for(unsigned i=0;i<RAMFS_MAX_FILES;i++)if(!files[i].used)free_files++;
     for(unsigned i=0;i<DIR_CAP;i++)if(!dirs[i].used)free_dirs++;
     *out=(struct kilons_statvfs){
         .bsize=4096,.frsize=4096,
-        .blocks=RAMFS_MAX_FILES*(RAMFS_FILE_CAPACITY/4096),
-        .bfree=free_files*(RAMFS_FILE_CAPACITY/4096),
-        .bavail=free_files*(RAMFS_FILE_CAPACITY/4096),
+        .blocks=RAMFS_PAGE_LIMIT,
+        .bfree=RAMFS_PAGE_LIMIT-resident_pages,
+        .bavail=RAMFS_PAGE_LIMIT-resident_pages,
         .files=1+RAMFS_MAX_FILES+DIR_CAP,
         .ffree=free_files+free_dirs,.favail=free_files+free_dirs,.namemax=NAME_CAP
     };

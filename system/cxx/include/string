@@ -1,0 +1,113 @@
+#ifndef KILONS_CXX_STRING
+#define KILONS_CXX_STRING
+#include <new>
+#include <utility>
+#include <string.h>
+#include <stdint.h>
+#include <stdlib.h>
+namespace std {
+template<class C> struct char_traits {
+    using char_type=C;
+    static constexpr bool eq(C a,C b) noexcept { return a==b; }
+    static constexpr bool lt(C a,C b) noexcept { return a<b; }
+    static size_t length(const C* s) { size_t n=0;while(s[n]!=C())++n;return n; }
+    static int compare(const C* a,const C* b,size_t n) {
+        for(size_t i=0;i<n;i++)if(a[i]!=b[i])return a[i]<b[i]?-1:1;
+        return 0;
+    }
+};
+template<class C,class Traits=char_traits<C>> class basic_string {
+    C *p_=nullptr;
+    size_t n_=0,cap_=0;
+    static constexpr C empty_[1]={C()};
+    static C *alloc(size_t n) {
+        if(n>=SIZE_MAX/sizeof(C))abort();
+        return static_cast<C*>(::operator new((n+1)*sizeof(C)));
+    }
+    void assign(const C *s,size_t n) {
+        C *q=alloc(n);
+        for(size_t i=0;i<n;i++)q[i]=s[i];
+        q[n]=C();::operator delete(p_);p_=q;n_=cap_=n;
+    }
+public:
+    using value_type=C; using size_type=size_t; using iterator=C*; using const_iterator=const C*;
+    static constexpr size_t npos=(size_t)-1;
+    basic_string() noexcept=default;
+    basic_string(const C *s) { if(s)assign(s,Traits::length(s)); }
+    basic_string(const C *s,size_t n) { if(n)assign(s,n); }
+    basic_string(size_t n,C c) { if(n){p_=alloc(n);for(size_t i=0;i<n;i++)p_[i]=c;p_[n]=C();n_=cap_=n;} }
+    basic_string(const basic_string& s) { if(s.n_)assign(s.data(),s.n_); }
+    basic_string(basic_string&& s) noexcept:p_(s.p_),n_(s.n_),cap_(s.cap_) { s.p_=nullptr;s.n_=s.cap_=0; }
+    ~basic_string() { ::operator delete(p_); }
+    basic_string& operator=(const basic_string& s) { if(this!=&s)assign(s.data(),s.n_);return *this; }
+    basic_string& operator=(basic_string&& s) noexcept {
+        if(this!=&s){::operator delete(p_);p_=s.p_;n_=s.n_;cap_=s.cap_;s.p_=nullptr;s.n_=s.cap_=0;}return *this;
+    }
+    basic_string& operator=(const C *s) { assign(s,Traits::length(s));return *this; }
+    const C *c_str() const noexcept { return p_?p_:empty_; }
+    const C *data() const noexcept { return c_str(); }
+    size_t size() const noexcept { return n_; }
+    size_t length() const noexcept { return n_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return n_==0; }
+    C& operator[](size_t i) { return p_[i]; }
+    const C& operator[](size_t i) const { return c_str()[i]; }
+    const C& at(size_t i) const { if(i>=n_)abort();return p_[i]; }
+    C& at(size_t i) { if(i>=n_)abort();return p_[i]; }
+    const_iterator begin() const noexcept { return c_str(); }
+    const_iterator end() const noexcept { return c_str()+n_; }
+    iterator begin() noexcept { return p_; }
+    iterator end() noexcept { return p_?p_+n_:p_; }
+    void clear() noexcept { n_=0;if(p_)p_[0]=C(); }
+    void reserve(size_t n) {
+        if(n<=cap_)return;
+        C *q=alloc(n);for(size_t i=0;i<n_;i++)q[i]=p_[i];
+        q[n_]=C();::operator delete(p_);p_=q;cap_=n;
+    }
+    basic_string& append(const C *s,size_t n) {
+        if(n>SIZE_MAX-n_)abort();
+        size_t total=n_+n;
+        /* Copy before releasing old storage, including self-appends. */
+        if(total>cap_) {
+            size_t cap=cap_<=SIZE_MAX/2?cap_*2:total;
+            if(cap<total)cap=total;
+            C *q=alloc(cap);
+            for(size_t i=0;i<n_;i++)q[i]=p_[i];
+            for(size_t i=0;i<n;i++)q[n_+i]=s[i];
+            ::operator delete(p_);p_=q;cap_=cap;
+        } else if(n) {
+            /* Source may overlap the destination. */
+            memmove(p_+n_,s,n*sizeof(C));
+        }
+        n_=total;if(p_)p_[n_]=C();return *this;
+    }
+    basic_string& operator+=(const basic_string& s) { return append(s.data(),s.n_); }
+    basic_string& operator+=(const C *s) { return append(s,Traits::length(s)); }
+    basic_string& operator+=(C c) { return append(&c,1); }
+    void push_back(C c) { append(&c,1); }
+    basic_string substr(size_t pos=0,size_t count=npos) const {
+        if(pos>n_)abort();
+        if(count>n_-pos)count=n_-pos;
+        return basic_string(c_str()+pos,count);
+    }
+    size_t find(const C *s,size_t pos=0) const {
+        size_t len=Traits::length(s);
+        if(pos>n_ || len>n_-pos)return npos;
+        for(size_t i=pos;i<=n_-len;i++)if(!Traits::compare(c_str()+i,s,len))return i;
+        return npos;
+    }
+    int compare(const basic_string& s) const {
+        size_t n=n_<s.n_?n_:s.n_;
+        int r=Traits::compare(c_str(),s.c_str(),n);
+        return r?r:(n_>s.n_?1:n_<s.n_?-1:0);
+    }
+    friend bool operator==(const basic_string& a,const basic_string& b) { return !a.compare(b); }
+    friend bool operator!=(const basic_string& a,const basic_string& b) { return a.compare(b)!=0; }
+    friend bool operator<(const basic_string& a,const basic_string& b) { return a.compare(b)<0; }
+    friend basic_string operator+(basic_string a,const basic_string& b) { a+=b;return a; }
+};
+template<class C,class T> constexpr C basic_string<C,T>::empty_[1];
+using string=basic_string<char>;
+using wstring=basic_string<wchar_t>;
+}
+#endif

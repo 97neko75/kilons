@@ -1,0 +1,9 @@
+[Global]
+Name=kilons KDE Session
+Comment=kilons desktop session settings
+IconName=computer
+
+[Event/session-message]
+Name=Session message
+Comment=An update from the session settings
+Action=Popup

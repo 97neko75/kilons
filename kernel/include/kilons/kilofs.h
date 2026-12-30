@@ -87,10 +87,16 @@ struct kilofs {
 int kfs_format(struct kilofs *,struct kfs_device);
 int kfs_mount(struct kilofs *,struct kfs_device,int readonly);
 int kfs_sync(struct kilofs *);
+/* Offline growth only. The caller must extend the backing device first and
+ * retain a backup. A failed operation leaves the volume dirty. */
+int kfs_grow(struct kilofs *,uint32_t new_blocks);
 int kfs_space(struct kilofs *,struct kilons_statvfs *);
 int kfs_unmount(struct kilofs *);
 /* Offline check only. Dirty volumes may be inspected or repaired explicitly. */
 int kfs_mount_check(struct kilofs *,struct kfs_device,int readonly);
+/* Boot-time recovery for an exclusively owned, writable volume. A dirty
+ * volume is checked read-only first. Ambiguous damage is never repaired. */
+int kfs_mount_recover(struct kilofs *,struct kfs_device,int *recovered);
 int kfs_fsck(struct kilofs *,unsigned *errors);
 /* Read-only preflight. structural!=0 means automatic repair must not run. */
 int kfs_fsck_assess(struct kilofs *,unsigned *errors,int *structural);

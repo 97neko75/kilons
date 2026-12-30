@@ -8,7 +8,7 @@
 #include <wctype.h>
 #include <stdio.h>
 
-int errno;
+_Thread_local int errno;
 /* The hosted conversion test does not use target FILE streams. */
 int kilons_unget_bytes(const unsigned char *p,size_t n,FILE *f)
 { (void)p;(void)n;(void)f;return -1; }

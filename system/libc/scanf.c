@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,13 +284,18 @@ static int scan(struct input *in,const char *fmt,va_list *args)
     return assigned;
 }
 
+static void release_stream(void *stream) {funlockfile(stream);}
 int vfscanf(FILE *restrict f,const char *restrict fmt,va_list args)
 {
+    int n;
+    flockfile(f);
+    pthread_cleanup_push(release_stream,f);
     struct input in={.file=f};
     va_list copy;
     va_copy(copy,args);
-    int n=scan(&in,fmt,&copy);
+    n=scan(&in,fmt,&copy);
     va_end(copy);
+    pthread_cleanup_pop(1);
     return n;
 }
 int vscanf(const char *restrict fmt,va_list args) {return vfscanf(stdin,fmt,args);}

@@ -44,6 +44,14 @@ volatile struct limine_rsdp_request limine_rsdp_request = {
     .response = 0,
 };
 
+__attribute__((used, aligned(8), section(".limine_requests")))
+volatile struct limine_mp_request limine_mp_request = {
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0,
+    .response = 0,
+    .flags = 0, /* keep xAPIC mode */
+};
+
 __attribute__((used, aligned(8), section(".limine_requests_end")))
 volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
@@ -83,4 +91,8 @@ const struct limine_module_response *limine_modules(void) {
 const void *limine_rsdp_address(void) {
     if (!limine_rsdp_request.response) return 0;
     return limine_rsdp_request.response->address;
+}
+
+struct limine_mp_response *limine_mp_response(void) {
+    return limine_mp_request.response;
 }
