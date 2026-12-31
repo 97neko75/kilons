@@ -5,10 +5,12 @@
 extern "C" {
 #endif
 
+#include <features.h>
 
+#define __NEED_regoff_t
+#define __NEED_size_t
 
-#include <stddef.h>
-typedef ptrdiff_t regoff_t;
+#include <bits/alltypes.h>
 
 typedef struct re_pattern_buffer {
 	size_t re_nsub;

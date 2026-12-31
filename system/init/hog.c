@@ -1,4 +1,7 @@
-#include "../libc/unistd.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 /* The entire purpose of this ELF64 is to run without voluntary yields.
  * An IRQ0 user scheduler must still let other child processes make progress. */
 static volatile unsigned accumulator;

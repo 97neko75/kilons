@@ -1,4 +1,7 @@
-#include "../libc/unistd.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 /* Deliberate user-mode access to supervisor-only kernel memory.
  * A correct VM and exception handler terminate ONLY this process. */
 int main(void) {

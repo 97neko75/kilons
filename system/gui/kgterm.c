@@ -1,4 +1,4 @@
-/* Graphical command terminal. A persistent PKS reads commands through a
+/* Graphical command terminal. A persistent pksh reads commands through a
  * pipe; this is not a PTY and does not provide terminal job control. */
 #include "app.h"
 #include <sys/input_event.h>
@@ -61,7 +61,7 @@ static void draw(struct kg_surface s) {
     struct kg_rect all={0,0,s.width,s.height};
     kg_fill(s,all,0xff17212b);
     kg_fill(s,(struct kg_rect){0,0,s.width,30},0xff28668b);
-    kg_text(s,12,7,"PKS terminal",0xffffffff,all);
+    kg_text(s,12,7,"pksh terminal",0xffffffff,all);
     int lines=(s.height-66)/16,cols=(s.width-16)/8;
     if(lines>ROWS)lines=ROWS;
     if(cols>COLS)cols=COLS;

@@ -1,4 +1,9 @@
-#include "../libc/unistd.h"
+#include <sys/wait.h>
+#include <sched.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 /* Private fork memory: the child's data and register state are independent, but
  * inherited file descriptors share an open description and its offset. */
 static volatile unsigned marker;

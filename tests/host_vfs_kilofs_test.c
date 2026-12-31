@@ -10,6 +10,14 @@
 #include <stdio.h>
 #include <string.h>
 static struct kilofs mkfs;
+static unsigned char other_disk[512][512];
+static bool other_read(void *ctx,uint64_t lba,uint8_t out[512]){
+    (void)ctx;if(lba>=512)return false;memcpy(out,other_disk[lba],512);return true;
+}
+static bool other_write(void *ctx,uint64_t lba,const uint8_t in[512]){
+    (void)ctx;if(lba>=512)return false;memcpy(other_disk[lba],in,512);return true;
+}
+static bool other_flush(void *ctx){(void)ctx;return true;}
 int main(void){
     block_init();ramfs_init();vfs_init();
     int ram=block_register_test_ramdisk();assert(ram>=0);
@@ -79,5 +87,25 @@ int main(void){
     assert(vfs_unlink("/mnt/kfs/dir/b")==0);
     assert(vfs_rmdir("/mnt/kfs/dir")==0);
     assert(vfs_rmdir("/mnt/kfs")==-1); /* mounted root cannot be removed */
-    puts("host_vfs_kilofs_test: PASS");return 0;
+    struct block_device other={512,other_read,other_write,0};
+    int other_id=block_register(&other);assert(other_id>=0);
+    assert(block_set_flush(other_id,other_flush,0));
+    struct kfs_block_context other_ctx;struct kfs_device other_dev;
+    assert(kfs_bind_block(&other_dev,&other_ctx,other_id,1)==0);
+    assert(kfs_format(&mkfs,other_dev)==0);
+    int f=kfs_open(&mkfs,"/sample",VFS_READ|VFS_WRITE,1,0644);
+    assert(f>=0 && kfs_write(&mkfs,f,"other",5)==5 && kfs_close(&mkfs,f)==0);
+    assert(kfs_unmount(&mkfs)==0);
+    assert(vfs_mkdir("/mnt/other")==0 && vfs_mkdir("/mnt/duplicate")==0);
+    assert(vfs_mount_kilofs_extra("/mnt/other",other_id)==0);
+    assert(vfs_mount_kilofs_extra("/mnt/duplicate",other_id)<0 && vfs_errno()==K_EBUSY);
+    f=vfs_open("/mnt/other/sample",VFS_READ,0);assert(f>=3);
+    memset(buf,0,sizeof buf);assert(vfs_read(f,buf,5)==5 && !strcmp(buf,"other"));
+    assert(vfs_umount("/mnt/other")<0 && vfs_errno()==K_EBUSY);
+    assert(vfs_close(f)==0);
+    assert(vfs_open("/mnt/other/sample",VFS_WRITE,0)<0 && vfs_errno()==K_EROFS);
+    assert(vfs_umount("/mnt/other")==0);
+    assert(vfs_mount_kilofs_extra("/mnt/other",other_id)==0);
+    assert(vfs_umount("/mnt/other")==0);
+    puts("host_vfs_kilofs_test: PASS (independent read-only mounts and busy checks)");return 0;
 }

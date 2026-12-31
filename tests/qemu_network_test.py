@@ -48,11 +48,11 @@ def exercise(iso, ethernet):
             return wait_for(marker, start)
 
         try:
-            pos = wait_for(b"pks$ ")
+            pos = wait_for(b"pksh$ ")
             pos = command("ping -c 1 127.0.0.1", b"1 transmitted, 1 received", pos)
-            pos = wait_for(b"pks$ ", pos)
+            pos = wait_for(b"pksh$ ", pos)
             pos = command("nslookup localhost", b"Address: 127.0.0.1", pos)
-            pos = wait_for(b"pks$ ", pos)
+            pos = wait_for(b"pksh$ ", pos)
             if ethernet:
                 deadline = time.monotonic() + 60
                 while True:
@@ -61,7 +61,7 @@ def exercise(iso, ethernet):
                     pos = wait_for(b"1: lo:", pos)
                     pos = wait_for(b"dhcp ", pos)
                     pos = wait_for(b"\n", pos)
-                    pos = wait_for(b"pks$ ", pos)
+                    pos = wait_for(b"pksh$ ", pos)
                     data = log.read_bytes()[start:pos]
                     if b"inet 10.0.2.15/24" in data and b"dhcp bound" in data:
                         break
@@ -69,12 +69,12 @@ def exercise(iso, ethernet):
                         raise RuntimeError(f"DHCP did not bind; log: {log}")
                     time.sleep(1)
                 pos = command("nslookup example.com", b"Address: ", pos)
-                pos = wait_for(b"pks$ ", pos)
+                pos = wait_for(b"pksh$ ", pos)
                 pos = command("ip route", b"default via 10.0.2.2", pos)
-                pos = wait_for(b"pks$ ", pos)
+                pos = wait_for(b"pksh$ ", pos)
             else:
                 pos = command("ip link", b"1: lo:", pos)
-                pos = wait_for(b"pks$ ", pos)
+                pos = wait_for(b"pksh$ ", pos)
             print(f"Network guest {'e1000/DHCP/DNS' if ethernet else 'loopback only'} PASS")
         finally:
             guest.terminate()

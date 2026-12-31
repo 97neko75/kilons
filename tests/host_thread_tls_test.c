@@ -101,10 +101,9 @@ static void check_image(const char *path,int bss_only,int valid) {
         assert(thread_tls_allocate(&memory,&base1,&pages1,&fs1));
         assert(thread_tls_allocate(&memory,&base2,&pages2,&fs2));
         assert(fs1!=fs2 && !(fs1%16) && !(fs2%16));
-        struct kilons_tcb *tcb=(void *)(uintptr_t)fs1;
-        assert(tcb->self==fs1 && tcb->dtv[0]==fs1-memory.tls_offsets[0]);
-        unsigned char *a=(void *)(uintptr_t)tcb->dtv[0];
-        unsigned char *b=(void *)(uintptr_t)(((struct kilons_tcb *)(uintptr_t)fs2)->dtv[0]);
+        assert(*(uint64_t *)(uintptr_t)fs1==fs1 && *(uint64_t *)(uintptr_t)fs2==fs2);
+        unsigned char *a=(void *)(uintptr_t)(fs1-memory.tls_offsets[0]);
+        unsigned char *b=(void *)(uintptr_t)(fs2-memory.tls_offsets[0]);
         if(memory.tls_filesz)assert(!memcmp(a,memory.tls_image,(size_t)memory.tls_filesz));
         for(size_t i=memory.tls_filesz;i<memory.tls_size;i++)assert(a[i]==0);
         a[0]^=0xff;

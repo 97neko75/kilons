@@ -44,10 +44,10 @@
 | BOOT-02 · 启动 · 损坏启动介质与根分区恢复 | 待验证 / P0 | [kernel/core/main.c](../kernel/core/main.c#L231) | 扩展损坏超级块、根分区标识、模块缺失和错误路径测试，明确救援提示。 | 对损坏镜像逐项验证拒绝写入或进入可用救援路径，无静默回退。 |
 | FS-01 · 存储 · KILOFS 卷容量上限 | 已有但有限 / P1 | [kernel/include/kilons/kilofs.h](../kernel/include/kilons/kilofs.h#L8) | 调整块组元数据与缓存布局，设计兼容的卷格式升级和离线扩容。 | 超过 128 MiB 的卷完成分配、写入、截断、检查和重挂载。 |
 | FS-02 · 存储 · FAT32 只读及短文件名 | 已有但有限 / P1 | [kernel/filesystem/fat32_vfs.c](../kernel/filesystem/fat32_vfs.c#L5) | 按需实现长文件名、写入及一致性保护，继续保留只读挂载选项。 | 长文件名与短名兼容，写入、异常断电及外部 FAT 检查均通过。 |
-| FS-03 · 存储 · 通用在线分区管理 | 尚未提供 / P1 | [README.md](../README.md#L65) | 增加分区查看、创建、删除与操作前预览，保护已挂载和启动分区。 | 临时磁盘上的 GPT/MBR 操作可复查，错误和中断不会覆盖原盘。 |
-| FS-04 · 存储 · 单个 KILOFS 与 FAT 挂载实例 | 已有但有限 / P1 | [kernel/filesystem/vfs/vfs.c](../kernel/filesystem/vfs/vfs.c#L658)、[kernel/filesystem/vfs/vfs.c](../kernel/filesystem/vfs/vfs.c#L639) | 将文件系统实例状态移入每个挂载对象，审查引用计数和卸载生命周期。 | 两块独立 KILOFS 并发读写、卸载及重挂载，目录句柄保持正确。 |
+| FS-03 · 存储 · 通用在线分区管理 | 尚未提供 / P1 | [README.md](../README.md#L70) | 增加分区查看、创建、删除与操作前预览，保护已挂载和启动分区。 | 临时磁盘上的 GPT/MBR 操作可复查，错误和中断不会覆盖原盘。 |
+| FS-04 · 存储 · 单个 KILOFS 与 FAT 挂载实例 | 已有但有限 / P1 | [kernel/filesystem/vfs/vfs.c](../kernel/filesystem/vfs/vfs.c#L702)、[kernel/filesystem/vfs/vfs.c](../kernel/filesystem/vfs/vfs.c#L683) | 将文件系统实例状态移入每个挂载对象，审查引用计数和卸载生命周期。 | 两块独立 KILOFS 并发读写、卸载及重挂载，目录句柄保持正确。 |
 | FS-05 · 存储 · 非日志 KILOFS 写入顺序与断电恢复 | 待验证 / P0 | [kernel/include/kilons/kilofs.h](../kernel/include/kilons/kilofs.h#L9) | 扩展逐写入点故障注入和写缓存 flush 验证，维持非日志设计。 | 空间耗尽、稀疏文件、截断、目录变更和 fsck 修复在每个中断点有明确结果。 |
-| FS-06 · 存储 · 分区与扇区格式边界 | 已有但有限 / P1 | [README.md](../README.md#L65) | 评估并接入 4Kn、扩展分区链及混合分区只读识别。 | 外部生成的边界镜像可正确识别，冲突分区表拒绝写入。 |
+| FS-06 · 存储 · 分区与扇区格式边界 | 已有但有限 / P1 | [README.md](../README.md#L70) | 评估并接入 4Kn、扩展分区链及混合分区只读识别。 | 外部生成的边界镜像可正确识别，冲突分区表拒绝写入。 |
 | IO-01 · 设备 · AHCI 单命令队列与轮询 | 已有但有限 / P1 | [kernel/devices/ahci.c](../kernel/devices/ahci.c#L7) | 引入多命令队列、中断完成及 DMA 资源生命周期管理。 | 多并发读写、超时和重置测试通过，数据校验无误。 |
 | IO-02 · 设备 · NVMe 单命令队列与页大小限制 | 已有但有限 / P1 | [kernel/devices/nvme.c](../kernel/devices/nvme.c#L9) | 增加队列深度、中断、命名空间枚举和控制器复位处理。 | 多命名空间及并行 I/O 下通过故障注入和磁盘校验。 |
 | QA-01 · 测试 · 长期运行和存储恢复 | 待验证 / P0 | [tests/kilofs_soak.py](../tests/kilofs_soak.py#L19) | 在独立磁盘镜像和客机运行长时间读写、重启及空间耗尽测试。 | 记录持续时间、操作数、校验和及 fsck 结果。 |
@@ -74,7 +74,7 @@
 | --- | --- | --- | --- | --- |
 | VM-01 · 内存 · 物理内存管理上限 | 已有但有限 / P1 | [kernel/memory/physical.c](../kernel/memory/physical.c#L9) | 按固件内存图管理更大物理地址范围，测试保留区和高地址分配。 | 超过 1 GiB 的客机内存可用，分配回收与所有权检查通过。 |
 | VM-02 · 内存 · 固定虚拟内存区域 | 已有但有限 / P1 | [kernel/include/kilons/vm.h](../kernel/include/kilons/vm.h#L19) | 引入可扩展虚拟地址区域管理，完善按需映射、拆分和失败回滚。 | 超过现有限额的映射、拆分、保护和回收压力测试通过。 |
-| CPU-01 · 调度 · 用户进程仍依赖单 CPU 调度 | 已有但有限 / P1 | [kernel/arch/amd64/posix.c](../kernel/arch/amd64/posix.c#L1012) | 将调度、系统调用状态、地址空间切换和锁迁移为每 CPU 数据。 | 多核客机同时运行用户进程，竞争与 TLB 一致性测试通过。 |
+| CPU-01 · 调度 · 用户进程仍依赖单 CPU 调度 | 已有但有限 / P1 | [kernel/arch/amd64/posix.c](../kernel/arch/amd64/posix.c#L1013) | 将调度、系统调用状态、地址空间切换和锁迁移为每 CPU 数据。 | 多核客机同时运行用户进程，竞争与 TLB 一致性测试通过。 |
 | CPU-02 · 调度 · 辅助 CPU 仅运行隔离的内核任务 | 已有但有限 / P1 | [kernel/arch/amd64/smp.c](../kernel/arch/amd64/smp.c#L5) | 接入可抢占的每 CPU 任务调度、IPI 和工作迁移。 | 多核中断、任务迁移、退出与压力回归通过。 |
 | QA-02 · 测试 · 多核内存与进程压力 | 待验证 / P0 | [tests/run_smp_topology_tests.sh](../tests/run_smp_topology_tests.sh#L12) | 在多种 CPU 拓扑下扩展进程退出、锁竞争、内存回收和异常路径测试。 | 多核重复运行无资源泄漏、死锁或数据损坏。 |
 
@@ -88,14 +88,14 @@
 | LIB-04 · 工具链 · 原生 C++ 编译器 | 尚未提供 / P1 | [ports/tinycc/KILONS.md](../ports/tinycc/KILONS.md#L11) | 移植原生 C++ 编译工具链，接入汇编、链接、头文件和目标库。 | 在 kilons 客机内编译并运行跨多个翻译单元的 C++ 程序。 |
 | LIB-05 · 运行库 · 完整 C++ 标准库和异常展开 | 已有但有限 / P1 | [system/cxx/runtime.cpp](../system/cxx/runtime.cpp#L2) | 移植 libstdc++ 或 libc++ 及匹配的展开器，完成 RTTI、异常和线程集成。 | 容器、异常跨库传播、RTTI 和线程测试通过。 |
 | LIB-06 · 标准接口 · POSIX 入口与行为覆盖差距 | 待验证 / P1 | [tools/posix2024-audit/recheck.py](../tools/posix2024-audit/recheck.py#L51) | 重新运行入口审查，针对返回值、errno、竞争、取消和资源回收补行为测试。 | 入口 CSV 与行为测试分别报告，所有回退逐项列出。 |
-| SH-01 · Shell · PKS 脚本与管道固定上限 | 已有但有限 / P2 | [system/shell/script.c](../system/shell/script.c#L21) | 按需分配语法树与管道，覆盖长脚本、嵌套和错误释放。 | 超过旧限制的合法脚本运行正确，资源不足时给出诊断。 |
+| SH-01 · Shell · pksh 脚本与管道固定上限 | 已有但有限 / P2 | [system/shell/script.c](../system/shell/script.c#L24) | 按需分配语法树与管道，覆盖长脚本、嵌套和错误释放。 | 超过旧限制的合法脚本运行正确，资源不足时给出诊断。 |
 
 ### 0.6.28
 
 | 编号与事项 | 状态 / 优先级 | 证据 | 后续工作 | 验收 |
 | --- | --- | --- | --- | --- |
 | GUI-01 · 桌面 · 目标 Qt 6 运行库与 SDK | 尚未提供 / P1 | [ports/qt6/README.md](../ports/qt6/README.md#L39) | 构建目标 Qt、插件和 CMake SDK，打包目标运行依赖。 | 目标客机内运行 Widgets 与 Qt Quick 示例并验证输入和剪贴板。 |
-| GUI-02 · 桌面 · 原生 Xwayland | 尚未提供 / P1 | [README.md](../README.md#L232) | 移植 Xwayland 及依赖，接入现有会话认证和窗口管理。 | 目标客机内启动 X11 应用，验证窗口、输入和退出。 |
+| GUI-02 · 桌面 · 原生 Xwayland | 尚未提供 / P1 | [README.md](../README.md#L237) | 移植 Xwayland 及依赖，接入现有会话认证和窗口管理。 | 目标客机内启动 X11 应用，验证窗口、输入和退出。 |
 | GUI-03 · 桌面 · 原生 KWin 与 Plasma 会话 | 尚未提供 / P1 | [ports/qt6/README.md](../ports/qt6/README.md#L56) | 在目标 SDK 上移植所需 KF6、KWin、Plasma 和会话服务。 | 客机登录后可启动 Plasma、应用和设置，退出后资源正确回收。 |
 | GUI-04 · 图形 · EGL 与 Qt 图形集成 | 尚未提供 / P1 | [ports/gles2/README.md](../ports/gles2/README.md#L7) | 实现 EGL 所需的显示、上下文和缓冲交换，连接 Qt 图形后端。 | 客机 Qt Quick 与 OpenGL 窗口可持续绘制和调整大小。 |
 | GUI-05 · 桌面 · Wayland 客户端与尺寸边界 | 已有但有限 / P2 | [system/gui/wayland_server.h](../system/gui/wayland_server.h#L11) | 审查资源限额、协议对象与尺寸管理，按需扩展动态分配。 | 多客户端、窗口缩放、断开和资源耗尽测试通过。 |
@@ -107,19 +107,19 @@
 | 编号与事项 | 状态 / 优先级 | 证据 | 后续工作 | 验收 |
 | --- | --- | --- | --- | --- |
 | GPU-02 · 图形 · 独占 virgl 会话与共享 | 已有但有限 / P2 | [ports/qt6/README.md](../ports/qt6/README.md#L35) | 扩展设备上下文隔离、并发和资源配额，保留故障清理。 | 两个图形客户端并行运行，关闭或崩溃后不泄漏。 |
-| GPU-03 · 图形 · 实体 GPU 驱动 | 尚未提供 / P2 | [README.md](../README.md#L232) | 按硬件目标选择驱动和固件，建立显示、内存及命令提交接口。 | 选定实体设备通过模式设置、绘制和重启测试。 |
+| GPU-03 · 图形 · 实体 GPU 驱动 | 尚未提供 / P2 | [README.md](../README.md#L237) | 按硬件目标选择驱动和固件，建立显示、内存及命令提交接口。 | 选定实体设备通过模式设置、绘制和重启测试。 |
 | USB-01 · 设备 · USB 仅直接连接的启动协议键鼠 | 已有但有限 / P2 | [kernel/devices/usb_host.c](../kernel/devices/usb_host.c#L6) | 增加通用设备枚举、USB 集线器、复合设备和 HID 描述符支持。 | 集线器下键鼠、热插拔和错误恢复测试通过。 |
 | USB-02 · 设备 · USB 大容量存储等类别驱动 | 尚未提供 / P2 | [kernel/include/kilons/usb_hcd.h](../kernel/include/kilons/usb_hcd.h#L29) | 扩展端点传输能力并按需移植大容量存储等类别驱动。 | USB 磁盘读写及拔出故障注入后设备状态正确。 |
 | AUDIO-01 · 设备 · 音频硬件覆盖 | 已有但有限 / P2 | [kernel/core/main.c](../kernel/core/main.c#L131) | 按实际设备需求增加 HDA 等驱动，验证录放、混音和中断。 | 选定硬件长时间录放与设备错误恢复通过。 |
 | BUS-01 · 桌面 · 会话总线资源上限 | 已有但有限 / P2 | [system/services/session_bus.c](../system/services/session_bus.c#L31) | 评估按需缓冲、消息大小限制和背压，完善服务压力测试。 | 大消息、多客户端和服务退出时行为可预测。 |
-| TOOL-01 · 工具链 · Toybox 工具选择和行为审查 | 已有但有限 / P2 | [ports/toybox/UPSTREAM.md](../ports/toybox/UPSTREAM.md#L18) | 按实际用途扩展工具，并对既有命令核对参数、退出码和流式处理。 | 临时目录、管道、权限及错误路径测试覆盖所选命令。 |
+| TOOL-01 · 工具链 · 原生用户命令行为审查 | 已有但有限 / P2 | [tests/native_tools_test.py](../tests/native_tools_test.py#L1) | 按实际用途扩展工具，并继续核对边界、参数及退出码。 | 临时目录、管道、权限及错误路径测试覆盖所选命令。 |
 
 ### 按需
 
 | 编号与事项 | 状态 / 优先级 | 证据 | 后续工作 | 验收 |
 | --- | --- | --- | --- | --- |
 | DESIGN-01 · 设计边界 · KILOFS 非日志设计 | 设计边界 / P2 | [kernel/include/kilons/kilofs.h](../kernel/include/kilons/kilofs.h#L9) | 维持非日志设计，参考块组与位图设计完善恢复；不列入待移植日志功能。 | 文档、格式和恢复测试与非日志设计一致。 |
-| DESIGN-02 · 设计边界 · 不提供 Linux 私有 ABI 兼容 | 设计边界 / P2 | [ports/toybox/UPSTREAM.md](../ports/toybox/UPSTREAM.md#L15) | 保持 POSIX 用户接口和 kilons 自身内核 ABI，第三方软件通过移植适配。 | 新增移植不依赖 Linux 私有系统调用编号。 |
+| DESIGN-02 · 设计边界 · 不提供 Linux 私有 ABI 兼容 | 设计边界 / P2 | [kernel/include/kilons/kerrno.h](../kernel/include/kilons/kerrno.h#L3) | 保持 POSIX 用户接口和 kilons 自身内核 ABI，第三方软件通过移植适配。 | 新增移植不依赖 Linux 私有系统调用编号。 |
 
 ## 已删除的废弃文件
 

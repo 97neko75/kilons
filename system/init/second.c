@@ -1,4 +1,8 @@
-#include "../libc/unistd.h"
+#include <sched.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 /* Distinct ELF64 binary: verifies a new PID, fresh user stack/data and VFS. */
 static char scratch[80];
 static const char msg[]="Ring 3 second ELF64: independent image and PID PASS\n";

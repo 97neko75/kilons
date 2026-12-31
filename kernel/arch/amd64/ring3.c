@@ -17,6 +17,7 @@
 #include <kilons/process.h>
 #include <kilons/user_signal.h>
 #include <kilons/interrupt.h>
+#include <kilons/file_time.h>
 #include <kilons/net.h>
 #include <kilons/vfs.h>
 #include <kilons/ring3.h>
@@ -80,7 +81,7 @@ struct task_memory {
     struct vm_space space;
     struct mapped_file_page mapped_files[VM_ANON_PAGES];
     unsigned char *tls_image;
-    uint64_t tls_filesz,tls_size,tls_align;
+    uint64_t tls_filesz,tls_size,tls_align,tls_vaddr;
     uint64_t tls_offsets[KILONS_TLS_MODULES];
     unsigned tls_count;
     uint64_t init_list,fini_list;
@@ -113,6 +114,8 @@ struct user_task {
     struct user_signals signals;
     struct task_memory *memory;
     uint64_t fs_base,thread_stack,thread_stack_pages,thread_tls,thread_tls_pages,thread_value;
+    uint64_t clear_tid_address;
+    uint64_t musl_robust_list;
     bool thread_parked;
     bool cancel_pending,cancel_disabled,cancel_async,cancel_point;
     uint64_t cancel_entry;
@@ -159,14 +162,13 @@ static bool thread_tls_allocate(struct task_memory *memory,uint64_t *base,
     uint64_t span=(memory->tls_size+align-1)&~(align-1);
     uint64_t tcb_align=align<16?16:align;
     uint64_t offset=(span+tcb_align-1)&~(tcb_align-1);
-    unsigned count=(unsigned)((offset+sizeof(struct kilons_tcb)+PAGE-1)/PAGE);
+    unsigned count=(unsigned)((offset+4096+PAGE-1)/PAGE);
     uint64_t address=vm_space_anonymous(&memory->space,count);
     if(!address)return false;
-    struct kilons_tcb tcb={.self=address+offset};
-    for(unsigned i=0;i<memory->tls_count;i++)tcb.dtv[i]=tcb.self-memory->tls_offsets[i];
+    uint64_t self=address+offset;
     if((memory->tls_filesz && !vm_space_copyout(&memory->space,address+offset-span,memory->tls_image,
                                                (size_t)memory->tls_filesz)) ||
-       !vm_space_copyout(&memory->space,address+offset,&tcb,sizeof tcb)) {
+       !vm_space_copyout(&memory->space,address+offset,&self,sizeof self)) {
         (void)vm_space_unmap_anonymous(&memory->space,address,count);
         return false;
     }
@@ -283,6 +285,7 @@ static bool load_elf(struct task_memory *memory,int fd,size_t len,uint64_t *entr
     if(tls) {
         memory->tls_size=tls->memsz;
         memory->tls_filesz=tls->filesz;
+        memory->tls_vaddr=tls->vaddr;
         memory->tls_align=tls->align?tls->align:1;
         if(tls->memsz) {
             memory->tls_count=1;
@@ -393,7 +396,52 @@ static void futex_wake_key(struct user_task *self,bool shared,uint64_t key,unsig
         if(process_wake(other->pid)){other->regs.rax=0;count--;}
     }
 }
+/* A musl robust list contains a head, a signed offset to the lock word,
+ * and a pending operation. All pointers are validated in the exiting VM. */
+static void musl_robust_release(struct user_task *t,uint64_t node,int64_t offset)
+{
+    struct vm_space *vm=&t->memory->space;
+    uint64_t addr;
+    if(offset<0) {
+        if(node<(uint64_t)(-(offset+1))+1)return;
+        addr=node-(uint64_t)(-(offset+1))-1;
+    } else {
+        if(node>UINT64_MAX-(uint64_t)offset)return;
+        addr=node+(uint64_t)offset;
+    }
+    uint32_t word;
+    if((addr&3) || !vm_space_copyin(vm,&word,addr,sizeof word) ||
+       (word&0x3fffffffU)!=t->pid)return;
+    uint32_t next=(word&0x80000000U)|0x40000000U;
+    if(!vm_space_copyout(vm,addr,&next,sizeof next))return;
+    futex_wake_key(t,false,addr,UINT32_MAX);
+    unsigned id=0;uint64_t pa=0;
+    if(vm_space_futex_pin(vm,addr,&id,&pa)) {
+        futex_wake_key(t,true,((uint64_t)id<<12)|(addr&4095U),UINT32_MAX);
+        (void)vm_shared_cache_release(id,pa);
+    }
+}
+static void musl_robust_exit(struct user_task *t)
+{
+    if(!t->musl_robust_list || !t->memory)return;
+    struct {uint64_t head;int64_t offset;uint64_t pending;} list;
+    struct vm_space *vm=&t->memory->space;
+    uint64_t address=t->musl_robust_list;
+    t->musl_robust_list=0;
+    if(!vm_space_copyin(vm,&list,address,sizeof list))return;
+    if(list.offset < -4096 || list.offset > 4096)return;
+    uint64_t node=list.head;
+    for(unsigned i=0;i<2048 && node && node!=address;i++) {
+        uint64_t next;
+        if(!vm_space_copyin(vm,&next,node,sizeof next))break;
+        if(node!=list.pending)musl_robust_release(t,node,list.offset);
+        if(next==node)break;
+        node=next;
+    }
+    if(list.pending && list.pending!=address)musl_robust_release(t,list.pending,list.offset);
+}
 static void robust_owner_died(struct user_task *t) {
+    musl_robust_exit(t);
     while(t->robust_mutexes) {
         struct robust_mutex_node *node=t->robust_mutexes;
         t->robust_mutexes=node->next;
@@ -456,8 +504,13 @@ static uint32_t allocate_pid(void) {
 #include <kilons/exec_args.h>
 #define STACK_TOP (VM_USER_BASE+(VM_STACK_FIRST+VM_STACK_PAGES)*PAGE)
 static bool image_stack(const struct exec_args *args,struct task_memory *memory,uint64_t *rsp) {
-    struct exec_aux aux[2];
+    struct exec_aux aux[7];
     unsigned n=0;
+    aux[n++]=(struct exec_aux){6,PAGE}; /* AT_PAGESZ */
+    aux[n++]=(struct exec_aux){0x6b03,memory->tls_size};
+    aux[n++]=(struct exec_aux){0x6b04,memory->tls_align};
+    aux[n++]=(struct exec_aux){0x6b05,memory->tls_vaddr};
+    aux[n++]=(struct exec_aux){0x6b06,memory->tls_filesz};
     if(memory->init_list)aux[n++]=(struct exec_aux){KILONS_AT_INIT,memory->init_list};
     if(memory->fini_list)aux[n++]=(struct exec_aux){KILONS_AT_FINI,memory->fini_list};
     return exec_args_stack_aux(args,&memory->space,STACK_TOP,rsp,aux,n);
@@ -505,6 +558,7 @@ static int start_init(void) {
     if(!process_create_child(pid,0)) {
         forget_task(t);return -11;
     }
+    process_set_name(pid,"/sbin/init");
     t->pid=pid;t->reason=0;t->exit_status=255;t->started=false;
     t->wait_child=0;t->wait_user_status=0;t->wait_write_pending=false;
     t->used=true;
@@ -527,6 +581,7 @@ int ring3_fork(const struct user_context *parent_context) {
     if(!vm_space_clone(&t->memory->space,&current_task->memory->space)) {forget_task(t);return -12;}
     t->memory->tls_size=current_task->memory->tls_size;
     t->memory->tls_filesz=current_task->memory->tls_filesz;
+    t->memory->tls_vaddr=current_task->memory->tls_vaddr;
     t->memory->tls_align=current_task->memory->tls_align;
     t->memory->tls_count=current_task->memory->tls_count;
     t->memory->init_list=current_task->memory->init_list;
@@ -665,6 +720,7 @@ int ring3_execve(uint64_t path,uint64_t argv,uint64_t envp) {
     int fd=posix_open_exec(name);
     if(fd<0)return fd;
     int rc=replace_image(fd,argv,envp);
+    if(rc==0)process_set_name(process_thread_group(current_task->pid),name);
     (void)vfs_close(fd);
     return rc;
 }
@@ -1160,6 +1216,38 @@ static long create_user_thread(const struct user_context *ctx) {
     t->started=true;t->used=true;
     return tid;
 }
+/* A musl thread owns its stack and TLS. Validate all user addresses before
+ * publishing the task. The clear-tid word is released on actual exit. */
+static long create_external_thread(const struct user_context *ctx) {
+    struct user_task *self=current_task;
+    struct vm_space *space=&self->memory->space;
+    uint64_t entry=ctx->rdi,stack=ctx->rsi,tidptr=ctx->rdx,fs=ctx->r10,clear=ctx->r8;
+    if(!stack || !fs || !vm_space_check_execute(space,entry,1) ||
+       !vm_space_check(space,stack-1,1,false) || !vm_space_check(space,fs,sizeof(uint64_t),true) ||
+       (tidptr && !vm_space_check(space,tidptr,sizeof(uint32_t),true)) ||
+       (clear && !vm_space_check(space,clear,sizeof(uint32_t),true)))return -14;
+    struct user_task *t=free_task();
+    if(!t)return -11;
+    uint32_t tid=allocate_pid();
+    if(!tid || !process_create_thread(tid,self->pid)){forget_task(t);return -11;}
+    if(tidptr && !vm_space_copyout(space,tidptr,&tid,sizeof tid)) {
+        process_thread_exit(tid,0);forget_task(t);return -14;
+    }
+    t->memory=self->memory;t->memory->refs++;
+    t->pid=tid;t->fs_base=fs;t->clear_tid_address=clear;
+    t->regs=(struct user_context){.rip=entry,.rsp=stack,.cs=0x2b,.ss=0x33,.flags=0x202};
+    t->signals=self->signals;
+    t->signals.pending=0;t->signals.queued=0;t->signals.depth=0;t->signals.suspended=false;
+    fpu_save(&t->fpu);t->started=true;t->used=true;
+    return tid;
+}
+static void clear_thread_tid(struct user_task *t) {
+    if(!t->clear_tid_address)return;
+    uint32_t zero=0;
+    if(vm_space_copyout(&t->memory->space,t->clear_tid_address,&zero,sizeof zero))
+        futex_wake_key(t,false,t->clear_tid_address,UINT32_MAX);
+    t->clear_tid_address=0;
+}
 static int dispatch_thread(struct user_context *ctx) {
     struct user_task *t=current_task;
     uint32_t group=process_thread_group(t->pid);
@@ -1172,6 +1260,7 @@ static int dispatch_thread(struct user_context *ctx) {
         result=t->pid;
         break;
     case KILONS_SYS_THREAD_EXIT:
+        clear_thread_tid(t);
         t->thread_value=ctx->rdi;
         robust_owner_died(t);
         if(t->pid==group) {
@@ -1286,6 +1375,20 @@ static int dispatch(struct user_context *ctx) {
         console_write("kilons: P0 BOOT first user syscall nr=");
         print_uint(ctx->rax);
         console_write("\n");
+    }
+    if(ctx->rax==630) {
+        ctx->rax=(uint64_t)(int64_t)create_external_thread(ctx);return 0;
+    }
+    if(ctx->rax==632) {
+        if(ctx->rsi!=3*sizeof(uint64_t))ctx->rax=(uint64_t)-22;
+        else if(ctx->rdi && !vm_space_check(&current_task->memory->space,ctx->rdi,3*sizeof(uint64_t),false))
+            ctx->rax=(uint64_t)-14;
+        else {current_task->musl_robust_list=ctx->rdi;ctx->rax=0;}
+        return 0;
+    }
+    if(ctx->rax==631) {
+        current_task->clear_tid_address=ctx->rdi;
+        ctx->rax=current_task->pid;return 0;
     }
     if(ctx->rax==KILONS_SYS_ROBUST_MUTEX) {
         ctx->rax=(uint64_t)robust_mutex_control(current_task,ctx->rdi,ctx->rsi!=0);
@@ -1429,7 +1532,12 @@ static int dispatch(struct user_context *ctx) {
         } else ctx->rax=(uint64_t)-22;
         return 0;
     }
-    if(ctx->rax==60) { /* _exit(status) */
+    if(ctx->rax==60) { /* Exit this thread. */
+        clear_thread_tid(current_task);
+        ctx->rax=KILONS_SYS_THREAD_EXIT;
+        return dispatch_thread(ctx);
+    }
+    if(ctx->rax==231) { /* Exit the process group. */
         current_task->reason=2;
         current_task->exit_status=(int)((ctx->rdi&255U)<<8);
         return 1;
@@ -1572,6 +1680,33 @@ static int dispatch(struct user_context *ctx) {
         current_task->regs=*ctx;
         current_task->reason=WAIT_SET;
         return 1;
+    }
+    if(ctx->rax==230) { /* clock_nanosleep: relative or absolute deadline */
+        struct {int64_t sec,nsec;} req,now;
+        if(ctx->rdi>1 || (ctx->rsi&~1ULL)){ctx->rax=(uint64_t)-22;return 0;}
+        if(!vm_space_copyin(&current_task->memory->space,&req,ctx->rdx,sizeof req)) {
+            ctx->rax=(uint64_t)-14;return 0;
+        }
+        if(req.sec<0 || req.nsec<0 || req.nsec>=1000000000) {
+            ctx->rax=(uint64_t)-22;return 0;
+        }
+        if(ctx->rsi&1) {
+            uint64_t ticks=interrupt_ticks();
+            now.sec=(int64_t)(ticks/100);now.nsec=(int64_t)((ticks%100)*10000000ULL);
+            if(!ctx->rdi)wall_clock_read(&now.sec,&now.nsec);
+            if(req.sec<now.sec || (req.sec==now.sec && req.nsec<=now.nsec)) {
+                ctx->rax=0;return 0;
+            }
+            req.sec-=now.sec;req.nsec-=now.nsec;
+            if(req.nsec<0){req.sec--;req.nsec+=1000000000;}
+        }
+        if(!req.sec && !req.nsec){ctx->rax=0;return 0;}
+        current_task->sleep_sec=(uint64_t)req.sec;
+        current_task->sleep_nsec=(uint64_t)req.nsec;
+        current_task->sleep_start=interrupt_ticks();
+        current_task->sleep_remaining=(ctx->rsi&1)?0:ctx->r10;
+        current_task->regs=*ctx;current_task->regs.rax=0;
+        current_task->reason=WAIT_TIMER;return 1;
     }
     if(ctx->rax==35) {
         struct {int64_t sec,nsec;} req;
@@ -1843,6 +1978,13 @@ void ring3_on_fault(uint64_t vector,uint64_t error,uint64_t rip,uint64_t address
     console_write(" vector=");print_uint(vector);
     console_write(" rip=");print_hex64(rip);
     if(vector==14){console_write(" address=");print_hex64(address);}
+    if(KILONS_DIAGNOSTIC) {
+        uint64_t caller=0;
+        (void)vm_space_copyin(&current_task->memory->space,&caller,current_task->regs.rsp,sizeof caller);
+        console_write(" rdi=");print_hex64(current_task->regs.rdi);
+        console_write(" rsi=");print_hex64(current_task->regs.rsi);
+        console_write(" return=");print_hex64(caller);
+    }
     console_write("; kernel continues\n");
 }
 static void run_task(struct user_task *t) {

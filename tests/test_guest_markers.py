@@ -4,11 +4,11 @@ from guest_markers import find_marker
 plain = b"hello\r\n[root@kilons /tmp]# "
 colored = b"hello\r\n[\x1b[1;31mroot@kilons\x1b[0m \x1b[1;34m/tmp\x1b[0m]# "
 for data in (plain, colored, b"hello\r\n[kilons@kilons /]$ "):
-    assert find_marker(data, b"pks$ ") == len(data)
-    assert find_marker(data, b"hello\r\npks$ ") == len(data)
+    assert find_marker(data, b"pksh$ ") == len(data)
+    assert find_marker(data, b"hello\r\npksh$ ") == len(data)
     assert find_marker(data, b"absent") == -1
-    assert find_marker(data, b"pks$ ", len(data)) == -1
-assert find_marker(b"pks$ ", b"pks$ ") == -1
+    assert find_marker(data, b"pksh$ ", len(data)) == -1
+assert find_marker(b"pksh$ ", b"pksh$ ") == -1
 from qemu_core_test import check_boot_markers
 boot = b"\n".join((
     b"physical page allocator self-test passed", b"virtual mapping self-test passed",

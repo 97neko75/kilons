@@ -1,5 +1,5 @@
 #include "common.h"
-#include "../libc/syscall_internal.h"
+#include <syscall_internal.h>
 #include "../../include/boot_log.h"
 
 int main(int argc,char **argv) {

@@ -65,7 +65,7 @@ def send_keys(monitor, keys):
             time.sleep(0.12)
 
 
-def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=False):
+def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=False, core_commands=False):
     header = (pathlib.Path(__file__).resolve().parents[1] / "kernel/include/kilons/version.h").read_text()
     version = re.search(r'^#define KILONS_VERSION_STRING "([^"]+)"$', header, re.M)[1].encode()
     log_dir = pathlib.Path(iso).resolve().parent / "guest-logs"
@@ -77,6 +77,10 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
     print(f"Guest serial log: {log}", flush=True)
     args = ["qemu-system-x86_64", "-cdrom", iso, "-m", "256M", "-no-reboot",
             "-display", "none", "-serial", f"file:{log}", "-monitor", "stdio"]
+    if core_commands:
+        # HTTPS requires a hardware entropy source. QEMU's default CPU can
+        # omit RDRAND, while the emulated max CPU exposes it.
+        args[1:1] = ["-cpu", "max"]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         monitor = guest
         errors = (b"kregress: FAIL", b"usercheck: FAIL", b"stress FAIL", b"CPU exception",
@@ -84,7 +88,7 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                   b"failed: ", b"v06check: FAIL", b"posixcheck failed", b"symlink traversal failed",
                   b"exec argv/envp failed", b"pipeline/redirection failed", b"buscheck: FAIL", b"kdebuscheck: FAIL", b"dlcheck: FAIL", b"ftcheck: FAIL",
                   b"sync24check: FAIL", b"nativecccheck: compile FAIL", b"nativecccheck: link FAIL",
-                  b"nativecccheck: execute FAIL", b"posix24check: FAIL")
+                  b"nativecccheck: execute FAIL", b"posix24check: FAIL", b"pksh-features: FAIL", b"corecmdcheck: FAIL")
         def wait_for(marker, start=0, timeout=60):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -103,9 +107,9 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
             send_keys(monitor, (*"bad", "ctrl-u", *"read", "spc", "v", "ret"))
             offset = wait_for(b"read v\r\n", offset)
             send_keys(monitor, ("a", "c", "backspace", "b", "ret"))
-            offset = wait_for(b"\r\npks$ ", offset)
+            offset = wait_for(b"\r\npksh$ ", offset)
             send_keys(monitor, (*"echo", "spc", "shift-4", "v", "ret"))
-            return wait_for(b"\nab\r\npks$ ", offset)
+            return wait_for(b"\nab\r\npksh$ ", offset)
 
         try:
             if initramfs:
@@ -116,33 +120,41 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
             offset = wait_for(b"started /sbin/init", offset)
             if diagnostic:
                 offset = wait_for(b"P0 BOOT init process selected", offset)
-            offset = wait_for(b"pks$ ", offset)
-            if boot_only:
+            offset = wait_for(b"pksh$ ", offset)
+            if core_commands:
+                keys = []
+                specials = {"/": "slash", ".": "dot", "-": "minus", " ": "spc"}
+                for ch in "sh /usr/share/tests/core-commands.sh":
+                    keys.append(specials.get(ch, ch))
+                send_keys(monitor, (*keys, "ret"))
+                offset = wait_for(b"corecmdcheck: PASS", offset, timeout=180)
+                wait_for(b"pksh$ ", offset, timeout=15)
+            elif boot_only:
                 check_boot_markers(log.read_bytes())
             elif not diagnostic:
                 # Neither compact image contains the diagnostic programs.
                 # Successful exec is silent, so wait for command output.
                 if initramfs:
                     send_keys(monitor, (*"echo", "spc", *"ready", "ret"))
-                    offset = wait_for(b"\nready\r\npks$ ", offset)
+                    offset = wait_for(b"\nready\r\npksh$ ", offset)
                 else:
                     send_keys(monitor, (*"uname", "spc", "minus", "a", "ret"))
                     identity = b"kilons kilons " + version + b" " + version + b" amd64"
-                    offset = wait_for(b"\n" + identity + b"\r\npks$ ", offset)
+                    offset = wait_for(b"\n" + identity + b"\r\npksh$ ", offset)
                     offset = check_keyboard(offset)
                     send_keys(monitor, (*"echo", "spc", *"base", "spc",
                                         "shift-backslash", "spc", *"cat", "ret"))
-                    offset = wait_for(b"\nbase\r\npks$ ", offset)
+                    offset = wait_for(b"\nbase\r\npksh$ ", offset)
                     send_keys(monitor, (*"help", "ret"))
-                    offset = wait_for(b"Run ls /bin", offset)
-                    offset = wait_for(b"pks$ ", offset)
+                    offset = wait_for(b"Navigation  cd pwd", offset)
+                    offset = wait_for(b"pksh$ ", offset)
                     # Do not wait for a long-lived adopted child before respawning.
                     send_keys(monitor, (*"sleep", "spc", "6", "0", "spc", "shift-7", "ret"))
-                    offset = wait_for(b"pks$ ", offset)
+                    offset = wait_for(b"pksh$ ", offset)
                     # Check init respawns a killed interactive shell and restores the TTY.
                     send_keys(monitor, (*"kill", "spc", "minus", "9", "spc", "shift-4", "shift-4", "ret"))
-                    offset = wait_for(b"(PKS)\r\n", offset, timeout=15)
-                    offset = wait_for(b"pks$ ", offset)
+                    offset = wait_for(b"(pksh)\r\n", offset, timeout=15)
+                    offset = wait_for(b"pksh$ ", offset)
                     offset = check_keyboard(offset)
                     send_keys(monitor, (*"shutdown", "ret"))
                     wait_for(b"ACPI: sending S5 power-off request", offset, timeout=15)
@@ -159,14 +171,19 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                                b"mapprobe: mmap/mprotect/munmap + cwd PASS",
                                b"intrcheck: PASS", b"vfork/fexecve", b"posixcheck: PASS",
                                b"kregress: process/memory lifecycle PASS",
-                               b"kregress: PASS", b"pks$ "):
+                               b"kregress: PASS", b"pksh$ "):
                     offset = wait_for(marker, offset, timeout=180)
                 offset = check_keyboard(offset)
+                send_keys(monitor, (*"pksh", "spc", "slash", *"usr", "slash",
+                                    *"share", "slash", *"pksh", "slash",
+                                    *"features", "dot", *"sh", "ret"))
+                offset = wait_for(b"pksh-features: PASS", offset, timeout=60)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"usercheck", "ret"))
                 for marker in (b"fork copy-on-write and kernel copyout: PASS", b"process CPU usage: PASS",
                                b"file size limit and SIGXFSZ: PASS", b"statvfs and fstatvfs: PASS", b"timer and signal waits: PASS", b"named FIFO rendezvous and cancellation: PASS",
                                b"terminal timed read: PASS", b"shell signal and exit traps: PASS",
-                               b"base utilities: PASS", b"usercheck: PASS", b"pks$ "):
+                               b"base utilities: PASS", b"usercheck: PASS", b"pksh$ "):
                     offset = wait_for(marker, offset, timeout=180)
                 send_keys(monitor, (*"v06check", "ret"))
                 for marker in (b"v06check: pthread / TLS / condition / destructor PASS",
@@ -174,38 +191,38 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                                b"v06check: Unix SCM_RIGHTS / close-on-exec PASS",
                                b"v06check: IPv4 address and service lookup PASS",
                                b"v06check: shared memory / fork / file coherence PASS",
-                               b"v06check: PASS", b"pks$ "):
+                               b"v06check: PASS", b"pksh$ "):
                     offset = wait_for(marker, offset, timeout=60)
                 send_keys(monitor, (*"buscheck", "ret"))
                 offset = wait_for(b"buscheck: Unix credentials, D-Bus authentication and calls PASS", offset)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"kdebuscheck", "ret"))
                 offset = wait_for(b"kdebuscheck: native service activation PASS", offset, timeout=60)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"dlcheck", "ret"))
                 offset = wait_for(b"dlcheck: ELF dependencies, constructors, symbols and unload PASS", offset)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"ftcheck", "ret"))
                 offset = wait_for(b"ftcheck: SDK FreeType glyph rendering PASS", offset)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"nativecccheck", "ret"))
                 offset = wait_for(b"nativecccheck: compile, link, execute PASS", offset, timeout=180)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"sync24check", "ret"))
                 offset = wait_for(b"sync24check: PASS", offset, timeout=120)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"posix24check", "ret"))
                 offset = wait_for(b"posix24check: PASS", offset)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"p0check", "ret"))
                 offset = wait_for(b"p0check: streams, robust mutex, cancellation, queued signals PASS", offset)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"cxxcheck", "ret"))
                 offset = wait_for(b"C++ constructors, local guards, allocation and alignment PASS", offset)
                 offset = wait_for(b"C++ static destructors PASS", offset)
-                offset = wait_for(b"pks$ ", offset)
+                offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, ("s", "t", "r", "e", "s", "s", "ret"))
-                for marker in (b"kregress: process/memory stress PASS", b"pks$ "):
+                for marker in (b"kregress: process/memory stress PASS", b"pksh$ "):
                     offset = wait_for(marker, offset)
                 if soak_rounds:
                     # Physical keyboard events exercise the same shell path.
@@ -213,7 +230,7 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                     send_keys(monitor, (*"soak", "spc", *digits, "ret"))
                     offset = wait_for(f"soak: {soak_rounds} rounds PASS".encode(),
                                       offset, timeout=max(180, soak_rounds * 3))
-                    offset = wait_for(b"pks$ ", offset)
+                    offset = wait_for(b"pksh$ ", offset)
             data = log.read_bytes()
             if any(err in data for err in errors):
                 raise RuntimeError(log.read_text(errors="replace"))
@@ -234,11 +251,14 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--initramfs", action="store_true")
     modes.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--core-commands", action="store_true", help="run core command smoke tests in diagnostic image")
     parser.add_argument("--boot-only", action="store_true", help="stop after the shell prompt")
     parser.add_argument("--soak-rounds", type=int, default=0)
     options = parser.parse_args()
+    if options.core_commands and (not options.diagnostic or options.boot_only or options.soak_rounds):
+        parser.error("--core-commands requires --diagnostic and cannot be combined with other test modes")
     if options.soak_rounds and (not options.diagnostic or not 1 <= options.soak_rounds <= 100000):
         parser.error("--soak-rounds requires --diagnostic and a value in 1..100000")
     if options.boot_only and (not options.diagnostic or options.soak_rounds):
         parser.error("--boot-only requires --diagnostic and cannot be combined with --soak-rounds")
-    exercise(options.iso, options.initramfs, options.diagnostic, options.soak_rounds, options.boot_only)
+    exercise(options.iso, options.initramfs, options.diagnostic, options.soak_rounds, options.boot_only, options.core_commands)

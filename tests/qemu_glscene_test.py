@@ -86,7 +86,7 @@ def main():
                 send_keys(guest, ("down", "ret", "down", "down", "ret"))
                 pos = wait_for(b"kilons: virtio GPU virgl available")
                 pos = wait_for(b"kdesktop: first client tile presented", pos)
-                # The desktop terminal uses PKS over pipes, so its banner is
+                # The desktop terminal uses pksh over pipes, so its banner is
                 # presented on the framebuffer rather than the serial port.
                 time.sleep(2)
                 send_keys(guest, (*"glscene", "ret"))

@@ -1,5 +1,9 @@
-#include "../libc/unistd.h"
-/* Small userspace stream filter for PKS pipeline integration tests. */
+#include <sched.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
+/* Small userspace stream filter for pksh pipeline integration tests. */
 int main(void) {
     char buf[128];
     for(;;) {

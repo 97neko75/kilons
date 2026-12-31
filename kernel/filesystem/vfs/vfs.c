@@ -55,6 +55,7 @@ struct mount { const char *path; const struct fs_ops *ops; int active; int reado
 struct descriptor { unsigned refs,cwd_refs; uint64_t inode; int backend_fd; unsigned flags; const struct fs_ops *ops; size_t offset; unsigned append,nonblock,sync_flags,fifo; char path[256]; uint64_t detached_id; struct ramfs_info directory; };
 static struct mount mounts[MOUNT_COUNT];
 static int close_ref(int fd);
+static int mounted_on_disk(int mounted,int disk);
 static struct descriptor fds[FD_COUNT];
 static const struct fs_ops ram_ops = {
     1,
@@ -118,6 +119,46 @@ static const struct fs_ops kfs_ops={
     kfs_rename_adapter,kfs_trunc_adapter,kfs_ftrunc_adapter,kfs_fstat_adapter,
     kfs_stat_adapter,kfs_readdir_adapter,kfs_symlink_adapter,kfs_readlink_adapter
 };
+/* Additional read-only KILOFS mounts. Each instance has a distinct operations
+ * table, so descriptors and mount lifetime never alias the boot filesystem. */
+#define EXTRA_KFS_COUNT 2
+static struct kilofs *extra_fs[EXTRA_KFS_COUNT];
+static struct kfs_block_context extra_ctx[EXTRA_KFS_COUNT];
+static char extra_path[EXTRA_KFS_COUNT][256];
+static int extra_disk[EXTRA_KFS_COUNT]={-1,-1};
+#if __STDC_HOSTED__
+#include <stdlib.h>
+static void *fs_alloc(size_t n){return malloc(n);}
+static void fs_free(void *p){free(p);}
+#else
+#include <kilons/heap.h>
+static void *fs_alloc(size_t n){return kmalloc(n);}
+static void fs_free(void *p){if(p)(void)kfree(p);}
+#endif
+#define EXTRA_ADAPTER(N) \
+static int extra_open_##N(const char *p,unsigned f,int c,unsigned m){return kfs_open(extra_fs[N],p,f,c,m);} \
+static int extra_close_##N(int f){return kfs_close(extra_fs[N],f);} \
+static int extra_read_##N(int f,void *p,size_t n){return kfs_read(extra_fs[N],f,p,n);} \
+static int extra_seek_##N(int f,size_t n){return kfs_seek(extra_fs[N],f,n);} \
+static int extra_stat_##N(const char *p,struct ramfs_info *o){ \
+    struct kfs_info s;int r=kfs_stat(extra_fs[N],p,&s);if(r<0)return r;kfs_copy_info(o,&s);return 0;} \
+static int extra_fstat_##N(int f,struct ramfs_info *o){ \
+    struct kfs_info s;int r=kfs_fstat(extra_fs[N],f,&s);if(r<0)return r;kfs_copy_info(o,&s);return 0;} \
+static int extra_dir_##N(const char *p,unsigned i,struct ramfs_dirent *o){ \
+    struct kfs_dirent s;int r=kfs_readdir(extra_fs[N],p,i,&s);if(r!=1)return r; \
+    unsigned j=0;while(s.name[j] && j<sizeof o->name-1){o->name[j]=s.name[j];j++;} \
+    o->name[j]=0;o->is_dir=s.kind==KFS_KIND_DIR;return 1;} \
+static int extra_link_##N(const char *p,char *b,size_t n){return kfs_readlink(extra_fs[N],p,b,n);} \
+static const struct fs_ops extra_ops_##N={6+N,extra_open_##N,extra_close_##N,extra_read_##N,0, \
+    extra_seek_##N,0,0,0,0,0,0,extra_fstat_##N,extra_stat_##N,extra_dir_##N,0,extra_link_##N}
+EXTRA_ADAPTER(0);
+EXTRA_ADAPTER(1);
+static const struct fs_ops *const extra_ops[EXTRA_KFS_COUNT]={&extra_ops_0,&extra_ops_1};
+static int extra_index(const struct fs_ops *ops) {
+    for(int i=0;i<EXTRA_KFS_COUNT;i++)if(ops==extra_ops[i])return i;
+    return -1;
+}
+
 /* Device backends are optional in hosted filesystem-only tests. Strong
  * implementations are linked into the kernel. */
 #include <kilons/framebuffer.h>
@@ -422,6 +463,9 @@ void vfs_set_credentials(uint32_t uid,uint32_t gid) {
     VFS_GUARD;
     cred_uid=uid;cred_gid=gid;ramfs_set_identity(uid,gid);
     diskfs.uid=uid;diskfs.gid=gid;
+    for(unsigned i=0;i<EXTRA_KFS_COUNT;i++)if(extra_fs[i]){
+        extra_fs[i]->uid=uid;extra_fs[i]->gid=gid;
+    }
 }
 static void cache_invalidate(void) {
     for(unsigned i=0;i<DENTRY_SLOTS;i++)dentry_cache[i].valid=0;
@@ -701,6 +745,81 @@ int vfs_mount_kilofs_boot(const char *path,int block_id,int *recovered) {
      * Permit a checked read-only root so that recovery tools can run. */
     return mount_kilofs(path,block_id,0,0,recovered,2);
 }
+int vfs_mount_kilofs_extra(const char *path,int block_id) {
+    VFS_GUARD;
+    if(cred_uid!=0)return fail(K_EACCES);
+    if(install_conflicts_with_mount(block_id))return fail(K_EBUSY);
+    if(block_id<0)return fail(K_EINVAL);
+    int existing[2+EXTRA_KFS_COUNT]={fat_mount_disk,kilofs_mount_disk};
+    for(unsigned i=0;i<EXTRA_KFS_COUNT;i++)existing[2+i]=extra_disk[i];
+    for(unsigned i=0;i<2+EXTRA_KFS_COUNT;i++)
+        if(existing[i]>=0 && (mounted_on_disk(existing[i],block_id) ||
+                              mounted_on_disk(block_id,existing[i])))return fail(K_EBUSY);
+    char full[256];struct ramfs_info info;
+    if(checked(path,full,0,0)<0)return -1;
+    int rc=raw_stat(full,&info);if(rc<0)return fail(backend_errno(rc,K_ENOENT));
+    if(!info.is_dir)return fail(K_ENOTDIR);
+    for(unsigned i=0;i<MOUNT_COUNT;i++)
+        if(mounts[i].active && same(mounts[i].path,full))return fail(K_EEXIST);
+    int slot=0;
+    while(slot<EXTRA_KFS_COUNT && extra_fs[slot])slot++;
+    if(slot==EXTRA_KFS_COUNT)return fail(K_ENOSPC);
+    struct kilofs *fs=fs_alloc(sizeof *fs);if(!fs)return fail(K_ENOMEM);
+    /* kfs_mount checks the previous mount state before resetting the object. */
+    unsigned char *bytes=(unsigned char *)fs;
+    for(size_t i=0;i<sizeof *fs;i++)bytes[i]=0;
+    struct kfs_device dev;
+    rc=kfs_bind_block(&dev,&extra_ctx[slot],block_id,0);
+    if(rc>=0)rc=kfs_mount(fs,dev,1);
+    if(rc<0){fs_free(fs);return fail(backend_errno(rc,K_EIO));}
+    fs->uid=cred_uid;fs->gid=cred_gid;
+    copy_path(extra_path[slot],full);
+    if(mount_fs(extra_path[slot],extra_ops[slot])<0){
+        (void)kfs_unmount(fs);fs_free(fs);extra_path[slot][0]=0;return fail(K_ENOSPC);
+    }
+    extra_fs[slot]=fs;extra_disk[slot]=block_id;
+    for(unsigned i=0;i<MOUNT_COUNT;i++)
+        if(mounts[i].active && mounts[i].ops==extra_ops[slot])mounts[i].readonly=1;
+    cache_invalidate();last_errno=0;return 0;
+}
+/* Only detachable, explicitly mounted disk filesystems are accepted.
+ * Root, boot aliases, device mounts and volatile filesystems stay pinned. */
+int vfs_umount(const char *path) {
+    VFS_GUARD;
+    char full[256];
+    if(cred_uid!=0)return fail(K_EACCES);
+    if(checked(path,full,0,0)<0)return -1;
+    struct mount *m=NULL;
+    for(unsigned i=0;i<MOUNT_COUNT;i++)
+        if(mounts[i].active && same(mounts[i].path,full)) {m=&mounts[i];break;}
+    if(!m)return fail(K_ENOENT);
+    int extra=extra_index(m->ops);
+    if(extra>=0){
+        for(unsigned i=0;i<MOUNT_COUNT;i++)
+            if(&mounts[i]!=m && mounts[i].active && mount_match(mounts[i].path,full))return fail(K_EBUSY);
+        for(unsigned i=0;i<FD_COUNT;i++)
+            if(fds[i].refs && fds[i].ops==m->ops)return fail(K_EBUSY);
+        int rc=kfs_unmount(extra_fs[extra]);
+        if(rc<0)return fail(backend_errno(rc,K_EIO));
+        m->active=0;fs_free(extra_fs[extra]);extra_fs[extra]=NULL;
+        extra_disk[extra]=-1;extra_path[extra][0]=0;
+        cache_invalidate();last_errno=0;return 0;
+    }
+    if((m->ops!=&fat_ops && m->ops!=&kfs_ops) ||
+       same(full,"/") || !same(m->path,m->ops==&fat_ops?fat_mount_path:kilofs_mount_path))
+        return fail(K_EBUSY);
+    for(unsigned i=0;i<MOUNT_COUNT;i++)
+        if(&mounts[i]!=m && mounts[i].active && mount_match(mounts[i].path,full))
+            return fail(K_EBUSY);
+    for(unsigned i=0;i<FD_COUNT;i++)
+        if(fds[i].refs && fds[i].ops==m->ops)return fail(K_EBUSY);
+    if(m->ops==&kfs_ops) {
+        int rc=kfs_unmount(&diskfs);
+        if(rc<0)return fail(backend_errno(rc,K_EIO));
+        kilofs_mount_path[0]=0;kilofs_mount_disk=-1;persistent_boot_allowed=0;
+    } else {fat_mount_path[0]=0;fat_mount_disk=-1;}
+    m->active=0;cache_invalidate();last_errno=0;return 0;
+}
 /* Reject missing or incompatible boot programs before changing either
  * mount. The ELF loader still validates every segment before execution. */
 static int boot_program(const char *path) {
@@ -798,12 +917,30 @@ int vfs_shutdown(void){
         int rc=kfs_unmount(&diskfs);
         if(rc<0)return fail(backend_errno(rc,K_EIO));
     }
+    for(int i=0;i<FD_COUNT;i++)
+        if(fds[i].refs && extra_index(fds[i].ops)>=0){
+            fds[i].refs=1;fds[i].cwd_refs=0;
+            if(close_ref(i+3)<0)return -1;
+        }
+    for(int i=0;i<EXTRA_KFS_COUNT;i++)if(extra_fs[i]){
+        int rc=kfs_unmount(extra_fs[i]);if(rc<0)return fail(backend_errno(rc,K_EIO));
+        fs_free(extra_fs[i]);extra_fs[i]=NULL;extra_disk[i]=-1;extra_path[i][0]=0;
+    }
     for(int i=0;i<MOUNT_COUNT;i++)mounts[i].active=0;
     last_errno=0;return 0;
 }
 
 void vfs_init(void) {
     VFS_GUARD;
+    /* Initialization is also used to reset hosted test instances. */
+    for(unsigned i=0;i<FD_COUNT;i++)
+        if(fds[i].refs && extra_index(fds[i].ops)>=0){
+            fds[i].refs=1;fds[i].cwd_refs=0;(void)close_ref((int)i+3);
+        }
+    for(unsigned i=0;i<EXTRA_KFS_COUNT;i++)if(extra_fs[i]){
+        (void)kfs_unmount(extra_fs[i]);fs_free(extra_fs[i]);
+        extra_fs[i]=NULL;extra_disk[i]=-1;extra_path[i][0]=0;
+    }
     for(int i=0;i<FD_COUNT;i++) fds[i]=(struct descriptor){0};
     for(int i=0;i<MOUNT_COUNT;i++) mounts[i].active=0;
     install_handle=-1;
@@ -1381,7 +1518,11 @@ int vfs_fstat(int fd,struct vfs_info *info) {
 static int mount_space(const struct fs_ops *ops,int readonly,struct kilons_statvfs *out) {
     if(!out)return fail(K_EFAULT);
     struct kilons_statvfs info={0};
-    if(ops==&ram_ops)ramfs_space(&info);
+    int extra=extra_index(ops);
+    if(extra>=0){
+        int rc=kfs_space(extra_fs[extra],&info);
+        if(rc<0)return fail(backend_errno(rc,K_EIO));
+    } else if(ops==&ram_ops)ramfs_space(&info);
     else if(ops==&kfs_ops){
         int rc=kfs_space(&diskfs,&info);
         if(rc<0)return fail(backend_errno(rc,K_EIO));
@@ -1797,6 +1938,8 @@ int vfs_install_claim(int fd,int mode) {
     if(mode<0 || mode>2)return -K_EINVAL;
     if(mounted_on_disk(fat_mount_disk,disk) || mounted_on_disk(kilofs_mount_disk,disk))
         return -K_EBUSY;
+    for(unsigned i=0;i<EXTRA_KFS_COUNT;i++)
+        if(mounted_on_disk(extra_disk[i],disk))return -K_EBUSY;
     uint8_t sector[512];
     if(mode==1) {
         if(!block_read(disk,KILONS_INSTALL_MARKER_LBA,sector))return -K_EIO;

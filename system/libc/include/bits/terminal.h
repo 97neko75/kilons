@@ -1,1 +1,20 @@
-#include "../../../../include/terminal.h"
+#ifndef KILONS_TERMINAL_ABI_H
+#define KILONS_TERMINAL_ABI_H
+/* Native ioctl request and console operation numbers. */
+#define KILONS_TIOCGPTN 0x80045430UL
+#define KILONS_TIOCSPTLCK 0x40045431UL
+#define KILONS_TIOCGPTLCK 0x80045439UL
+#define KILONS_TIOCGWINSZ 0x5413UL
+#define KILONS_TIOCSWINSZ 0x5414UL
+#define KILONS_TIOCSCTTY 0x540eUL
+#define KILONS_TCGET 0
+#define KILONS_TCSET 1
+#define KILONS_TCFLUSH 4
+#define KILONS_TCDRAIN 7
+#define KILONS_TCGETPGRP 8
+#define KILONS_TCSETPGRP 9
+#define KILONS_TCGETSID 10
+#define KILONS_TTYNAME 11
+#define KILONS_TTYNAME_MAX 32
+#define KILONS_SYS_TTY 16
+#endif

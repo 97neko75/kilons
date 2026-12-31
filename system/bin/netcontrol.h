@@ -2,7 +2,7 @@
 #define KILONS_USER_NETCONTROL_H
 #include "common.h"
 #include "../../include/net_control.h"
-#include "../libc/syscall_internal.h"
+#include <syscall_internal.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <time.h>

@@ -1,4 +1,8 @@
-#include "../libc/unistd.h"
+#include <sys/mman.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 int main(void) {
     if(mmap(0,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE,-1,0)!=(void *)-1 || errno!=9)_exit(88);
     volatile unsigned char *mem=mmap(0,1,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);

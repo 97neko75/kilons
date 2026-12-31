@@ -56,20 +56,20 @@ def boot(build, kind, disk, verify=False):
                 wait(b"read-only KILOFS root mounted from selected controller")
             else:
                 wait(b"persistent KILOFS root mounted from selected controller")
-            off = wait(b"pks$ ")
+            off = wait(b"pksh$ ")
             send_keys(guest, keys("lsblk\n"))
             off = wait(b"NAME           BYTES        ACCESS TABLE PART UUID", off)
             if kind in ("ahci-ro", "nvme-ro"):
                 off = wait(b" ro GPT 1 ", off)
-                off = wait(b"pks$ ", off)
+                off = wait(b"pksh$ ", off)
                 send_keys(guest, keys("test -w /var/tmp\n"))
-                off = wait(b"pks$ ", off)
+                off = wait(b"pksh$ ", off)
                 send_keys(guest, keys("echo $?\n"))
-                off = wait(b"\n1\r\npks$ ", off)
+                off = wait(b"\n1\r\npksh$ ", off)
                 send_keys(guest, keys("test -r /var/tmp\n"))
-                off = wait(b"pks$ ", off)
+                off = wait(b"pksh$ ", off)
                 send_keys(guest, keys("echo $?\n"))
-                wait(b"\n0\r\npks$ ", off)
+                wait(b"\n0\r\npksh$ ", off)
                 send_keys(guest, keys("shutdown\n"))
                 guest.wait(timeout=20)
                 if guest.returncode:
@@ -79,18 +79,18 @@ def boot(build, kind, disk, verify=False):
                 # disk0 is the Limine module; the IDE disk is registered next.
                 off = wait(b"/dev/disk1", off)
                 off = wait(b" ro ", off)
-                off = wait(b"pks$ ", off)
+                off = wait(b"pksh$ ", off)
                 send_keys(guest, keys("shutdown\n"))
                 guest.wait(timeout=20)
                 if guest.returncode:
                     raise RuntimeError(f"QEMU exited {guest.returncode}: {log}")
                 return
-            off = wait(b"pks$ ", off)
+            off = wait(b"pksh$ ", off)
             if not verify:
                 send_keys(guest, keys("echo saved > /var/tmp/storage-check\n"))
-                off = wait(b"pks$ ", off)
+                off = wait(b"pksh$ ", off)
             send_keys(guest, keys("cat /var/tmp/storage-check\n"))
-            off = wait(b"\nsaved\r\npks$ ", off)
+            off = wait(b"\nsaved\r\npksh$ ", off)
             send_keys(guest, keys("shutdown\n"))
             guest.wait(timeout=20)
             if guest.returncode:

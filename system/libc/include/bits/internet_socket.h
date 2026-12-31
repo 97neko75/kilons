@@ -1,1 +1,16 @@
-#include "../../../../include/internet_socket.h"
+#ifndef KILONS_INTERNET_SOCKET_H
+#define KILONS_INTERNET_SOCKET_H
+#define AF_INET 2
+#define PF_INET AF_INET
+#define AF_INET6 10
+#define PF_INET6 AF_INET6
+#define IPPROTO_IPV6 41
+#define IPPROTO_ICMPV6 58
+#define SOCK_DGRAM 2
+#define IPPROTO_IP 0
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+#define INADDR_ANY 0U
+#define INADDR_LOOPBACK 0x7f000001U
+#define INADDR_BROADCAST 0xffffffffU
+#endif

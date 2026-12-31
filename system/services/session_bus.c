@@ -1,7 +1,9 @@
 /* Local D-Bus session message bus. Implements the standard wire format and
  * a bounded set of bus methods. Unix FD passing is not advertised. */
 #ifndef _GNU_SOURCE
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #endif
 #include <sys/socket.h>
 #include <sys/un.h>

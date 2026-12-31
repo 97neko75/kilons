@@ -104,12 +104,12 @@ def exercise(build, kind, firmware):
                 off=wait(b"Installation complete.",off,timeout=1800)
             # Let the guest close the target and power down before hashing it.
             # Killing QEMU at the first refusal message races process cleanup.
-            wait(b"pks$ ",off)
+            wait(b"pksh$ ",off)
             send_keys(guest,keys("shutdown\n"))
             wait(b"ACPI: sending S5 power-off request",off,timeout=30)
             if guest.wait(timeout=30):raise RuntimeError("shutdown failed")
         boot("install",install)
-        boot("refuse",lambda g,w,l:install(g,w,l,b"n"))
+        boot("refuse",lambda g,w,l:install(g,w,l,b"n",existing=True))
         if digest(disk)!=digest(snapshot):
             first=None
             with disk.open("rb") as actual,snapshot.open("rb") as original:
@@ -127,16 +127,16 @@ def exercise(build, kind, firmware):
             off=wait(b"kilons: installed KILOFS root mounted by UUID")
             if verify=="recovered":
                 wait(b"kilons: dirty installed KILOFS checked and recovered")
-            off=wait(b"pks$ ",off)
+            off=wait(b"pksh$ ",off)
             if not verify:
                 send_keys(guest,keys("echo saved > /var/tmp/install-check\n"))
-                off=wait(b"pks$ ",off)
+                off=wait(b"pksh$ ",off)
                 # fsync the file before simulating a power cut.
-                send_keys(guest,keys("toybox sync\n"))
-                wait(b"pks$ ",off)
+                send_keys(guest,keys("sync\n"))
+                wait(b"pksh$ ",off)
                 return
             send_keys(guest,keys("cat /var/tmp/install-check\n"))
-            off=wait(b"\nsaved\r\npks$ ",off)
+            off=wait(b"\nsaved\r\npksh$ ",off)
             send_keys(guest,keys("shutdown\n"))
             wait(b"ACPI: sending S5 power-off request",off,timeout=30)
             if guest.wait(timeout=30):raise RuntimeError("shutdown failed")

@@ -1223,6 +1223,11 @@ ST_FUNC void tcc_add_runtime(TCCState *s1)
         }
 #endif
         tcc_add_support(s1, TCC_LIBTCC1);
+#ifdef CONFIG_TCC_KILONS
+        /* The compiler support archive can introduce libc references (e.g.
+         * __va_arg calls abort). Rescan libc after loading that archive. */
+        tcc_add_library_err(s1, "c");
+#endif
         /* add crt end if not memory output */
 #ifndef CONFIG_TCC_KILONS
         if (s1->output_type != TCC_OUTPUT_MEMORY)

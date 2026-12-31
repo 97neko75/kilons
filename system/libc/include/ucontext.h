@@ -1,18 +1,25 @@
-#ifndef KILONS_UCONTEXT_H
-#define KILONS_UCONTEXT_H
-#include "bits/ucontext_abi.h"
-typedef kilons_stack_t stack_t;
-typedef kilons_ucontext_t ucontext_t;
+#ifndef _UCONTEXT_H
+#define _UCONTEXT_H
 #ifdef __cplusplus
 extern "C" {
 #endif
-int getcontext(ucontext_t *);
-int setcontext(const ucontext_t *);
-int swapcontext(ucontext_t *,ucontext_t *);
-void makecontext(ucontext_t *,void (*)(void),int,...);
+
+#include <features.h>
+
+#include <signal.h>
+
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
+#define NGREG (sizeof(gregset_t)/sizeof(greg_t))
+#endif
+
+struct __ucontext;
+
+int  getcontext(struct __ucontext *);
+void makecontext(struct __ucontext *, void (*)(), int, ...);
+int  setcontext(const struct __ucontext *);
+int  swapcontext(struct __ucontext *, const struct __ucontext *);
+
 #ifdef __cplusplus
 }
 #endif
-#define SS_ONSTACK 1
-#define SS_DISABLE 2
 #endif

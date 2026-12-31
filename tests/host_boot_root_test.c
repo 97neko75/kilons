@@ -71,22 +71,7 @@ int main(int argc,char **argv){
         if(!strcmp(d.d_name,"cat"))found=1;
     }
     assert(!rc && found && entries==argc-3 && vfs_close(directory)==0);
-    check_link("/bin/sh","/bin/pks",2);
-    /* Each selected applet is an executable hard link to the multiplexer. */
-    FILE *applets=fopen("ports/toybox/applets.txt","r");assert(applets);
-    char names[64][64],name[64];unsigned count=0;
-    while(fgets(name,sizeof name,applets)){
-        size_t n=strcspn(name,"\r\n");name[n]=0;
-        assert(n && n<sizeof names[0] && count<64);
-        strcpy(names[count++],name);
-    }
-    assert(!ferror(applets) && !fclose(applets) && count);
-    for(unsigned i=0;i<count;i++){
-        char path[128];
-        assert(strlen(names[i])<sizeof names[0]);
-        snprintf(path,sizeof path,"/usr/toybox/bin/%.63s",names[i]);
-        check_link("/bin/toybox",path,count+1);
-    }
+    check_link("/bin/sh","/bin/pksh",2);
     if(test){
         check_link("/bin/kregress","/bin/stress",3);
         check_link("/bin/kregress","/bin/test19",3);

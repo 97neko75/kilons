@@ -85,10 +85,10 @@ def check_capture(iso, logdir):
             raise RuntimeError(f"Missing {marker!r} in {log}\n"+log.read_text(errors="replace"))
         try:
             offset=wait(b"kilons: AC97 PCM output initialized")
-            offset=wait(b"pks$ ",offset)
+            offset=wait(b"pksh$ ",offset)
             send_keys(guest,(*"mediacheck","spc",*"capture","ret"))
             offset=wait(b"mediacheck capture: PASS",offset)
-            wait(b"pks$ ",offset)
+            wait(b"pksh$ ",offset)
         finally:
             if guest.poll() is None:
                 guest.terminate()
@@ -125,7 +125,7 @@ def main():
         try:
             offset=wait(b"kilons: virtio GPU 2D ready")
             offset=wait(b"kilons: AC97 PCM output initialized",offset)
-            offset=wait(b"pks$ ",offset)
+            offset=wait(b"pksh$ ",offset)
             send_keys(guest,(*"mediacheck","spc",*"gpu","ret"))
             offset=wait(b"mediacheck gpu: frame submitted",offset)
             time.sleep(.3)
@@ -135,10 +135,10 @@ def main():
                 time.sleep(.3)
                 capture(guest,pathlib.Path(directory)/"partial.ppm",partial=True)
             offset=wait(b"mediacheck gpu: PASS",offset)
-            offset=wait(b"pks$ ",offset)
+            offset=wait(b"pksh$ ",offset)
             send_keys(guest,(*"mediacheck","spc",*"audio","ret"))
             offset=wait(b"mediacheck audio: PASS",offset)
-            offset=wait(b"pks$ ",offset)
+            offset=wait(b"pksh$ ",offset)
         finally:
             if guest.poll() is None:
                 guest.terminate()

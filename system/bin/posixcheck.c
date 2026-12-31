@@ -33,18 +33,23 @@ static int file_check(int dir) {
     if(fd<0)return 0;
     struct stat info;
     char buf[4]={0};
-    int ok=fstat(fd,&info)==0 && (info.st_mode&0777)==0660 &&
-           info.st_uid==getuid() && info.st_gid==getgid() &&
-           write(fd,"abc",3)==3 && pwrite(fd,"Z",1,1)==1 &&
-           pread(fd,buf,3,0)==3 && equal(buf,"aZc") && lseek(fd,0,SEEK_CUR)==3 &&
-           renameat(dir,"original",dir,"renamed")==0 &&
-           fchmodat(dir,"renamed",0400,0)==0 && faccessat(dir,"renamed",R_OK,0)==0 &&
-           directory_check(dir);
+    int ok=1;
+#define FILE_STAGE(expr) do { if(!(expr)){printf("posixcheck file: %s errno=%d\n",#expr,errno);ok=0;} } while(0)
+    FILE_STAGE(fstat(fd,&info)==0 && (info.st_mode&0777)==0660 && info.st_uid==getuid() && info.st_gid==getgid());
+    if(ok)FILE_STAGE(write(fd,"abc",3)==3);
+    if(ok)FILE_STAGE(pwrite(fd,"Z",1,1)==1);
+    if(ok)FILE_STAGE(pread(fd,buf,3,0)==3 && equal(buf,"aZc"));
+    if(ok)FILE_STAGE(lseek(fd,0,SEEK_CUR)==3);
+    if(ok)FILE_STAGE(renameat(dir,"original",dir,"renamed")==0);
+    if(ok)FILE_STAGE(fchmodat(dir,"renamed",0400,0)==0);
+    if(ok)FILE_STAGE(faccessat(dir,"renamed",R_OK,0)==0);
+    if(ok)FILE_STAGE(directory_check(dir));
     const struct timespec times[2]={{946684800,0},{1234567890,123}};
-    if(ok)ok=linkat(dir,"renamed",dir,"alias",0)==0 &&
-             futimens(fd,times)==0 && fstatat(dir,"alias",&info,0)==0 &&
-             info.st_nlink==2 && info.st_atime==946684800 && info.st_mtime==1234567890 &&
-             lseek(fd,0,SEEK_HOLE)==3 && unlinkat(dir,"alias",0)==0;
+    if(ok)FILE_STAGE(linkat(dir,"renamed",dir,"alias",0)==0);
+    if(ok)FILE_STAGE(futimens(fd,times)==0);
+    if(ok)FILE_STAGE(fstatat(dir,"alias",&info,0)==0 && info.st_nlink==2 && info.st_atime==946684800 && info.st_mtime==1234567890);
+    if(ok)FILE_STAGE(lseek(fd,0,SEEK_HOLE)==3);
+    if(ok)FILE_STAGE(unlinkat(dir,"alias",0)==0);
     if(unlinkat(dir,"renamed",0)<0) {
         unlinkat(dir,"original",0);
         ok=0;
@@ -147,9 +152,17 @@ int main(void) {
     if(mkdirat(AT_FDCWD,root,0777)<0)return 1;
     int dir=open(root,O_DIRECTORY|O_RDONLY);
     char cwd[64];
-    int ok=dir>=0 && fchdir(dir)==0 && file_check(dir) &&
-           getcwd(cwd,sizeof cwd) && equal(cwd,root) && cwd_lifetime_check(dir,root) &&
-           getcwd(cwd,sizeof cwd) && equal(cwd,root) && group_check() && stop_check() && exec_check();
+    int ok=1;
+#define STAGE(expr) do { if(!(expr)){printf("posixcheck: failed %s errno=%d\n",#expr,errno);ok=0;} } while(0)
+    STAGE(dir>=0);
+    if(ok)STAGE(fchdir(dir)==0);
+    if(ok)STAGE(file_check(dir));
+    if(ok)STAGE(getcwd(cwd,sizeof cwd) && equal(cwd,root));
+    if(ok)STAGE(cwd_lifetime_check(dir,root));
+    if(ok)STAGE(getcwd(cwd,sizeof cwd) && equal(cwd,root));
+    if(ok)STAGE(group_check());
+    if(ok)STAGE(stop_check());
+    if(ok)STAGE(exec_check());
     if(dir>=0)close(dir);
     if(chdir("/")<0 || rmdir(root)<0)ok=0;
     umask(saved);

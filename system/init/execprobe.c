@@ -1,4 +1,7 @@
-#include "../libc/unistd.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "../../kernel/include/kilons/version.h"
 /* A successful execve replaces this image with /bin/second. */
 int main(void) {

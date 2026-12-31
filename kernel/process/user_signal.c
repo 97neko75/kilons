@@ -132,11 +132,11 @@ void signal_cancel_suspend(struct user_signals *s) {
 bool signal_enter(struct user_signals *s,const struct vm_space *vm,struct user_context *r,int sig) {
     if(!s||!vm||!r||!signal_valid(sig)||r->rsp<136U)return false;
     struct user_action action=s->actions[sig];
-    _Static_assert(sizeof(struct kilons_mcontext)==sizeof(struct user_context),"signal register layout");
+
     if((action.flags&KILONS_SA_SIGINFO) &&
-       r->rsp<128U+sizeof(struct kilons_siginfo)+sizeof(kilons_ucontext_t)+38U)
+       r->rsp<128U+128U+sizeof(kilons_ucontext_t)+38U)
         return false;
-    uint64_t info_sp=((r->rsp-128-sizeof(struct kilons_siginfo))&~15ULL);
+    uint64_t info_sp=((r->rsp-128-128)&~15ULL);
     uint64_t sp=(action.flags&KILONS_SA_SIGINFO)?info_sp-8:((r->rsp-128)&~15ULL)-8;
     uint64_t context_sp=0;
     if(action.flags&KILONS_SA_SIGINFO) {
@@ -144,10 +144,22 @@ bool signal_enter(struct user_signals *s,const struct vm_space *vm,struct user_c
         sp=context_sp-8;
         kilons_ucontext_t context={0};
         context.uc_stack.ss_flags=2; /* No alternate signal stack installed. */
-        context.uc_sigmask=s->suspended?s->suspend_mask:s->mask;
-        for(unsigned i=0;i<sizeof *r;i++)
-            ((uint8_t *)&context.uc_mcontext)[i]=((const uint8_t *)r)[i];
-        if(!vm_space_copyout(vm,info_sp,&s->delivery,sizeof s->delivery) ||
+        context.uc_sigmask[0]=(s->suspended?s->suspend_mask:s->mask)>>1;
+        uint64_t *g=context.uc_mcontext.gregs;
+        g[0]=r->r8;g[1]=r->r9;g[2]=r->r10;g[3]=r->r11;
+        g[4]=r->r12;g[5]=r->r13;g[6]=r->r14;g[7]=r->r15;
+        g[8]=r->rdi;g[9]=r->rsi;g[10]=r->rbp;g[11]=r->rbx;
+        g[12]=r->rdx;g[13]=r->rax;g[14]=r->rcx;g[15]=r->rsp;
+        g[16]=r->rip;g[17]=r->flags;g[18]=r->cs;
+        g[21]=context.uc_sigmask[0];
+        unsigned char info[128]={0};
+        int *words=(int *)(void *)info;
+        words[0]=s->delivery.si_signo;words[1]=s->delivery.si_errno;
+        words[2]=s->delivery.si_code;words[4]=s->delivery.si_pid;
+        words[5]=s->delivery.si_uid;
+        if(sig==SIGCHLD)words[6]=s->delivery.si_status;
+        else *(uint64_t *)(void *)(info+24)=(uint64_t)(uintptr_t)s->delivery.si_value.sival_ptr;
+        if(!vm_space_copyout(vm,info_sp,info,sizeof info) ||
            !vm_space_copyout(vm,context_sp,&context,sizeof context))return false;
     }
     if(s->depth==32 || (action.handler>1 &&
@@ -182,15 +194,19 @@ bool signal_return(struct user_signals *s,const struct vm_space *vm,struct user_
     if(frame->context_sp) {
         kilons_ucontext_t user;
         if(!vm || !vm_space_copyin(vm,&user,frame->context_sp,sizeof user))return false;
-        for(unsigned i=0;i<sizeof restored;i++)
-            ((uint8_t *)&restored)[i]=((const uint8_t *)&user.uc_mcontext)[i];
+        const uint64_t *g=user.uc_mcontext.gregs;
+        restored.r8=g[0];restored.r9=g[1];restored.r10=g[2];restored.r11=g[3];
+        restored.r12=g[4];restored.r13=g[5];restored.r14=g[6];restored.r15=g[7];
+        restored.rdi=g[8];restored.rsi=g[9];restored.rbp=g[10];restored.rbx=g[11];
+        restored.rdx=g[12];restored.rax=g[13];restored.rcx=g[14];restored.rsp=g[15];
+        restored.rip=g[16];restored.flags=g[17];
         /* Never return with kernel selectors, IOPL, NT or VM enabled. */
         if(restored.cs!=0x2b || restored.ss!=0x33 || !restored.rsp ||
            !vm_space_check_execute(vm,restored.rip,1) ||
            !vm_space_check(vm,restored.rsp-1,1,true))return false;
         const uint64_t user_flags=0x0000000000240dd5ULL;
         restored.flags=(restored.flags & user_flags)|0x202;
-        mask=blockable(user.uc_sigmask);
+        mask=blockable(user.uc_sigmask[0]<<1);
     }
     s->depth--;
     *r=restored;

@@ -34,7 +34,7 @@ build/sanitize/kilofs_fault
 build/sanitize/kilofs_groups
 "$CC" $FLAGS $KILOFS_SRCS tests/host_kilofs_stress_test.c -o build/sanitize/kilofs_stress
 build/sanitize/kilofs_stress
-"$CC" $FLAGS -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 system/shell/pks.c system/shell/script.c \
-    system/shell/arith.c system/shell/trap.c system/shell/builtins.c -o build/sanitize/host_pks
-python3 tests/host_pks_test.py build/sanitize/host_pks
+"$CC" $FLAGS -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 system/shell/pksh.c system/shell/script.c \
+    system/shell/arith.c system/shell/trap.c system/shell/builtins.c -o build/sanitize/host_pksh
+python3 tests/host_pksh_test.py build/sanitize/host_pksh
 echo "P0/POSIX/KILOFS $CC ASan/UBSan hosted suite: PASS"

@@ -137,10 +137,11 @@ static void check_signal_frames(void) {
     assert(signal_enter(&state,&vm,&live,SIGUSR1) && live.rdx && live.rsi);
     kilons_ucontext_t context;
     assert(vm_space_copyin(&vm,&context,live.rdx,sizeof context));
-    assert(context.uc_mcontext.rip==interrupted.rip && context.uc_mcontext.rsp==interrupted.rsp);
-    assert(vm_space_copyin(&vm,&queued,live.rsi,sizeof queued) && queued.si_value.sival_int==456);
-    context.uc_mcontext.rax=12345;
-    context.uc_sigmask=1UL<<SIGUSR2;
+    assert(context.uc_mcontext.gregs[16]==interrupted.rip && context.uc_mcontext.gregs[15]==interrupted.rsp);
+    uint32_t info_words[8];
+    assert(vm_space_copyin(&vm,info_words,live.rsi,sizeof info_words) && info_words[6]==456);
+    context.uc_mcontext.gregs[13]=12345;
+    context.uc_sigmask[0]=1UL<<(SIGUSR2-1);
     assert(vm_space_copyout(&vm,live.rdx,&context,sizeof context));
     live.rip=trampoline+KILONS_SIGNAL_RESTORER_BYTES;
     interrupted.rax=12345;

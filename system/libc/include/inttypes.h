@@ -1,173 +1,229 @@
-#ifndef KILONS_INTTYPES_H
-#define KILONS_INTTYPES_H
-#include <stdint.h>
-/* AMD64 LP64 ABI, matching the compiler types in stdint.h. */
-#define PRId8 "hhd"
-#define PRIi8 "hhi"
-#define PRIo8 "hho"
-#define PRIu8 "hhu"
-#define PRIx8 "hhx"
-#define PRIX8 "hhX"
-#define PRId16 "hd"
-#define PRIi16 "hi"
-#define PRIo16 "ho"
-#define PRIu16 "hu"
-#define PRIx16 "hx"
-#define PRIX16 "hX"
-#define PRId32 "d"
-#define PRIi32 "i"
-#define PRIo32 "o"
-#define PRIu32 "u"
-#define PRIx32 "x"
-#define PRIX32 "X"
-#define PRId64 "ld"
-#define PRIi64 "li"
-#define PRIo64 "lo"
-#define PRIu64 "lu"
-#define PRIx64 "lx"
-#define PRIX64 "lX"
-#define PRId_LEAST8 "hhd"
-#define PRIi_LEAST8 "hhi"
-#define PRIo_LEAST8 "hho"
-#define PRIu_LEAST8 "hhu"
-#define PRIx_LEAST8 "hhx"
-#define PRIX_LEAST8 "hhX"
-#define PRId_LEAST16 "hd"
-#define PRIi_LEAST16 "hi"
-#define PRIo_LEAST16 "ho"
-#define PRIu_LEAST16 "hu"
-#define PRIx_LEAST16 "hx"
-#define PRIX_LEAST16 "hX"
-#define PRId_LEAST32 "d"
-#define PRIi_LEAST32 "i"
-#define PRIo_LEAST32 "o"
-#define PRIu_LEAST32 "u"
-#define PRIx_LEAST32 "x"
-#define PRIX_LEAST32 "X"
-#define PRId_LEAST64 "ld"
-#define PRIi_LEAST64 "li"
-#define PRIo_LEAST64 "lo"
-#define PRIu_LEAST64 "lu"
-#define PRIx_LEAST64 "lx"
-#define PRIX_LEAST64 "lX"
-#define PRId_FAST8 "hhd"
-#define PRIi_FAST8 "hhi"
-#define PRIo_FAST8 "hho"
-#define PRIu_FAST8 "hhu"
-#define PRIx_FAST8 "hhx"
-#define PRIX_FAST8 "hhX"
-#define PRId_FAST16 "ld"
-#define PRIi_FAST16 "li"
-#define PRIo_FAST16 "lo"
-#define PRIu_FAST16 "lu"
-#define PRIx_FAST16 "lx"
-#define PRIX_FAST16 "lX"
-#define PRId_FAST32 "ld"
-#define PRIi_FAST32 "li"
-#define PRIo_FAST32 "lo"
-#define PRIu_FAST32 "lu"
-#define PRIx_FAST32 "lx"
-#define PRIX_FAST32 "lX"
-#define PRId_FAST64 "ld"
-#define PRIi_FAST64 "li"
-#define PRIo_FAST64 "lo"
-#define PRIu_FAST64 "lu"
-#define PRIx_FAST64 "lx"
-#define PRIX_FAST64 "lX"
-#define PRIdMAX "ld"
-#define PRIiMAX "li"
-#define PRIoMAX "lo"
-#define PRIuMAX "lu"
-#define PRIxMAX "lx"
-#define PRIXMAX "lX"
-#define PRIdPTR "ld"
-#define PRIiPTR "li"
-#define PRIoPTR "lo"
-#define PRIuPTR "lu"
-#define PRIxPTR "lx"
-#define PRIXPTR "lX"
-#define SCNd8 "hhd"
-#define SCNi8 "hhi"
-#define SCNo8 "hho"
-#define SCNu8 "hhu"
-#define SCNx8 "hhx"
-#define SCNd16 "hd"
-#define SCNi16 "hi"
-#define SCNo16 "ho"
-#define SCNu16 "hu"
-#define SCNx16 "hx"
-#define SCNd32 "d"
-#define SCNi32 "i"
-#define SCNo32 "o"
-#define SCNu32 "u"
-#define SCNx32 "x"
-#define SCNd64 "ld"
-#define SCNi64 "li"
-#define SCNo64 "lo"
-#define SCNu64 "lu"
-#define SCNx64 "lx"
-#define SCNd_LEAST8 "hhd"
-#define SCNi_LEAST8 "hhi"
-#define SCNo_LEAST8 "hho"
-#define SCNu_LEAST8 "hhu"
-#define SCNx_LEAST8 "hhx"
-#define SCNd_LEAST16 "hd"
-#define SCNi_LEAST16 "hi"
-#define SCNo_LEAST16 "ho"
-#define SCNu_LEAST16 "hu"
-#define SCNx_LEAST16 "hx"
-#define SCNd_LEAST32 "d"
-#define SCNi_LEAST32 "i"
-#define SCNo_LEAST32 "o"
-#define SCNu_LEAST32 "u"
-#define SCNx_LEAST32 "x"
-#define SCNd_LEAST64 "ld"
-#define SCNi_LEAST64 "li"
-#define SCNo_LEAST64 "lo"
-#define SCNu_LEAST64 "lu"
-#define SCNx_LEAST64 "lx"
-#define SCNd_FAST8 "hhd"
-#define SCNi_FAST8 "hhi"
-#define SCNo_FAST8 "hho"
-#define SCNu_FAST8 "hhu"
-#define SCNx_FAST8 "hhx"
-#define SCNd_FAST16 "ld"
-#define SCNi_FAST16 "li"
-#define SCNo_FAST16 "lo"
-#define SCNu_FAST16 "lu"
-#define SCNx_FAST16 "lx"
-#define SCNd_FAST32 "ld"
-#define SCNi_FAST32 "li"
-#define SCNo_FAST32 "lo"
-#define SCNu_FAST32 "lu"
-#define SCNx_FAST32 "lx"
-#define SCNd_FAST64 "ld"
-#define SCNi_FAST64 "li"
-#define SCNo_FAST64 "lo"
-#define SCNu_FAST64 "lu"
-#define SCNx_FAST64 "lx"
-#define SCNdMAX "ld"
-#define SCNiMAX "li"
-#define SCNoMAX "lo"
-#define SCNuMAX "lu"
-#define SCNxMAX "lx"
-#define SCNdPTR "ld"
-#define SCNiPTR "li"
-#define SCNoPTR "lo"
-#define SCNuPTR "lu"
-#define SCNxPTR "lx"
+#ifndef _INTTYPES_H
+#define _INTTYPES_H
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#include <features.h>
+#include <stdint.h>
+
+#define __NEED_wchar_t
+#include <bits/alltypes.h>
+
 typedef struct { intmax_t quot, rem; } imaxdiv_t;
+
 intmax_t imaxabs(intmax_t);
 imaxdiv_t imaxdiv(intmax_t, intmax_t);
+
 intmax_t strtoimax(const char *__restrict, char **__restrict, int);
 uintmax_t strtoumax(const char *__restrict, char **__restrict, int);
-intmax_t wcstoimax(const __WCHAR_TYPE__ *__restrict, __WCHAR_TYPE__ **__restrict, int);
-uintmax_t wcstoumax(const __WCHAR_TYPE__ *__restrict, __WCHAR_TYPE__ **__restrict, int);
+
+intmax_t wcstoimax(const wchar_t *__restrict, wchar_t **__restrict, int);
+uintmax_t wcstoumax(const wchar_t *__restrict, wchar_t **__restrict, int);
+
+#if UINTPTR_MAX == UINT64_MAX
+#define __PRI64  "l"
+#define __PRIPTR "l"
+#else
+#define __PRI64  "ll"
+#define __PRIPTR ""
+#endif
+
+#define PRId8  "d"
+#define PRId16 "d"
+#define PRId32 "d"
+#define PRId64 __PRI64 "d"
+
+#define PRIdLEAST8  "d"
+#define PRIdLEAST16 "d"
+#define PRIdLEAST32 "d"
+#define PRIdLEAST64 __PRI64 "d"
+
+#define PRIdFAST8  "d"
+#define PRIdFAST16 "d"
+#define PRIdFAST32 "d"
+#define PRIdFAST64 __PRI64 "d"
+
+#define PRIi8  "i"
+#define PRIi16 "i"
+#define PRIi32 "i"
+#define PRIi64 __PRI64 "i"
+
+#define PRIiLEAST8  "i"
+#define PRIiLEAST16 "i"
+#define PRIiLEAST32 "i"
+#define PRIiLEAST64 __PRI64 "i"
+
+#define PRIiFAST8  "i"
+#define PRIiFAST16 "i"
+#define PRIiFAST32 "i"
+#define PRIiFAST64 __PRI64 "i"
+
+#define PRIo8  "o"
+#define PRIo16 "o"
+#define PRIo32 "o"
+#define PRIo64 __PRI64 "o"
+
+#define PRIoLEAST8  "o"
+#define PRIoLEAST16 "o"
+#define PRIoLEAST32 "o"
+#define PRIoLEAST64 __PRI64 "o"
+
+#define PRIoFAST8  "o"
+#define PRIoFAST16 "o"
+#define PRIoFAST32 "o"
+#define PRIoFAST64 __PRI64 "o"
+
+#define PRIu8  "u"
+#define PRIu16 "u"
+#define PRIu32 "u"
+#define PRIu64 __PRI64 "u"
+
+#define PRIuLEAST8  "u"
+#define PRIuLEAST16 "u"
+#define PRIuLEAST32 "u"
+#define PRIuLEAST64 __PRI64 "u"
+
+#define PRIuFAST8  "u"
+#define PRIuFAST16 "u"
+#define PRIuFAST32 "u"
+#define PRIuFAST64 __PRI64 "u"
+
+#define PRIx8  "x"
+#define PRIx16 "x"
+#define PRIx32 "x"
+#define PRIx64 __PRI64 "x"
+
+#define PRIxLEAST8  "x"
+#define PRIxLEAST16 "x"
+#define PRIxLEAST32 "x"
+#define PRIxLEAST64 __PRI64 "x"
+
+#define PRIxFAST8  "x"
+#define PRIxFAST16 "x"
+#define PRIxFAST32 "x"
+#define PRIxFAST64 __PRI64 "x"
+
+#define PRIX8  "X"
+#define PRIX16 "X"
+#define PRIX32 "X"
+#define PRIX64 __PRI64 "X"
+
+#define PRIXLEAST8  "X"
+#define PRIXLEAST16 "X"
+#define PRIXLEAST32 "X"
+#define PRIXLEAST64 __PRI64 "X"
+
+#define PRIXFAST8  "X"
+#define PRIXFAST16 "X"
+#define PRIXFAST32 "X"
+#define PRIXFAST64 __PRI64 "X"
+
+#define PRIdMAX __PRI64 "d"
+#define PRIiMAX __PRI64 "i"
+#define PRIoMAX __PRI64 "o"
+#define PRIuMAX __PRI64 "u"
+#define PRIxMAX __PRI64 "x"
+#define PRIXMAX __PRI64 "X"
+
+#define PRIdPTR __PRIPTR "d"
+#define PRIiPTR __PRIPTR "i"
+#define PRIoPTR __PRIPTR "o"
+#define PRIuPTR __PRIPTR "u"
+#define PRIxPTR __PRIPTR "x"
+#define PRIXPTR __PRIPTR "X"
+
+#define SCNd8   "hhd"
+#define SCNd16  "hd"
+#define SCNd32  "d"
+#define SCNd64  __PRI64 "d"
+
+#define SCNdLEAST8  "hhd"
+#define SCNdLEAST16 "hd"
+#define SCNdLEAST32 "d"
+#define SCNdLEAST64 __PRI64 "d"
+
+#define SCNdFAST8  "hhd"
+#define SCNdFAST16 "d"
+#define SCNdFAST32 "d"
+#define SCNdFAST64 __PRI64 "d"
+
+#define SCNi8   "hhi"
+#define SCNi16  "hi"
+#define SCNi32  "i"
+#define SCNi64  __PRI64 "i"
+
+#define SCNiLEAST8  "hhi"
+#define SCNiLEAST16 "hi"
+#define SCNiLEAST32 "i"
+#define SCNiLEAST64 __PRI64 "i"
+
+#define SCNiFAST8  "hhi"
+#define SCNiFAST16 "i"
+#define SCNiFAST32 "i"
+#define SCNiFAST64 __PRI64 "i"
+
+#define SCNu8   "hhu"
+#define SCNu16  "hu"
+#define SCNu32  "u"
+#define SCNu64  __PRI64 "u"
+
+#define SCNuLEAST8  "hhu"
+#define SCNuLEAST16 "hu"
+#define SCNuLEAST32 "u"
+#define SCNuLEAST64 __PRI64 "u"
+
+#define SCNuFAST8 "hhu"
+#define SCNuFAST16 "u"
+#define SCNuFAST32 "u"
+#define SCNuFAST64 __PRI64 "u"
+
+#define SCNo8   "hho"
+#define SCNo16  "ho"
+#define SCNo32  "o"
+#define SCNo64  __PRI64 "o"
+
+#define SCNoLEAST8  "hho"
+#define SCNoLEAST16 "ho"
+#define SCNoLEAST32 "o"
+#define SCNoLEAST64 __PRI64 "o"
+
+#define SCNoFAST8  "hho"
+#define SCNoFAST16 "o"
+#define SCNoFAST32 "o"
+#define SCNoFAST64 __PRI64 "o"
+
+#define SCNx8   "hhx"
+#define SCNx16  "hx"
+#define SCNx32  "x"
+#define SCNx64  __PRI64 "x"
+
+#define SCNxLEAST8  "hhx"
+#define SCNxLEAST16 "hx"
+#define SCNxLEAST32 "x"
+#define SCNxLEAST64 __PRI64 "x"
+
+#define SCNxFAST8  "hhx"
+#define SCNxFAST16 "x"
+#define SCNxFAST32 "x"
+#define SCNxFAST64 __PRI64 "x"
+
+#define SCNdMAX __PRI64 "d"
+#define SCNiMAX __PRI64 "i"
+#define SCNoMAX __PRI64 "o"
+#define SCNuMAX __PRI64 "u"
+#define SCNxMAX __PRI64 "x"
+
+#define SCNdPTR __PRIPTR "d"
+#define SCNiPTR __PRIPTR "i"
+#define SCNoPTR __PRIPTR "o"
+#define SCNuPTR __PRIPTR "u"
+#define SCNxPTR __PRIPTR "x"
+
 #ifdef __cplusplus
 }
 #endif
+
 #endif
+

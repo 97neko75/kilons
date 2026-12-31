@@ -60,6 +60,8 @@ int vfs_fchmod(int,unsigned);
 int vfs_chmodat(const char *,unsigned,int);
 int vfs_chmod(const char *path,unsigned mode);
 /* Mount a validated FAT32 block partition (read-only) at an existing directory. */
+int vfs_umount(const char *path);
+int vfs_mount_kilofs_extra(const char *path,int block_id);
 int vfs_mount_fat32(const char *path,int block_id);
 int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk);
 int vfs_mount_kilofs_persistent(const char *path,int block_id);

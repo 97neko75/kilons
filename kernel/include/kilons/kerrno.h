@@ -1,6 +1,6 @@
 #ifndef KILONS_KERRNO_H
 #define KILONS_KERRNO_H
-/* Small Linux-numbered negative errno ABI used by the current PKS libc.
+/* Small Linux-numbered negative errno ABI used by the current pksh libc.
  * POSIX does not standardize numerical errno values. */
 #define K_EPERM 1
 #define K_ENOENT 2
@@ -10,6 +10,7 @@
 #define K_EBUSY 16
 #define K_EAGAIN 11
 #define K_EACCES 13
+#define K_ENOMEM 12
 #define K_EFAULT 14
 #define K_EEXIST 17
 #define K_EXDEV 18

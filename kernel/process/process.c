@@ -8,6 +8,7 @@
  * NOT an SMP lock and does not turn the task scheduler into a SMP scheduler. */
 struct process_record {
     uint32_t uid,saved_uid;
+    char name[64];
     uint64_t user_ticks,system_ticks,children_user_ticks,children_system_ticks;
     uint32_t pid,parent,pgid,sid,group,joiner;
     uint64_t thread_value;
@@ -146,6 +147,8 @@ bool process_create_child(uint32_t pid,uint32_t parent) {
     if(slot<process_capacity) {
         records[slot]=(struct process_record){.pid=pid,.parent=parent,.group=pid,.state=PROCESS_READY,
             .uid=uid,.saved_uid=saved_uid,.pgid=pgid,.sid=sid};
+        const char *name=ancestor?ancestor->name:"init";
+        unsigned n=0;while(n+1<sizeof records[slot].name && name[n]){records[slot].name[n]=name[n];n++;}
         ok=true;
     }
 out:
@@ -456,6 +459,35 @@ int process_collect_group(uint32_t parent,uint32_t group,int *status) {
 }
 int process_collect_any(uint32_t parent,int *status) {
     return process_collect_selected(parent,-1,status);
+}
+void process_set_name(uint32_t pid,const char *path) {
+    if(!path)return;
+    const char *name=path;
+    for(const char *p=path;*p;p++)if(*p=='/' && p[1])name=p+1;
+    uint64_t flags=kilons_irq_save();
+    struct process_record *p=find_locked(pid);
+    if(p) {
+        unsigned n=0;while(n+1<sizeof p->name && name[n]){p->name[n]=name[n];n++;}
+        p->name[n]=0;
+    }
+    kilons_irq_restore(flags);
+}
+/* Index is a table slot, not a PID. Threads are represented by their leader. */
+int process_snapshot(unsigned index,struct kilons_proc_info *out) {
+    if(!out)return -1;
+    uint64_t flags=kilons_irq_save();
+    int result=0;
+    for(unsigned i=index;i<process_capacity;i++) {
+        const struct process_record *p=&records[i];
+        if(p->state==PROCESS_FREE || p->group!=p->pid)continue;
+        *out=(struct kilons_proc_info){.pid=p->pid,.ppid=p->parent,.uid=p->uid,
+            .state=p->stopped?5U:(unsigned)p->state,
+            .user_ticks=p->user_ticks,.system_ticks=p->system_ticks};
+        for(unsigned j=0;j<sizeof out->name;j++)out->name[j]=p->name[j];
+        result=(int)i+1;break;
+    }
+    kilons_irq_restore(flags);
+    return result;
 }
 void process_note_uid(uint32_t pid,uint32_t uid,uint32_t saved) {
     uint64_t flags=kilons_irq_save();

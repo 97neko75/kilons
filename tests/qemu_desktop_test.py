@@ -65,7 +65,7 @@ def main():
             offset = wait_for(b"kdesktop: window created Status area", offset)
             time.sleep(4)
             send_keys(guest, ("ctrl-alt-esc",))
-            wait_for(b"pks$ ", offset, timeout=30)
+            wait_for(b"pksh$ ", offset, timeout=30)
             print("QEMU desktop framebuffer, keyboard, notification, status area and logout PASS", flush=True)
         finally:
             if guest.poll() is None:

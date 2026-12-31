@@ -1,0 +1,5 @@
+BearSSL 0.6, https://bearssl.org/bearssl-0.6.tar.gz
+Archive SHA-256: 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
+Original source in inc/ and src/ is unmodified. See LICENSE.txt and
+per-file notices. Kilons builds with automatic RNG and clock access disabled;
+the HTTPS adapter supplies getentropy() and the system UTC clock explicitly.

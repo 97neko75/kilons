@@ -142,7 +142,11 @@ with tempfile.TemporaryDirectory(prefix="kilons-install-test-") as tmp:
         with source.open("rb") as f, bad.open("wb") as out:
             while chunk:=f.read(1024*1024): out.write(chunk)
         with bad.open("r+b") as f:
-            f.seek(offset);f.write(b"\xff")
+            f.seek(offset)
+            old=f.read(1)
+            assert old
+            f.seek(offset)
+            f.write(bytes([old[0]^0xff]))
         subprocess.run([runner,bad,target,str(total),str(enlarged),"--reject"],check=True)
         bad.unlink()
     # Accept old v0.6.19 raw-GPT strings as well as standard UUIDs.

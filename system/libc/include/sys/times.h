@@ -1,15 +1,25 @@
+#ifndef	_SYS_TIMES_H
+#define	_SYS_TIMES_H
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-#ifndef KILONS_SYS_TIMES_H
-#define KILONS_SYS_TIMES_H
-#include <time.h>
+
+#define __NEED_clock_t
+#include <bits/alltypes.h>
+
 struct tms {
-    clock_t tms_utime,tms_stime,tms_cutime,tms_cstime;
+	clock_t tms_utime;
+	clock_t tms_stime;
+	clock_t tms_cutime;
+	clock_t tms_cstime;
 };
-clock_t times(struct tms *);
-#endif
+
+clock_t times (struct tms *);
 
 #ifdef __cplusplus
 }
 #endif
+
+#endif
+

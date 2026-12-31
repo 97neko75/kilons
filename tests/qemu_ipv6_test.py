@@ -48,14 +48,14 @@ def exercise(iso, model):
         def run(command, marker, pos):
             send_keys(guest, keys(command))
             found = wait(marker, pos)
-            return wait(b"pks$ ", found)
+            return wait(b"pksh$ ", found)
 
-        pos = wait(b"pks$ ")
+        pos = wait(b"pksh$ ")
         # Wait for DAD and a router advertisement, then inspect actual guest state.
         deadline = time.monotonic() + 45
         while True:
             send_keys(guest, keys("ip -6 addr"))
-            end = wait(b"pks$ ", pos)
+            end = wait(b"pksh$ ", pos)
             data = log.read_bytes()[pos:end]
             pos = end
             if b"inet6 fd42:6b69:6c6f:" in data and b"preferred" in data:
@@ -70,10 +70,10 @@ def exercise(iso, model):
             raise RuntimeError("TCP loss injection did not run")
         pos = run("ip -6 neigh", b"fd42:6b69:6c6f::2 dev eth0 lladdr", pos)
         send_keys(guest, keys("ip link set dev eth0 down"))
-        end = wait(b"pks$ ", pos)
+        end = wait(b"pksh$ ", pos)
         pos = run("ip link", b"BROADCAST,DOWN", end)
         send_keys(guest, keys("ip link set dev eth0 up"))
-        pos = wait(b"pks$ ", pos)
+        pos = wait(b"pksh$ ", pos)
         print(f"{model}: SLAAC, ND, ICMPv6, UDP, TCP loss/retry, link control PASS", flush=True)
     finally:
         if guest is not None:

@@ -1,4 +1,8 @@
-#include "../libc/unistd.h"
+#include <sched.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 /* Independent image instances intentionally use identical virtual addresses.
  * Each child must retain private writable data through repeated context switches. */
 static volatile unsigned long marker;

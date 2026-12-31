@@ -1,4 +1,9 @@
-#include "../libc/unistd.h"
+#include <sched.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 static const char hello[]="Ring 3 ELF64: user libc write() works\n";
 static const char content[]="kilons user process file I/O\n";
 static char buffer[sizeof(content)];
@@ -48,7 +53,7 @@ int main(void) {
     if((rename((const char *)1,"/tmp/invalid")!=-1 || errno!=EFAULT)) _exit(34);
     if(ftruncate(nested,4)!=0) _exit(35);
     if(truncate("/tmp/user-dir/renamed",sizeof(content)-1)!=0) _exit(36);
-    /* stdout is not necessarily a TTY: PKS may redirect it to a writable
+    /* stdout is not necessarily a TTY: pksh may redirect it to a writable
      * regular file, where ftruncate(1, 0) is valid and destroys output.
      * Test EBADF on an explicitly read-only descriptor instead. */
     int readonly=open("/tmp/user-dir/renamed",O_RDONLY,0);

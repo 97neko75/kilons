@@ -2,6 +2,7 @@
 #define KILONS_PROCESS_H
 #include <stdbool.h>
 #include <stdint.h>
+#include "../../../include/core_admin.h"
 /* Task contexts/CR3 belong to ring3.c; this table retains zombie status. */
 enum process_state { PROCESS_FREE=0, PROCESS_READY, PROCESS_RUNNING, PROCESS_BLOCKED, PROCESS_ZOMBIE };
 bool process_create_child(uint32_t pid,uint32_t parent);
@@ -33,6 +34,8 @@ uint32_t process_parent_of(uint32_t pid);
  * children exist but none are zombies, -10 if there are no children. */
 bool process_collect(uint32_t parent,uint32_t pid,int *status);
 int process_wait_event(uint32_t,int,uint32_t,int *,bool,uint32_t *);
+void process_set_name(uint32_t,const char *);
+int process_snapshot(unsigned,struct kilons_proc_info *);
 void process_note_uid(uint32_t,uint32_t,uint32_t);
 int process_wait_events(uint32_t,int,uint32_t,int *,bool,uint32_t *,unsigned);
 bool process_is_stopped(uint32_t);

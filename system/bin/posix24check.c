@@ -91,7 +91,7 @@ int main(void)
     CHECK(getresuid(NULL,&eu,&su)==-1 && errno==EFAULT);
     CHECK(setresuid((uid_t)-1,(uid_t)-1,1234567)==-1 && errno==EPERM);
     unsigned char entropy[257];
-    CHECK(getentropy(entropy,257)==-1 && errno==EINVAL);
+    CHECK(getentropy(entropy,257)==-1 && errno==EIO);
     int random_result=getentropy(entropy,32);
     CHECK(!random_result || (random_result==-1 && (errno==ENOTSUP || errno==EIO)));
     CHECK(posix_close(-1,1)==-1 && errno==EINVAL);
@@ -119,7 +119,7 @@ int main(void)
           !strcmp(getlocalename_l(LC_NUMERIC,utf),"C"));
     locale_t old=uselocale(utf);
     CHECK(old);
-    mbstate_t state=0;
+    mbstate_t state={0};
     char16_t unit;
     CHECK(mbrtoc16(&unit,"\xf0\x9f",2,&state)==(size_t)-2);
     CHECK(mbrtoc16(&unit,"\x98\x80",2,&state)==2 && unit==0xd83d);

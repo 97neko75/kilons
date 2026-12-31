@@ -1,0 +1,9 @@
+#ifndef KILONS_IDENTITY_ABI_H
+#define KILONS_IDENTITY_ABI_H
+/* kilons syscall numbers for the three-ID POSIX interfaces. */
+#define KILONS_SYS_GETRESUID 610
+#define KILONS_SYS_GETRESGID 611
+#define KILONS_SYS_SETRESUID 612
+#define KILONS_SYS_SETRESGID 613
+#define KILONS_SYS_GETENTROPY 614
+#endif

@@ -45,13 +45,13 @@ def main():
                                log.read_text(errors="replace"))
         try:
             pos = wait_for(b"kilons: virtio GPU virgl available")
-            pos = wait_for(b"pks$ ", pos)
+            pos = wait_for(b"pksh$ ", pos)
             send_keys(guest, (*"gpu3d", "ret"))
             pos = wait_for(b"virgl 3D triangle readback PASS", pos)
-            pos = wait_for(b"pks$ ", pos)
+            pos = wait_for(b"pksh$ ", pos)
             send_keys(guest, (*"glestest", "ret"))
             pos = wait_for(b"kilons GLES GLSL texture readback PASS", pos)
-            wait_for(b"pks$ ", pos)
+            wait_for(b"pksh$ ", pos)
             print("QEMU virtio-gpu virgl guest: PASS", flush=True)
         finally:
             if guest.poll() is None:

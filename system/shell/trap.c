@@ -136,8 +136,10 @@ int sh_finish(struct shell *sh,int status)
     if(action && *action) {
         sh->status=status;
         sh->flow=0;
-        sh_eval(sh,action,1);
+        sh->abort=0;
+        sh_eval_lines(sh,action);
     }
     free(action);
+    sh_history_finish(sh);
     return status;
 }

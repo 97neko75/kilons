@@ -62,7 +62,7 @@ def main():
                     time.sleep(.1)
                 raise RuntimeError(f"Missing {marker!r} in {log}\n" + log.read_text(errors="replace"))
             try:
-                offset = wait_for(b"pks$ ")
+                offset = wait_for(b"pksh$ ")
                 for command_name, marker in (
                     ("crossc", b"GNU cross C arithmetic and libc PASS"),
                     ("crosscxx", b"C++ constructors, local guards, allocation and alignment PASS"),
@@ -71,7 +71,7 @@ def main():
                     offset = wait_for(marker, offset)
                     if command_name == "crosscxx":
                         offset = wait_for(b"C++ static destructors PASS", offset)
-                    offset = wait_for(b"pks$ ", offset)
+                    offset = wait_for(b"pksh$ ", offset)
                 send_keys(guest, (*"shutdown", "ret"))
                 guest.wait(timeout=20)
                 if guest.returncode:

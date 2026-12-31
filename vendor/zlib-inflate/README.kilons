@@ -1,0 +1,4 @@
+zlib 1.3 inflate and checksum source, from the FreeType 2.13.3 distribution
+(src/gzip), adapted for standalone kilons use. The configuration header was
+renamed to zconf.h. Built with Z_SOLO and application-supplied allocation.
+See the license in zlib.h. Original authors Jean-loup Gailly and Mark Adler.

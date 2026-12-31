@@ -1,0 +1,2 @@
+# kilons local sudo policy. Root-owned and not writable by other users.
+kilons ALL=(root) NOPASSWD: ALL

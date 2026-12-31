@@ -56,7 +56,7 @@ def main():
                 offset=wait(b"kgmixer: Test tone completed",offset)
                 time.sleep(.5)
                 send_keys(guest,("ctrl-alt-esc",))
-                wait(b"pks$ ",offset)
+                wait(b"pksh$ ",offset)
             finally:
                 if guest.poll() is None:
                     guest.terminate()

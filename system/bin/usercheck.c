@@ -1,4 +1,5 @@
 /* Run against the installed kilons kernel and libc, not a host shim. */
+#include <stddef.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -487,6 +488,11 @@ static int utilities(void)
         "test \"$(getconf PAGESIZE)\" = 4096 && test \"$(uname -s)\" = kilons || exit 31; "
         "test \"$(date -u +%Z)\" = UTC || exit 38; "
         "test \"$(env -i TEST=yes)\" = TEST=yes || exit 32; "
+        "test \"$(printf 'hello' | base64 -w 0 | base64 -d)\" = hello || exit 42; "
+        "test \"$(printf 'abC\\n' | tr a-z A-Z | grep -x ABC)\" = ABC || exit 43; "
+        "test \"$(find . -maxdepth 1 -name saved -type f)\" = ./saved || exit 44; "
+        "test \"$(printf 'one two\\n' | xargs echo)\" = 'one two' || exit 45; "
+        "test \"$(seq -1 1 | wc -l)\" = 3 || exit 46; "
         "test \"$(id -u)\" = \"$CHECK_UID\" || exit 33; sleep 0 || exit 36; kill -0 $$ || exit 37; "
         "/bin/printf '%s\\n' done > printed && /bin/test -s printed || exit 34; "
         "/bin/false || /bin/true || exit 35; "

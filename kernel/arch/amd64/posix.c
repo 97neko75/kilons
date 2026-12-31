@@ -29,6 +29,7 @@
 #include <kilons/version.h>
 #include "../../../include/uname_abi.h"
 #include "../../../include/boot_log.h"
+#include "../../../include/core_admin.h"
 #include "../../../include/identity_abi.h"
 #include "../../../include/signal_numbers.h"
 /* Prototype int 0x80 ABI. POSIX specifies semantics, not syscall numbers. */
@@ -1023,7 +1024,9 @@ static struct user_iovec iovec_at(uint64_t vector,unsigned index) {
     return entry;
 }
 static long pipe_write_vector(int backend,int count,unsigned length) {
-    char buffer[PIPE_CAPACITY];
+    /* Syscalls run serially on the active kernel CPU, as with io_vector.
+     * Keep the atomic-write staging area off the privilege stack. */
+    static char buffer[PIPE_CAPACITY];
     unsigned at=0;
     for(int i=0;i<count;i++) {
         struct user_iovec entry=io_vector[i];
@@ -1727,6 +1730,48 @@ long posix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,u
 
 long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
     if(!task_active) return -ENOSYS;
+    if(nr==KILONS_SYS_PROC_SNAPSHOT) {
+        struct kilons_proc_info info;
+        if(!user_range(b,sizeof info,1))return -EFAULT;
+        if(a>0x7ffffffeU)return -EINVAL;
+        int next=process_snapshot((unsigned)a,&info);
+        if(next>0)store_user(b,&info,sizeof info);
+        return next;
+    }
+    if(nr==KILONS_SYS_MOUNT_INFO) {
+        struct vfs_mount_info info;
+        struct kilons_mount_info out={0};
+        if(!user_range(b,sizeof out,1))return -EFAULT;
+        if(a>0x7fffffffU)return -EINVAL;
+        int rc=vfs_mount_info((unsigned)a,&info);
+        if(rc==1) {
+            for(unsigned i=0;i<sizeof out.path;i++)out.path[i]=info.path[i];
+            out.readonly=info.read_only;out.open_descriptors=info.open_descriptors;
+            store_user(b,&out,sizeof out);
+        }
+        return rc;
+    }
+    if(nr==KILONS_SYS_MOUNT) {
+        if(active_io->uid!=0)return -K_EPERM;
+        if(c!=KILONS_FS_KILOFS && c!=KILONS_FS_FAT32)return -EINVAL;
+        char source[256],target[256];struct vfs_base sb={0},tb={0};
+        int rc=user_path_at(-100,a,source,&sb);if(rc<0)return rc;
+        rc=user_path_at(-100,b,target,&tb);if(rc<0)return rc;
+        int fd=vfs_open_mode_from(sb,source,VFS_READ,0,0);
+        if(fd<0)return -vfs_errno();
+        int kind=vfs_device_kind(fd);
+        (void)vfs_close(fd);
+        if(kind<7)return -K_ENOTSUP;
+        rc=c==KILONS_FS_KILOFS?vfs_mount_kilofs_extra(target,kind-7):
+                                    vfs_mount_fat32(target,kind-7);
+        return rc<0?-vfs_errno():0;
+    }
+    if(nr==KILONS_SYS_UMOUNT) {
+        if(active_io->uid!=0)return -K_EPERM;
+        char path[256];struct vfs_base base={0};
+        int rc=user_path_at(-100,a,path,&base);if(rc<0)return rc;
+        rc=vfs_umount(path);return rc<0?-vfs_errno():0;
+    }
     if(nr==KILONS_SYS_BOOT_LOG) {
 #ifdef KILONS_HOST_TEST
         (void)a;(void)b;(void)c;

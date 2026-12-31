@@ -507,7 +507,7 @@
       "kind": "partial",
       "priority": "P2",
       "milestone": "0.6.27",
-      "title": "PKS 脚本与管道固定上限",
+      "title": "pksh 脚本与管道固定上限",
       "evidence": [
         {
           "path": "system/shell/script.c",
@@ -715,14 +715,14 @@
       "kind": "partial",
       "priority": "P2",
       "milestone": "0.6.29",
-      "title": "Toybox 工具选择和行为审查",
+      "title": "原生用户命令行为审查",
       "evidence": [
         {
-          "path": "ports/toybox/UPSTREAM.md",
-          "text": "The selection is listed in"
+          "path": "tests/native_tools_test.py",
+          "text": "native tools"
         }
       ],
-      "action": "按实际用途扩展工具，并对既有命令核对参数、退出码和流式处理。",
+      "action": "按实际用途扩展工具，并继续核对边界、参数及退出码。",
       "acceptance": "临时目录、管道、权限及错误路径测试覆盖所选命令。"
     },
     {
@@ -798,8 +798,8 @@
       "title": "不提供 Linux 私有 ABI 兼容",
       "evidence": [
         {
-          "path": "ports/toybox/UPSTREAM.md",
-          "text": "No Linux syscall ABI is"
+          "path": "kernel/include/kilons/kerrno.h",
+          "text": "negative errno ABI"
         }
       ],
       "action": "保持 POSIX 用户接口和 kilons 自身内核 ABI，第三方软件通过移植适配。",

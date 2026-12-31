@@ -1,6 +1,8 @@
 /* Bounded, reproducible guest lifecycle stress. All files live in a new
  * private directory under /tmp. No external disks are touched. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>

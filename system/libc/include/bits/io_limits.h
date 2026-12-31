@@ -1,1 +1,8 @@
-#include "../../../../include/io_limits.h"
+#ifndef KILONS_IO_LIMITS_H
+#define KILONS_IO_LIMITS_H
+#define KILONS_OPEN_MAX 1024
+#define KILONS_OPEN_DEFAULT 64
+#define KILONS_POLL_MAX 1024
+#define KILONS_IOV_MAX 1024
+#define KILONS_PIPE_BUF 4096
+#endif

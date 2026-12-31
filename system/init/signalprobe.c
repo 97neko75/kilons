@@ -1,7 +1,10 @@
-#include "../libc/include/errno.h"
-#include "../libc/include/signal.h"
-#include "../libc/include/sys/wait.h"
-#include "../libc/unistd.h"
+#include <errno.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 static volatile sig_atomic_t usr1_count;
 static volatile sig_atomic_t usr2_count;
@@ -28,7 +31,7 @@ int main(void) {
     sigemptyset(&action.sa_mask);
     action.sa_handler=on_usr1;
     action.sa_flags=SA_RESTART;
-    if(sizeof action!=24 || sigaction(SIGUSR1,&action,0)<0)fail(1);
+    if(sigaction(SIGUSR1,&action,0)<0)fail(1);
 
     sigset_t blocked;
     sigemptyset(&blocked);

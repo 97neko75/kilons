@@ -66,7 +66,12 @@ int main(void) {
 
     CHECK(!sem_init(&ready,0,0) && !sem_init(&blocker,0,0));
     CHECK(!pthread_create(&t,NULL,cancel_worker,NULL));
-    CHECK(!sem_wait(&ready) && !pthread_cancel(t));
+    int wait_result=sem_wait(&ready);
+    if(wait_result)printf("p0check: sem_wait returned %d errno %d\n",wait_result,errno);
+    CHECK(!wait_result);
+    int cancel_result=pthread_cancel(t);
+    if(cancel_result)printf("p0check: pthread_cancel returned %d\n",cancel_result);
+    CHECK(!cancel_result);
     CHECK(!pthread_join(t,&result) && result==PTHREAD_CANCELED);
     CHECK(__atomic_load_n(&cleaned,__ATOMIC_ACQUIRE));
     CHECK(!sem_destroy(&ready) && !sem_destroy(&blocker));

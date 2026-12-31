@@ -1,7 +1,10 @@
-#include "../libc/unistd.h"
-#include "../libc/dirent.h"
-#include "../libc/env.h"
-#include "../libc/time.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <stdlib.h>
+#include <time.h>
 static void fail(int code){_exit(code);}
 int main(void){
     int fd=open("/tmp/posix-example",O_CREAT|O_RDWR,0644);

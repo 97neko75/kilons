@@ -63,7 +63,7 @@ def render(data, root):
     priority = collections.Counter(r["priority"] for r in items if r["kind"] != "design")
     out = [
         f"# kilons {data['version']} 未完成事项审查与规划", "",
-        "基于 v0.6.22 源码逐项整理。清单记录明确的实现边界和需复核的测试领域。"
+        "基于 v0.6.25 的 musl 移植源码更新。清单记录明确的实现边界和需复核的测试领域。"
         "这些条目不等同于已确认缺陷，数量也不能换算成 POSIX 完成率。"
         "证据链接指向源码或已有说明，验收项为后续工作目标。", "",
         "## 统计", "",
@@ -79,12 +79,12 @@ def render(data, root):
         out.append(f"| {key} | {priority[key]} | {label} |")
     out += ["", "## 版本顺序", "",
             "| 计划版本 | 范围 |", "| --- | --- |",
-            "| 0.6.24 | 启动、存储与设备队列，先核查安装和数据恢复 |",
-            "| 0.6.25 | 多接口网络、DNS、IPv6 及客机互操作 |",
-            "| 0.6.26 | 虚拟内存与用户进程多核调度 |",
-            "| 0.6.27 | 动态链接、C++、locale、POSIX 与 Shell |",
-            "| 0.6.28 | 目标 Qt、KDE、Xwayland 和图形接口 |",
-            "| 0.6.29 | 按需求扩展设备、图形与工具 |", "",
+            "| 0.6.25 | musl 静态运行库与 kilons 原生 ABI 适配 |",
+            "| 0.6.26 | 多接口网络、DNS、IPv6 及客机互操作 |",
+            "| 0.6.27 | 虚拟内存与用户进程多核调度 |",
+            "| 0.6.28 | 动态链接、C++、locale、POSIX 与 Shell |",
+            "| 0.6.29 | 目标 Qt、KDE、Xwayland 和图形接口 |",
+            "| 0.6.30 | 按需求扩展设备、图形与工具 |", "",
             "版本号为建议排期，跨模块依赖与验收结果会影响交付顺序。", "",
             "## 逐项清单", ""]
     milestones = sorted({r["milestone"] for r in items if r["milestone"] != "按需"}) + ["按需"]
@@ -126,8 +126,8 @@ def main():
     group.add_argument("--write", action="store_true", help="重新生成 Markdown")
     group.add_argument("--check", action="store_true", help="检查 Markdown 与清单一致")
     args = parser.parse_args()
-    manifest = ROOT / "audit/unfinished-v0.6.23.json"
-    report = ROOT / "audit/UNFINISHED-v0.6.23.md"
+    manifest = ROOT / "audit/unfinished-v0.6.25.json"
+    report = ROOT / "audit/UNFINISHED-v0.6.25.md"
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
         validate(data, ROOT)

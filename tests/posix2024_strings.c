@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <unistd.h>
 #define CHECK(x) do { if(!(x)) { static const char msg[]="posix24check: FAIL\n"; write(2,msg,sizeof msg-1); return 1; } } while(0)
 #include <errno.h>

@@ -1,0 +1,10 @@
+#ifndef KILONS_PTY_ABI_H
+#define KILONS_PTY_ABI_H
+#define KILONS_TIOCGPTN 0x80045430UL
+#define KILONS_TIOCSPTLCK 0x40045431UL
+#define KILONS_TIOCGPTLCK 0x80045439UL
+#define KILONS_TIOCGWINSZ 0x5413UL
+#define KILONS_TIOCSWINSZ 0x5414UL
+#define KILONS_TIOCSCTTY 0x540eUL
+struct kilons_winsize { unsigned short rows,cols,xpixel,ypixel; };
+#endif

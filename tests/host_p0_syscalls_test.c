@@ -572,8 +572,8 @@ int main(void) {
     }
     /* Bounded FIFO: wraparound, full/empty behavior, inherited references,
      * dup-close lifetime, EOF and EPIPE. Avoid treating EAGAIN as blocking. */
-    char pipe_data[1024],pipe_back[1024];
-    for(unsigned i=0;i<1024;i++)pipe_data[i]=(char)(i%251);
+    char pipe_data[4096],pipe_back[4096];
+    for(unsigned i=0;i<4096;i++)pipe_data[i]=(char)(i%251);
     memset(pipe_back,0,sizeof pipe_back);
     region(pipe_data,sizeof pipe_data,false);
     region(pipe_back,sizeof pipe_back,true);
@@ -585,7 +585,7 @@ int main(void) {
     assert(!posix_io_should_wait(1,rd,false,1));
     assert(call(72,rd,4,0)==0 && call(3,alias,0,0)==0);
     assert(call(0,rd,PTR(pipe_back),1)==-11);  /* empty, writer alive */
-    assert(call(1,wr,PTR(pipe_data),1024)==1024);
+    assert(call(1,wr,PTR(pipe_data),4096)==4096);
     assert(call(1,wr,PTR(pipe_data),1)==-11); /* internal retry condition */
     assert(posix_io_should_wait(1,wr,true,1));
     assert(!posix_io_should_wait(1,rd,false,1));
@@ -593,32 +593,32 @@ int main(void) {
     assert(memcmp(pipe_back,pipe_data,333)==0);
     assert(call(1,wr,PTR(pipe_data),333)==333); /* wrap FIFO tail */
     memset(pipe_back,0,sizeof pipe_back);
-    assert(call(0,rd,PTR(pipe_back),1024)==1024);
-    assert(memcmp(pipe_back,pipe_data+333,691)==0);
-    assert(memcmp(pipe_back+691,pipe_data,333)==0);
+    assert(call(0,rd,PTR(pipe_back),4096)==4096);
+    assert(memcmp(pipe_back,pipe_data+333,3763)==0);
+    assert(memcmp(pipe_back+3763,pipe_data,333)==0);
     /* A small nonblocking write must be ALL or NOTHING (PIPE_BUF):
-     * 950 bytes buffered, room=74, write(100) returns EAGAIN. */
-    assert(call(1,wr,PTR(pipe_data),950)==950);
+     * 4022 bytes buffered, room=74, write(100) returns EAGAIN. */
+    assert(call(1,wr,PTR(pipe_data),4022)==4022);
     assert(call(1,wr,PTR(pipe_data),100)==-11);
-    assert(call(0,rd,PTR(pipe_back),1024)==950);
-    assert(memcmp(pipe_back,pipe_data,950)==0);
+    assert(call(0,rd,PTR(pipe_back),4096)==4022);
+    assert(memcmp(pipe_back,pipe_data,4022)==0);
     /* PIPE_BUF atomicity also applies when one userspace write crosses a
      * page boundary. Previously page-wise write() could commit the first
      * fragment and return a short count. */
     char across[8192] __attribute__((aligned(4096)));
     memset(across,'Q',sizeof across);
     region(across,sizeof across,false);
-    assert(call(1,wr,PTR(pipe_data),990)==990);
+    assert(call(1,wr,PTR(pipe_data),4062)==4062);
     assert(call(1,wr,PTR(across+4096-24),64)==-11);
-    assert(call(0,rd,PTR(pipe_back),1024)==990);
-    assert(memcmp(pipe_back,pipe_data,990)==0);
+    assert(call(0,rd,PTR(pipe_back),4096)==4062);
+    assert(memcmp(pipe_back,pipe_data,4062)==0);
     assert(call(1,wr,PTR(across+4096-24),64)==64);
     assert(call(0,rd,PTR(pipe_back),64)==64);
     for(unsigned i=0;i<64;i++)assert(pipe_back[i]=='Q');
     /* A large write may start with a small page fragment. */
-    assert(call(1,wr,PTR(pipe_data),1000)==1000);
-    assert(call(1,wr,PTR(across+4096-64),2048)==24);
-    assert(call(0,rd,PTR(pipe_back),1024)==1024);
+    assert(call(1,wr,PTR(pipe_data),4072)==4072);
+    assert(call(1,wr,PTR(across+4096-64),4097)==24);
+    assert(call(0,rd,PTR(pipe_back),4096)==4096);
     /* Unmapped second page: fail before writing even the first fragment. */
     reset_regions();
     region(across,4096,false);

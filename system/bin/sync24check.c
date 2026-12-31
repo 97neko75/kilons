@@ -54,7 +54,7 @@ static void handler(int sig,siginfo_t *info,void *ptr) {
     (void)sig;(void)info;
     ucontext_t *u=ptr;
     context_signal=1;
-    u->uc_sigmask|=1UL<<SIGUSR2;
+    sigaddset(&u->uc_sigmask,SIGUSR2);
 }
 static int wait_child(pid_t pid) {
     int status=0;
@@ -140,7 +140,7 @@ int main(void)
     CHECK(!swapcontext(&main_context,&child_context) && context_stage==2);
     struct sigaction sa={.sa_sigaction=handler,.sa_flags=SA_SIGINFO};
     CHECK(!sigemptyset(&sa.sa_mask) && !sigaction(SIGUSR1,&sa,NULL) && !raise(SIGUSR1));
-    sigset_t mask=0;
+    sigset_t mask;sigemptyset(&mask);
     CHECK(context_signal && !sigprocmask(SIG_SETMASK,NULL,&mask) && sigismember(&mask,SIGUSR2)==1);
     volatile double x=0.5,y=2.0;
     CHECK(fabs(sin(x)*sin(x)+cos(x)*cos(x)-1.0)<1e-14);
@@ -162,6 +162,7 @@ int main(void)
     CHECK(getsubopt(&cursor,names,&value)==0 && !strcmp(value,"one"));
     CHECK(getsubopt(&cursor,names,&value)==-1 && !strcmp(value,"unknown=two"));
     CHECK(getsubopt(&cursor,names,&value)==1 && !value && !*cursor);
+    puts("sync24check: directory scan");
     struct dirent **entries=NULL;
     int count=scandir("/bin",&entries,NULL,alphasort);
     CHECK(count>1);
@@ -170,6 +171,7 @@ int main(void)
     }
     for(int i=0;i<count;i++)free(entries[i]);
     free(entries);
+    puts("sync24check: account lookup");
     struct passwd *root=getpwuid(getuid());
     CHECK(root && root->pw_name && *root->pw_name);
     regex_t re;regmatch_t match[2];
