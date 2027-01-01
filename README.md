@@ -77,13 +77,13 @@ make check-desktop-guest
 
 别看见错误就直接认定是内核炸了。说不定只是你没装全工具呢？
 
-## 如何开发？
+## 如何开发，以及其他相关文档
 
 请详见docx
 
 ## 开源许可证
 
-本项目使用 Mozilla Public License 2.0（MPL-2.0）。
+本项目使用 GNU General Public License,version 2 or later 2.0
 
 完整许可条款请参阅仓库中的 LICENSE。
 
