@@ -776,7 +776,7 @@ LIBTCCAPI TCCState *tcc_new(void)
 
     /* standard defines */
     tcc_define_symbol(s, "__STDC__", NULL);
-    tcc_define_symbol(s, "__STDC_VERSION__", "199901L");
+    tcc_define_symbol(s, "__STDC_VERSION__", "201112L");
     tcc_define_symbol(s, "__STDC_HOSTED__", NULL);
 
     /* target defines */
@@ -823,7 +823,7 @@ LIBTCCAPI TCCState *tcc_new(void)
     tcc_define_symbol(s, "__unix__", NULL);
     tcc_define_symbol(s, "__unix", NULL);
     tcc_define_symbol(s, "unix", NULL);
-# if defined(__linux__)
+# if defined(__linux__) && !defined(CONFIG_TCC_KILONS)
     tcc_define_symbol(s, "__linux__", NULL);
     tcc_define_symbol(s, "__linux", NULL);
 # endif
@@ -1461,6 +1461,7 @@ enum {
     TCC_OPTION_dumpversion,
     TCC_OPTION_d,
     TCC_OPTION_static,
+    TCC_OPTION_dynamic,
     TCC_OPTION_std,
     TCC_OPTION_shared,
     TCC_OPTION_soname,
@@ -1500,6 +1501,8 @@ enum {
 #define TCC_OPTION_NOSEP   0x0002 /* cannot have space before option and arg */
 
 static const TCCOption tcc_options[] = {
+    /* Match the full option before the prefix form of -d. */
+    { "dynamic", TCC_OPTION_dynamic, 0 },
     { "h", TCC_OPTION_HELP, 0 },
     { "-help", TCC_OPTION_HELP, 0 },
     { "?", TCC_OPTION_HELP, 0 },
@@ -1799,11 +1802,17 @@ reparse:
         case TCC_OPTION_static:
             s->static_link = 1;
             break;
+        case TCC_OPTION_dynamic:
+            s->static_link = 0;
+            break;
         case TCC_OPTION_std:
     	    /* silently ignore, a current purpose:
     	       allow to use a tcc as a reference compiler for "make test" */
             break;
         case TCC_OPTION_shared:
+#ifdef CONFIG_TCC_KILONS
+            s->static_link = 0;
+#endif
             x = TCC_OUTPUT_DLL;
             goto set_output_type;
         case TCC_OPTION_soname:
@@ -1846,6 +1855,12 @@ reparse:
             ++noaction;
             break;
         case TCC_OPTION_f:
+            if (!strcmp(optarg, "freestanding") || !strcmp(optarg, "hosted")) {
+                tcc_undefine_symbol(s, "__STDC_HOSTED__");
+                tcc_define_symbol(s, "__STDC_HOSTED__",
+                                  !strcmp(optarg, "freestanding") ? "0" : "1");
+                break;
+            }
             if (set_flag(s, options_f, optarg) < 0)
                 goto unsupported_option;
             break;
@@ -1862,6 +1877,19 @@ reparse:
             break;
 #endif
         case TCC_OPTION_m:
+#ifdef TCC_TARGET_X86_64
+            if (!strcmp(optarg, "cmodel=kernel")) {
+                s->kernel_model = 1;
+                s->nosse = 1;
+                break;
+            }
+            if (!strcmp(optarg, "general-regs-only")) {
+                s->nosse = 1;
+                break;
+            }
+            /* The AMD64 backend always allocates its own stack frame. */
+            if (!strcmp(optarg, "no-red-zone")) break;
+#endif
             if (set_flag(s, options_m, optarg) < 0) {
                 if (x = atoi(optarg), x != 32 && x != 64)
                     goto unsupported_option;

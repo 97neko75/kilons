@@ -7,7 +7,8 @@
 #include <QtGui/QSurfaceFormat>
 #include <QtGui/QWindow>
 #include <QtCore/QTimer>
-#include "../../ports/gles2/include/GLES2/gl2.h"
+#include <QtCore/QCoreApplication>
+#include <cstring>
 #include <cstdio>
 
 class Scene final : public QWindow {
@@ -16,6 +17,8 @@ class Scene final : public QWindow {
     QTimer timer_;
     GLuint program_=0,buffer_=0;
     bool ready_=false;
+    bool smoke_=false;
+    unsigned frames_=0;
     QOpenGLFunctions *gl_=nullptr;
     bool initialize() {
         gl_=context_.functions();
@@ -54,7 +57,7 @@ class Scene final : public QWindow {
         QOpenGLFramebufferObjectFormat format;
         format.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
         QOpenGLFramebufferObject target(QSize(32,32),format);
-        if(!target.isValid() || !target.bind())return false;
+        if(!target.isValid() || target.attachment()!=QOpenGLFramebufferObject::CombinedDepthStencil || !target.bind())return false;
         gl_->glClearColor(1,0,.25f,1);
         gl_->glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         GLubyte pixel[4]={};
@@ -73,12 +76,31 @@ class Scene final : public QWindow {
         }
         gl_->glViewport(0,0,width(),height());gl_->glClearColor(.03f,.06f,.1f,1);
         gl_->glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);gl_->glDrawArrays(GL_TRIANGLES,0,3);
+        if(smoke_) {
+            GLubyte center[4]={},corner[4]={};
+            gl_->glReadPixels(width()/2,height()/2,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+            gl_->glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,corner);
+            GLenum error=gl_->glGetError();
+            bool ok=error==GL_NO_ERROR && center[3]>250 &&
+                (center[0]>80 || center[1]>80 || center[2]>80) &&
+                corner[0]<20 && corner[1]<30 && corner[2]<40;
+            if(!ok) {
+                std::fprintf(stderr,"QT_KILONS_GL_GUEST FAIL error=%u center=%u,%u,%u,%u corner=%u,%u,%u,%u\n",
+                    unsigned(error),center[0],center[1],center[2],center[3],
+                    corner[0],corner[1],corner[2],corner[3]);
+                std::fflush(stderr);context_.doneCurrent();QCoreApplication::exit(1);return;
+            }
+        }
         context_.swapBuffers(this);context_.doneCurrent();
+        if(smoke_ && ++frames_==3) {
+            std::puts("QT_KILONS_GL_GUEST PASS");std::fflush(stdout);
+            timer_.stop();QTimer::singleShot(500,qApp,&QCoreApplication::quit);
+        }
     }
 protected:
     void exposeEvent(QExposeEvent *) override { if(isExposed())render(); }
 public:
-    Scene() {
+    explicit Scene(bool smoke) : smoke_(smoke) {
         setSurfaceType(QSurface::OpenGLSurface);
         QSurfaceFormat fmt;fmt.setRenderableType(QSurfaceFormat::OpenGLES);
         fmt.setVersion(2,0);fmt.setDepthBufferSize(24);setFormat(fmt);
@@ -100,7 +122,9 @@ public:
 };
 int main(int argc,char **argv) {
     QGuiApplication app(argc,argv);
-    Scene scene;
+    bool smoke=false;
+    for(int i=1;i<argc;i++)if(!std::strcmp(argv[i],"--guest-smoke"))smoke=true;
+    Scene scene(smoke);
     if(!scene.start()){std::fprintf(stderr,"Cannot create kilons OpenGL context\n");return 1;}
     return app.exec();
 }

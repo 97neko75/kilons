@@ -1,0 +1,106 @@
+{
+  "xwayland": {
+    "file": "xwayland_24.1.6.orig.tar.xz",
+    "sha256": "737e612ca36bbdf415a911644eb7592cf9389846847b47fa46dc705bd754d2d7"
+  },
+  "xorgproto": {
+    "file": "xorgproto_2024.1.orig.tar.gz",
+    "sha256": "4f6b9b4faf91e5df8265b71843a91fc73dc895be6210c84117a996545df296ce"
+  },
+  "xtrans": {
+    "file": "xtrans_1.4.0.orig.tar.gz",
+    "sha256": "48ed850ce772fef1b44ca23639b0a57e38884045ed2cbb18ab137ef33ec713f9"
+  },
+  "pixman": {
+    "file": "pixman_0.44.0.orig.tar.gz",
+    "sha256": "89a4c1e1e45e0b23dffe708202cb2eaffde0fe3727d7692b2e1739fec78a7dac"
+  },
+  "libx11": {
+    "file": "libx11_1.8.12.orig.tar.gz",
+    "sha256": "220fbcf54b6e4d8dc40076ff4ab87954358019982490b33c7802190b62d89ce1"
+  },
+  "libxau": {
+    "file": "libxau_1.0.11.orig.tar.gz",
+    "sha256": "3a321aaceb803577a4776a5efe78836eb095a9e44bbc7a465d29463e1a14f189"
+  },
+  "libxdmcp": {
+    "file": "libxdmcp_1.1.5.orig.tar.gz",
+    "sha256": "31a7abc4f129dcf6f27ae912c3eedcb94d25ad2e8f317f69df6eda0bc4e4f2f3"
+  },
+  "libxext": {
+    "file": "libxext_1.3.4.orig.tar.gz",
+    "sha256": "8ef0789f282826661ff40a8eef22430378516ac580167da35cc948be9041aac1"
+  },
+  "libxfixes": {
+    "file": "libxfixes_6.0.0.orig.tar.gz",
+    "sha256": "82045da5625350838390c9440598b90d69c882c324ca92f73af9f0e992cb57c7"
+  },
+  "libxdamage": {
+    "file": "libxdamage_1.1.6.orig.tar.gz",
+    "sha256": "2afcc139eb6eb926ffe344494b1fc023da25def42874496e6e6d3aa8acef8595"
+  },
+  "libxrender": {
+    "file": "libxrender_0.9.12.orig.tar.gz",
+    "sha256": "0fff64125819c02d1102b6236f3d7d861a07b5216d8eea336c3811d31494ecf7"
+  },
+  "libxrandr": {
+    "file": "libxrandr_1.5.4.orig.tar.gz",
+    "sha256": "c72c94dc3373512ceb67f578952c5d10915b38cc9ebb0fd176a49857b8048e22"
+  },
+  "libxshmfence": {
+    "file": "libxshmfence_1.3.3.orig.tar.gz",
+    "sha256": "6233ccd9fa80198835efc3039cdf8086ab2b218b17e77ebdb0a19913fcee58d3"
+  },
+  "libxkbfile": {
+    "file": "libxkbfile_1.1.0.orig.tar.gz",
+    "sha256": "2a92adda3992aa7cbad758ef0b8dfeaedebb49338b772c64ddf369d78c1c51d3"
+  },
+  "libxfont": {
+    "file": "libxfont_2.0.6.orig.tar.gz",
+    "sha256": "a944df7b6837c8fa2067f6a5fc25d89b0acc4011cd0bc085106a03557fb502fc"
+  },
+  "libfontenc": {
+    "file": "libfontenc_1.1.8.orig.tar.gz",
+    "sha256": "b55039f70959a1b2f02f4ec8db071e5170528d2c9180b30575dccf7510d7fb9f"
+  },
+  "libxcb": {
+    "file": "libxcb_1.17.0.orig.tar.gz",
+    "sha256": "2c69287424c9e2128cb47ffe92171e10417041ec2963bceafb65cb3fcf8f0b85"
+  },
+  "xcb-proto": {
+    "file": "xcb-proto_1.17.0.orig.tar.gz",
+    "sha256": "392d3c9690f8c8202a68fdb89c16fd55159ab8d65000a6da213f4a1576e97a16"
+  },
+  "libxkbcommon": {
+    "file": "libxkbcommon_1.7.0.orig.tar.xz",
+    "sha256": "65782f0a10a4b455af9c6baab7040e2f537520caa2ec2092805cdfd36863b247"
+  },
+  "libxcvt": {
+    "file": "libxcvt_0.1.3.orig.tar.xz",
+    "sha256": "a929998a8767de7dfa36d6da4751cdbeef34ed630714f2f4a767b351f2442e01"
+  },
+  "xkeyboard-config": {
+    "file": "xkeyboard-config_2.42.orig.tar.gz",
+    "sha256": "0cba2aee2faaa86f965d0ce400b69279c8215a8ac56e3ad5e6853cb82ba9400f"
+  },
+  "wayland": {
+    "file": "wayland_1.23.1.orig.tar.gz",
+    "sha256": "158ec49af498f2558c7fbf7e8b070d010d4e270cc6076003a18a6c813f87e244"
+  },
+  "wayland-protocols": {
+    "file": "wayland-protocols_1.44.orig.tar.xz",
+    "sha256": "3df1107ecf8bfd6ee878aeca5d3b7afd81248a48031e14caf6ae01f14eebb50e"
+  },
+  "libffi": {
+    "file": "libffi_3.4.8.orig.tar.gz",
+    "sha256": "cbb7f0b3b095dc506387ec1e35b891bfb4891d05b90a495bc69a10f2293f80ff"
+  },
+  "zlib": {
+    "file": "zlib_1.3.dfsg+really1.3.1.orig.tar.gz",
+    "sha256": "60dd315c07f616887caa029408308a018ace66e3d142726a97db164b3b8f69fb"
+  },
+  "x11-xkb-utils": {
+    "file": "x11-xkb-utils_7.7+9.tar.xz",
+    "sha256": "27ae7efb512f3b816c66b7c7290f28de4ae811972e06c5e27a9124d2eab766d4"
+  }
+}

@@ -8,6 +8,7 @@
 #define KILONS_SYS_NET_PING 622
 #define KILONS_SYS_NET_PING6 623
 #define KILONS_SYS_RESOLVE6 624
+#define KILONS_SYS_RESOLVE_PTR 633
 #define KILONS_NET_INFO 1
 #define KILONS_NET_STATIC 2
 #define KILONS_NET_DHCP 3
@@ -15,6 +16,10 @@
 #define KILONS_NET_LINK 5
 #define KILONS_NET_ADDR6_ADD 6
 #define KILONS_NET_ADDR6_DEL 7
+#define KILONS_NET_ROUTES6 8
+/* Upper 16 bits select an Ethernet interface, starting at zero. */
+#define KILONS_NET_IFACE_SHIFT 16U
+#define KILONS_NET_IFACE_COUNT 9
 #define KILONS_NET_DEVICE 1U
 #define KILONS_NET_UP 2U
 struct kilons_net_info {

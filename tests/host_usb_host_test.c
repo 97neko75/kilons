@@ -18,7 +18,8 @@ struct usb_hcd_device {
 static struct usb_hcd controller;
 static struct usb_hcd_device slots[3];
 static const struct pci_device pci={.class_code=0x0c,.subclass=3,.interface=0x30};
-static bool plugged[3]={false,true,true},broken;
+static bool plugged[3]={false,true,true},broken,fail_disable;
+static uint32_t changes[3];
 static unsigned resets[3],disabled,scancodes,buttons;
 static const uint8_t keyboard[]={
     9,2,34,0,1,1,0,0x80,50,9,4,0,0,1,3,1,1,0,
@@ -36,13 +37,20 @@ int xhci_init(const struct pci_device *p,struct usb_hcd **out) {
 unsigned usb_hcd_port_count(const struct usb_hcd *h) {assert(h==&controller);return 2;}
 int usb_hcd_port_status(struct usb_hcd *h,unsigned p,struct usb_hcd_port_status *out) {
     assert(h==&controller && p>0 && p<=2);
-    *out=(struct usb_hcd_port_status){.connected=plugged[p],.speed=USB_SPEED_FULL};return 0;
+    *out=(struct usb_hcd_port_status){.connected=plugged[p],.speed=USB_SPEED_FULL,
+                                      .changes=changes[p]};changes[p]=0;return 0;
 }
 int usb_hcd_port_reset(struct usb_hcd *h,unsigned p) {assert(h==&controller);resets[p]++;return 0;}
 int usb_hcd_enable_slot(struct usb_hcd *h,unsigned p,enum usb_speed speed,
                         struct usb_hcd_device **out) {
     assert(h==&controller && speed==USB_SPEED_FULL && !slots[p].active);
     slots[p]=(struct usb_hcd_device){.port=p,.active=true};*out=&slots[p];return 0;
+}
+int usb_hcd_enable_child(struct usb_hcd_device *p,unsigned n,enum usb_speed s,struct usb_hcd_device **out) {
+    (void)p;(void)n;(void)s;(void)out;return -1;
+}
+int usb_hcd_set_hub(struct usb_hcd_device *p,unsigned n,bool multi,unsigned think) {
+    (void)p;(void)n;(void)multi;(void)think;return -1;
 }
 int usb_hcd_address_device(struct usb_hcd_device *d) {assert(d->active);return 0;}
 int usb_hcd_update_ep0(struct usb_hcd_device *d,uint16_t n) {assert(d->active && n==8);return 0;}
@@ -53,6 +61,7 @@ int usb_hcd_control(struct usb_hcd_device *d,const struct usb_setup_packet *s,
                     void *buf,size_t n,size_t *actual,uint32_t timeout) {
     assert(d->active && timeout==1000);*actual=0;
     if(broken && d->port==1)return -1;
+    if(s->request_type==0x81 && s->request==6 && s->value==0x2200)return -1; /* boot fallback */
     if(s->request_type==0x80 && s->request==6) {
         if(s->value==0x0100) {
             uint8_t desc[18]={18,1,0,2,0,0,0,8};desc[17]=1;
@@ -71,8 +80,13 @@ int usb_hcd_interrupt_submit(struct usb_hcd_device *d,uint8_t ep,void *buf,size_
     assert(d->active && ep==0x81 && size==(d->port==1?8:4));
     d->callback=cb;d->context=ctx;d->buffer=buf;d->size=size;return 0;
 }
+int usb_hcd_bulk(struct usb_hcd_device *d,uint8_t ep,void *buf,size_t n,size_t *actual,uint32_t timeout) {
+    (void)d;(void)ep;(void)buf;(void)n;(void)timeout;*actual=0;return -1;
+}
 int usb_hcd_disable_slot(struct usb_hcd_device *d) {
-    assert(d->active);d->active=false;disabled++;
+    assert(d->active);
+    if(fail_disable && d->port==1)return -1;
+    d->active=false;disabled++;
     if(d->callback)d->callback(d->context,-1,0);
     return 0;
 }
@@ -101,6 +115,15 @@ int main(void) {
     usb_host_poll(40);assert(!slots[1].active && slots[2].active);
     unsigned attempts=resets[1];usb_host_poll(50);assert(resets[1]==attempts);
     broken=false;usb_host_poll(540);assert(slots[1].active);
-    puts("USB host enumeration / hotplug / retry backoff PASS");
+    /* A device can be unplugged and replaced between two scans. The
+     * controller still reports connected, but the old slot must be retired.
+     * A failed disable must keep that slot quarantined until a later poll. */
+    unsigned old_resets=resets[1],old_disabled=disabled;
+    changes[1]=USB_PORT_CHANGE_CONNECT;fail_disable=true;
+    usb_host_poll(550);assert(slots[1].active && resets[1]==old_resets);
+    usb_host_poll(560);assert(resets[1]==old_resets && disabled==old_disabled);
+    fail_disable=false;usb_host_poll(570);
+    assert(slots[1].active && resets[1]==old_resets+1 && disabled==old_disabled+1);
+    puts("USB host enumeration / hotplug / reconnect / failed teardown / retry PASS");
     return 0;
 }

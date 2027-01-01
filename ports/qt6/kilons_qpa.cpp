@@ -3,6 +3,7 @@
 #include <QtCore/QSocketNotifier>
 #include <QtCore/QByteArray>
 #include <QtCore/QDirIterator>
+#include <QtCore/QDebug>
 #include <QtCore/QFile>
 #include <QtGui/QImage>
 #include <QtGui/QWindow>
@@ -62,10 +63,19 @@ public:
         QDirIterator files(fontDir(), {QStringLiteral("*.ttf"), QStringLiteral("*.otf"),
                                        QStringLiteral("*.ttc"), QStringLiteral("*.otc")},
                            QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
-        while (files.hasNext()) {
-            const QByteArray path = QFile::encodeName(files.next());
-            addTTFile(QByteArray(), path);
+        int registered = 0;
+        auto registerFile = [&](const QString &name) {
+            QFile file(name);
+            if (!file.open(QIODevice::ReadOnly)) return;
+            const QByteArray data = file.readAll();
+            if (!data.isEmpty()) registered += addTTFile(data, QByteArray()).size();
+        };
+        while (files.hasNext()) registerFile(files.next());
+        if (!registered) {
+            registerFile(fontDir() + QStringLiteral("/DejaVuSans.ttf"));
+            registerFile(fontDir() + QStringLiteral("/DejaVuSansMono.ttf"));
         }
+        if (!registered) qWarning() << "kilons: no fonts registered from" << fontDir();
     }
 };
 
@@ -321,9 +331,9 @@ class KilonsOpenGLContext final : public QPlatformOpenGLContext {
     QSurfaceFormat format_;
     void *gpu_=nullptr;
     QByteArray pixels_;
-    bool current_=false;
+    int width_=0,height_=0;
 public:
-    static constexpr int extent=512;
+    static constexpr int extent=1024;
     explicit KilonsOpenGLContext(QOpenGLContext *context);
     ~KilonsOpenGLContext() override;
     QSurfaceFormat format() const override { return format_; }
@@ -412,23 +422,22 @@ KilonsOpenGLContext::KilonsOpenGLContext(QOpenGLContext *context)
     format_.setDepthBufferSize(24);
     format_.setStencilBufferSize(8);
     format_.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
-    gpu_=kilons_qgl_create(extent,extent);
-    if(gpu_)pixels_.resize(extent*extent*4);
+    gpu_=kilons_qgl_create(1,1);
+    if(gpu_){width_=1;height_=1;}
 }
 KilonsOpenGLContext::~KilonsOpenGLContext() {
     if(gpu_)kilons_qgl_destroy(gpu_);
 }
 bool KilonsOpenGLContext::makeCurrent(QPlatformSurface *surface) {
-    if(!gpu_ || pixels_.size()!=extent*extent*4 || !surface)return false;
+    if(!gpu_ || !surface)return false;
     const QSize size=surface->surface()->size();
-    if(surface->surface()->surfaceClass()==QSurface::Window &&
-       (size.width()<1 || size.height()<1 || size.width()>extent || size.height()>extent))
-        return false;
+    const int w=size.width(),h=size.height();
+    if(w<1 || h<1 || w>extent || h>extent || w>262144/h)return false;
+    if((w!=width_ || h!=height_) && !kilons_qgl_resize(gpu_,w,h))return false;
+    bool resized=w!=width_ || h!=height_;
+    width_=w;height_=h;
     kilons_qgl_current(gpu_);
-    if(!current_) {
-        kilons_qgl_viewport(size.width()>0?size.width():extent,size.height()>0?size.height():extent);
-        current_=true;
-    }
+    if(resized)kilons_qgl_viewport(w,h);
     return true;
 }
 void KilonsOpenGLContext::doneCurrent() {
@@ -440,10 +449,12 @@ void KilonsOpenGLContext::swapBuffers(QPlatformSurface *surface) {
     QSize size=window->size();
     if(!window->handle() || size.width()<1 || size.height()<1 ||
        size.width()>extent || size.height()>extent)return;
+    if(size.width()!=width_ || size.height()!=height_)return;
+    pixels_.resize(width_*height_*4);
     kilons_qgl_current(gpu_);
-    if(!kilons_qgl_read(extent,extent,pixels_.data()))return;
+    if(!kilons_qgl_read(gpu_,width_,height_,pixels_.data()))return;
     static_cast<KilonsWindow *>(window->handle())->presentGL(
-        reinterpret_cast<const unsigned char *>(pixels_.constData()),size.width(),size.height(),extent);
+        reinterpret_cast<const unsigned char *>(pixels_.constData()),width_,height_,width_);
 }
 QFunctionPointer KilonsOpenGLContext::getProcAddress(const char *name) {
     return reinterpret_cast<QFunctionPointer>(kilons_qgl_proc(name));

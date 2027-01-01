@@ -30,7 +30,7 @@ def main(args):
         return subprocess.call(compiler + ["--version"])
     inc = sysroot / "usr/include"
     lib = sysroot / "usr/lib"
-    for file in (inc / "stdlib.h", lib / "crt0.o", lib / "libc.a", lib / "user.ld"):
+    for file in (inc / "stdlib.h", lib / "crt0.o", lib / "libc.a", lib / "libgcc.a", lib / "user.ld"):
         if not file.exists():
             print(f"kilons-cc: missing {file}; run make sysroot first", file=sys.stderr)
             return 1
@@ -42,17 +42,21 @@ def main(args):
     if not Path(intrinsic).is_dir():
         print("kilons-cc: compiler intrinsic include directory not found", file=sys.stderr)
         return 1
-    flags = (["-std=c++17", "-fno-exceptions", "-fno-rtti"] if cxx else ["-std=c11"]) + [
+    flags = (["-std=c++20"] if cxx else ["-std=c11"]) + [
              "-ffreestanding", "-fno-stack-protector", "-fno-pie",
              "-m64", "-mno-red-zone", "-mno-avx", "-mno-mmx",
              "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
              "-nostdinc", "-isystem", str(inc), "-isystem", intrinsic]
     if cxx:
-        cxx_inc = inc / "c++/kilons"
-        if not (cxx_inc / "new").is_file() or not (lib / "libkilons-cxx.a").is_file():
+        flags = [f for f in flags if f not in ("-ffreestanding", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables")]
+        flags += ["-funwind-tables", "-fasynchronous-unwind-tables"]
+        cxx_inc = inc / "c++/14"
+        if not (cxx_inc / "vector").is_file() or not (lib / "libstdc++.a").is_file() or not (lib / "libgcc_eh.a").is_file():
             print("kilons-cc: missing C++ runtime; run make sysroot first", file=sys.stderr)
             return 1
-        flags += ["-isystem", str(cxx_inc)]
+        # libstdc++'s C compatibility headers use include_next to reach libc.
+        i = flags.index("-nostdinc") + 1
+        flags[i:i] = ["-isystem", str(cxx_inc / "x86_64-kilons"), "-isystem", str(cxx_inc)]
     compile_only = any(a in ("-c", "-S", "-E", "-M", "-MM", "-fsyntax-only") for a in args)
     if compile_only:
         command = compiler + flags + args
@@ -60,7 +64,7 @@ def main(args):
         command = compiler + flags + ["-nostdlib", "-static", "-no-pie",
             "-Wl,--gc-sections,--build-id=none,-nostdlib,-z,noexecstack", "-Wl,-T," + str(lib / "user.ld"),
             "-L" + str(lib), str(lib / "crt0.o")] + args + (
-            [str(lib / "libkilons-cxx.a")] if cxx else []) + [str(lib / "libc.a"), "-lgcc"]
+            ["-Wl,--eh-frame-hdr,--start-group", str(lib / "libstdc++.a"), str(lib / "libc.a"), str(lib / "libgcc.a"), str(lib / "libgcc_eh.a"), "-Wl,--end-group"] if cxx else [str(lib / "libc.a"), str(lib / "libgcc.a")])
     try:
         return subprocess.call(command)
     except OSError as e:

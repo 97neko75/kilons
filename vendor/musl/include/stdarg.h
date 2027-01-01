@@ -1,6 +1,10 @@
 #ifndef _STDARG_H
 #define _STDARG_H
 
+#ifdef __TINYC__
+#include <bits/tcc_stdarg.h>
+#else
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,6 +20,8 @@ extern "C" {
 
 #ifdef __cplusplus
 }
+#endif
+
 #endif
 
 #endif

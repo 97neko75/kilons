@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "../kernel/arch/amd64/ring3.c"
+unsigned smp_cpu_index(void){return 0;}
 
 void *memory_phys_ptr(uint64_t address) { return (void *)(uintptr_t)address; }
 

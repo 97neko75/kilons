@@ -8,6 +8,7 @@ bool boot_module_persistent_requested(void);
 bool boot_module_desktop_requested(void);
 bool boot_module_verbose_requested(void);
 bool boot_module_large_console_requested(void);
+bool boot_module_test_storage_requested(void);
 enum boot_disk_kind { BOOT_DISK_NONE, BOOT_DISK_AHCI, BOOT_DISK_NVME };
 enum boot_disk_kind boot_module_disk_kind(void);
 unsigned boot_module_disk_partition(void);

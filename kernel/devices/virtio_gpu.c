@@ -9,6 +9,7 @@
 #include <kilons/virgl.h>
 #include <kilons/kerrno.h>
 #include "../../include/sys/virtio_gpu.h"
+#include "../../include/virgl_session.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -57,7 +58,7 @@ struct gpu {
     struct gpu_damage_regions damage;
     uint64_t last_present;
     uint32_t response_len;
-    bool ready,active,broken,virgl,session;
+    bool ready,active,broken,virgl;
 };
 static struct gpu g;
 static _Alignas(8) uint8_t command[CMD_BYTES];
@@ -100,6 +101,15 @@ static bool dma_page(uint64_t *phys,uint8_t **ptr) {
     zero(*ptr,4096);return true;
 }
 /* One fenced request at a time. On timeout keep all DMA storage reserved. */
+#ifdef KILONS_VIRTIO_GPU_TEST
+/* Hosted tests replace only the device transaction, leaving resource
+ * ownership and session bookkeeping in the real driver. */
+extern bool virtio_gpu_test_request(const uint8_t *,size_t,uint32_t,uint8_t *,uint32_t *);
+static bool request(size_t size,uint32_t expected) {
+    if(!g.ready || g.broken || size<sizeof(struct header) || size>CMD_BYTES)return false;
+    return virtio_gpu_test_request(command,size,expected,g.response,&g.response_len);
+}
+#else
 static bool request(size_t size,uint32_t expected) {
     if(!g.ready || g.broken || size<sizeof(struct header) || size>CMD_BYTES)return false;
     struct header *h=(struct header *)command;
@@ -133,6 +143,7 @@ static bool request(size_t size,uint32_t expected) {
     g.broken=true;g.ready=false;
     return false;
 }
+#endif
 static struct header *begin(uint32_t type) {
     zero(command,sizeof command);
     struct header *h=(struct header *)command;h->type=type;return h;
@@ -292,7 +303,7 @@ void virtio_gpu_release(void) {
 /* The GPU owns backing pages until a fenced detach/unref or device reset.
  * Session resources have IDs 2..9; ID 1 remains reserved for the 2D scanout.
  * No userspace pointer is passed to the device. */
-#define V3_CTX 1U
+#define V3_SESSIONS 8U
 #define V3_SLOTS 8U
 #define V3_CREATE_CTX 0x200U
 #define V3_DESTROY_CTX 0x201U
@@ -307,68 +318,78 @@ void virtio_gpu_release(void) {
 #define V3_OK_CAP_INFO 0x1102U
 #define V3_OK_CAP 0x1103U
 struct v3_texture {void *allocation;uint8_t *data;uint32_t id,width,height,bytes,buffer;};
-static struct v3_texture textures[V3_SLOTS];
+struct v3_session {bool active;struct v3_texture textures[V3_SLOTS];};
+static struct v3_session sessions[V3_SESSIONS];
 static struct kgpu_caps cached_caps;
+static struct kgpu_submit translated; /* serialized by the VFS device guard */
 static void *v3_memcpy(void *d,const void *s,size_t n) {copy(d,s,n);return d;}
-static bool v3_cmd(uint32_t type,uint32_t id) {
-    begin(type);((struct header *)command)->ctx=V3_CTX;word(24,id);
+static unsigned v3_base(unsigned session) {return 2+(session-1)*V3_SLOTS;}
+static bool v3_cmd(unsigned session,uint32_t type,uint32_t id) {
+    begin(type);((struct header *)command)->ctx=session;word(24,id);
     return request(32,GPU_OK);
 }
-static bool v3_ctx_resource(uint32_t type,uint32_t id) {return v3_cmd(type,id);}
-static struct v3_texture *v3_find(uint32_t id) {
-    if(id<2 || id>=2+V3_SLOTS)return NULL;
-    struct v3_texture *t=&textures[id-2];
+static struct v3_texture *v3_find(unsigned session,uint32_t id) {
+    if(!session || session>V3_SESSIONS || id<2 || id>=2+V3_SLOTS)return NULL;
+    struct v3_texture *t=&sessions[session-1].textures[id-2];
     return t->allocation?t:NULL;
 }
 bool virtio_gpu_3d_available(void) {return g.ready && g.virgl && !g.broken;}
 int virtio_gpu_session_open(void) {
     if(!virtio_gpu_3d_available())return -K_ENXIO;
-    if(g.session)return -K_EBUSY;
-    begin(V3_CAP_INFO);word(24,0);
-    if(!request(32,V3_OK_CAP_INFO) || g.response_len<40)return -K_EIO;
-    uint32_t id,version,size;
-    v3_memcpy(&id,g.response+24,4);v3_memcpy(&version,g.response+28,4);
-    v3_memcpy(&size,g.response+32,4);
-    if((id!=1 && id!=2) || !size || size>KGPU_CAP_BYTES)return -K_ENOTSUP;
-    begin(V3_CAP);word(24,id);word(28,version);
-    if(!request(32,V3_OK_CAP) || g.response_len<24+size)return -K_EIO;
-    zero(&cached_caps,sizeof cached_caps);
-    cached_caps.id=id;cached_caps.version=version;cached_caps.size=size;
-    copy(cached_caps.data,g.response+24,size);
-    begin(V3_CREATE_CTX);((struct header *)command)->ctx=V3_CTX;
+    unsigned id=1;
+    while(id<=V3_SESSIONS && sessions[id-1].active)id++;
+    if(id>V3_SESSIONS)return -K_EBUSY;
+    if(!cached_caps.size) {
+        begin(V3_CAP_INFO);word(24,0);
+        if(!request(32,V3_OK_CAP_INFO) || g.response_len<40)return -K_EIO;
+        uint32_t cap_id,version,size;
+        v3_memcpy(&cap_id,g.response+24,4);v3_memcpy(&version,g.response+28,4);
+        v3_memcpy(&size,g.response+32,4);
+        if((cap_id!=1 && cap_id!=2) || !size || size>KGPU_CAP_BYTES)return -K_ENOTSUP;
+        begin(V3_CAP);word(24,cap_id);word(28,version);
+        if(!request(32,V3_OK_CAP) || g.response_len<24+size)return -K_EIO;
+        zero(&cached_caps,sizeof cached_caps);
+        cached_caps.id=cap_id;cached_caps.version=version;cached_caps.size=size;
+        copy(cached_caps.data,g.response+24,size);
+    }
+    begin(V3_CREATE_CTX);((struct header *)command)->ctx=id;
     word(24,6);copy(command+32,"kilons",6);
     if(!request(96,GPU_OK))return -K_EIO;
-    g.session=true;return 0;
+    sessions[id-1].active=true;return (int)id;
 }
-static bool v3_drop(struct v3_texture *t) {
+static bool v3_drop(unsigned session,struct v3_texture *t) {
     if(!t || !t->allocation)return true;
-    if(!v3_ctx_resource(V3_DETACH_CTX,t->id))return false;
-    begin(DETACH);word(24,t->id);if(!request(32,GPU_OK))return false;
-    begin(UNREF);word(24,t->id);if(!request(32,GPU_OK))return false;
+    unsigned global=v3_base(session)+t->id-2;
+    if(!v3_cmd(session,V3_DETACH_CTX,global))return false;
+    begin(DETACH);word(24,global);if(!request(32,GPU_OK))return false;
+    begin(UNREF);word(24,global);if(!request(32,GPU_OK))return false;
     kfree(t->allocation);*t=(struct v3_texture){0};return true;
 }
-void virtio_gpu_session_close(void) {
-    if(!g.session)return;
+/* A failed GPU command may have executed. Reset before freeing DMA backing.
+ * All sessions become unusable after a device-wide failure. */
+static void v3_abort(void) {
+    bool stopped=reset();
+    if(stopped)for(unsigned s=0;s<V3_SESSIONS;s++)for(unsigned i=0;i<V3_SLOTS;i++) {
+        struct v3_texture *t=&sessions[s].textures[i];
+        if(t->allocation)kfree(t->allocation);
+        *t=(struct v3_texture){0};
+    }
+    g.ready=false;g.broken=true;
+}
+void virtio_gpu_session_close(unsigned session) {
+    if(!session || session>V3_SESSIONS || !sessions[session-1].active)return;
+    struct v3_session *s=&sessions[session-1];
     bool ok=!g.broken;
-    for(unsigned i=0;i<V3_SLOTS && ok;i++)if(textures[i].allocation)ok=v3_drop(&textures[i]);
+    for(unsigned i=0;i<V3_SLOTS && ok;i++)ok=v3_drop(session,&s->textures[i]);
     if(ok) {
-        begin(V3_DESTROY_CTX);((struct header *)command)->ctx=V3_CTX;
+        begin(V3_DESTROY_CTX);((struct header *)command)->ctx=session;
         ok=request(24,GPU_OK);
     }
-    if(!ok) {
-        /* A failed command may have reached the device. Reset before freeing
-         * DMA storage. Keep allocations pinned if reset never acknowledges. */
-        bool stopped=reset();
-        if(stopped)for(unsigned i=0;i<V3_SLOTS;i++) {
-            if(textures[i].allocation)kfree(textures[i].allocation);
-            textures[i]=(struct v3_texture){0};
-        }
-        g.ready=false;g.broken=true;
-    }
-    g.session=false;
+    if(!ok)v3_abort();
+    s->active=false;
 }
-static int v3_create(struct kgpu_texture *r) {
-    if(r->id<2 || r->id>=2+V3_SLOTS || v3_find(r->id) ||
+static int v3_create(unsigned session,struct kgpu_texture *r) {
+    if(r->id<2 || r->id>=2+V3_SLOTS || v3_find(session,r->id) ||
        !r->width || !r->height || (r->format!=KGPU_BUFFER && r->width>1024) ||
        (r->format==KGPU_BUFFER && r->width>65536) || r->height>1024 ||
        r->width>KGPU_MAX_PIXELS/r->height ||
@@ -381,9 +402,10 @@ static int v3_create(struct kgpu_texture *r) {
     uint8_t *data=(uint8_t *)(((uintptr_t)raw+4095U)&~(uintptr_t)4095U);
     zero(data,(size_t)pages*4096U);
     /* Record ownership before issuing commands so error recovery can retain it. */
-    struct v3_texture *t=&textures[r->id-2];
+    struct v3_texture *t=&sessions[session-1].textures[r->id-2];
+    unsigned global=v3_base(session)+r->id-2;
     *t=(struct v3_texture){raw,data,r->id,r->width,r->height,bytes,r->format==KGPU_BUFFER};
-    begin(V3_CREATE);word(24,r->id);word(28,r->format==KGPU_BUFFER?0:2);
+    begin(V3_CREATE);word(24,global);word(28,r->format==KGPU_BUFFER?0:2);
     word(32,r->format==KGPU_BUFFER?64:r->format);
     /* A virgl buffer must use a single bind flag. GL buffers can also be
      * bound as index buffers after creation. */
@@ -391,51 +413,56 @@ static int v3_create(struct kgpu_texture *r) {
             r->format==KGPU_Z24S8?1U:((1U<<1)|(1U<<3)));word(40,r->width);word(44,r->height);
     word(48,1);word(52,1);
     if(!request(72,GPU_OK))goto failed;
-    begin(ATTACH);word(24,r->id);word(28,pages);
+    begin(ATTACH);word(24,global);word(28,pages);
     for(unsigned i=0;i<pages;i++) {
         uint64_t phys=vm_translate((uintptr_t)(data+(size_t)i*4096));
         if(!phys || (phys&4095U))goto failed;
         struct mem_entry entry={phys,4096,0};
         copy(command+32+(size_t)i*16,&entry,sizeof entry);
     }
-    if(!request(32U+pages*16U,GPU_OK) || !v3_ctx_resource(V3_ATTACH_CTX,r->id))goto failed;
+    if(!request(32U+pages*16U,GPU_OK) || !v3_cmd(session,V3_ATTACH_CTX,global))goto failed;
     return 0;
 failed:
     /* Reinitialize the device on close, including any partially created object. */
-    g.broken=true;g.ready=false;
+    v3_abort();
     return -K_EIO;
 }
-int virtio_gpu_control(unsigned long op,void *arg) {
-    if(!g.session || g.broken || !arg)return -K_ENXIO;
+int virtio_gpu_control(unsigned session,unsigned long op,void *arg) {
+    if(!session || session>V3_SESSIONS || !sessions[session-1].active || g.broken || !arg)return -K_ENXIO;
     if(op==KGPU_GET_CAPS) {copy(arg,&cached_caps,sizeof cached_caps);return 0;}
-    if(op==KGPU_CREATE_TEXTURE)return v3_create(arg);
+    if(op==KGPU_CREATE_TEXTURE)return v3_create(session,arg);
     if(op==KGPU_DESTROY) {
-        struct v3_texture *t=v3_find(((struct kgpu_destroy *)arg)->id);
+        struct v3_texture *t=v3_find(session,((struct kgpu_destroy *)arg)->id);
         if(!t)return -K_EINVAL;
-        if(!v3_drop(t)){g.broken=true;g.ready=false;return -K_EIO;}
+        if(!v3_drop(session,t)){v3_abort();return -K_EIO;}
         return 0;
     }
     if(op==KGPU_SUBMIT) {
         const struct kgpu_submit *s=arg;
         if(!s->count || s->count>KGPU_MAX_WORDS)return -K_EINVAL;
-        begin(V3_SUBMIT);((struct header *)command)->ctx=V3_CTX;
-        word(24,s->count*4U);copy(command+32,s->words,s->count*4U);
-        if(!request(32U+s->count*4U,GPU_OK))return -K_EIO;
+        translated=*s;unsigned mask=0;
+        for(unsigned i=0;i<V3_SLOTS;i++)
+            if(sessions[session-1].textures[i].allocation)mask|=1U<<(i+2);
+        if(!kgpu_remap_submit(&translated,v3_base(session),mask))return -K_EINVAL;
+        begin(V3_SUBMIT);((struct header *)command)->ctx=session;
+        word(24,s->count*4U);copy(command+32,translated.words,s->count*4U);
+        if(!request(32U+s->count*4U,GPU_OK)){v3_abort();return -K_EIO;}
         return 0;
     }
     if(op==KGPU_TRANSFER) {
         const struct kgpu_transfer *r=arg;
-        struct v3_texture *t=v3_find(r->id);
+        struct v3_texture *t=v3_find(session,r->id);
         if(!t || (r->direction!=KGPU_TO_HOST && r->direction!=KGPU_FROM_HOST))return -K_EINVAL;
         begin(r->direction==KGPU_TO_HOST?V3_TO_HOST:V3_FROM_HOST);
-        ((struct header *)command)->ctx=V3_CTX;
+        ((struct header *)command)->ctx=session;
         word(36,t->width);word(40,t->height);word(44,1);
-        word(56,t->id);word(64,t->buffer?0:t->width*4U);word(68,t->buffer?0:t->bytes);
-        return request(72,GPU_OK)?0:-K_EIO;
+        word(56,v3_base(session)+t->id-2);word(64,t->buffer?0:t->width*4U);word(68,t->buffer?0:t->bytes);
+        if(!request(72,GPU_OK)){v3_abort();return -K_EIO;}
+        return 0;
     }
     if(op==KGPU_READ || op==KGPU_WRITE) {
         struct kgpu_chunk *r=arg;
-        struct v3_texture *t=v3_find(r->id);
+        struct v3_texture *t=v3_find(session,r->id);
         if(!t || r->size>KGPU_CHUNK || r->offset>t->bytes || r->size>t->bytes-r->offset)return -K_EINVAL;
         if(op==KGPU_READ)copy(r->data,t->data+r->offset,r->size);
         else copy(t->data+r->offset,r->data,r->size);

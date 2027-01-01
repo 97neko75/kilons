@@ -33,7 +33,7 @@ static void event(unsigned type,unsigned code,int value) {
 void input_pointer_relative(int dx,int dy,unsigned next,int wheel) {
     uint64_t flags=kilons_irq_save();
     unsigned old=buttons|usb_buttons;
-    usb_buttons=next&7U;
+    usb_buttons=next&31U;
     unsigned combined=buttons|usb_buttons;
     if(dx)event(EV_REL,REL_X,dx);
     if(dy)event(EV_REL,REL_Y,dy);

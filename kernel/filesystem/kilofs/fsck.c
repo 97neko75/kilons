@@ -194,8 +194,10 @@ static int inspect(struct kilofs *fs,unsigned *errors,int *structural){
 }
 int kfs_fsck_assess(struct kilofs *fs,unsigned *errors,int *structural){
     KFS_GUARD(fs);
-    if(!fs||!errors||!structural||!fs->mounted)return -K_EINVAL;
-    return inspect(fs,errors,structural);
+    if(!fs||!errors||!structural||!fs->mounted)KFS_RETURN(-K_EINVAL);
+    KFS_RETURN(inspect(fs,errors,structural));
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 int kfs_fsck(struct kilofs *fs,unsigned *errors){
     int structural;
@@ -247,41 +249,43 @@ static int recover_orphans(struct kilofs *fs){
  * Duplicate pointers and malformed directories require manual recovery. */
 int kfs_fsck_repair(struct kilofs *fs,unsigned *errors){
     KFS_GUARD(fs);
-    if(!fs||!errors||!fs->mounted)return -K_EINVAL;
-    if(fs->readonly)return -K_EROFS;
-    for(unsigned h=0;h<KFS_HANDLES;h++)if(fs->handles[h].used)return -K_EBUSY;
-    int rc=kfs_sync(fs);if(rc<0)return rc;
-    int structural=0;rc=inspect(fs,errors,&structural);if(rc<0)return rc;
-    if(structural)return -K_EIO;
-    if(!*errors)return 0;
+    if(!fs||!errors||!fs->mounted)KFS_RETURN(-K_EINVAL);
+    if(fs->readonly)KFS_RETURN(-K_EROFS);
+    for(unsigned h=0;h<KFS_HANDLES;h++)if(fs->handles[h].used)KFS_RETURN(-K_EBUSY);
+    int rc=kfs_sync(fs);if(rc<0)KFS_RETURN(rc);
+    int structural=0;rc=inspect(fs,errors,&structural);if(rc<0)KFS_RETURN(rc);
+    if(structural)KFS_RETURN(-K_EIO);
+    if(!*errors)KFS_RETURN(0);
     if(fs->audit_links[KFS_ROOT]!=1){
         struct kfs_node root;
-        rc=kfs_inode_load(fs,KFS_ROOT,&root);if(rc<0)return rc;
+        rc=kfs_inode_load(fs,KFS_ROOT,&root);if(rc<0)KFS_RETURN(rc);
         root.links=1;
-        rc=kfs_inode_save(fs,KFS_ROOT,&root);if(rc<0)return rc;
+        rc=kfs_inode_save(fs,KFS_ROOT,&root);if(rc<0)KFS_RETURN(rc);
     }
     for(uint32_t ino=2;ino<fs->inode_count;ino++){
         if(!fs->audit_kind[ino] || fs->audit_refs[ino]==fs->audit_links[ino])continue;
         struct kfs_node node;
-        rc=kfs_inode_load(fs,ino,&node);if(rc<0)return rc;
+        rc=kfs_inode_load(fs,ino,&node);if(rc<0)KFS_RETURN(rc);
         node.links=fs->audit_refs[ino];
-        rc=kfs_inode_save(fs,ino,&node);if(rc<0)return rc;
+        rc=kfs_inode_save(fs,ino,&node);if(rc<0)KFS_RETURN(rc);
     }
     for(unsigned g=0;g<fs->groups;g++){
         uint32_t base=kfs_group_base(g);
         kfs_zero(fs->scratch,KFS_BLOCK);
         kfs_copy(fs->scratch,fs->audit_seen+g*(KFS_GROUP_BLOCKS/8),KFS_GROUP_BLOCKS/8);
-        rc=kfs_cache_write(fs,kfs_bitmap_block(g,0),fs->scratch);if(rc<0)return rc;
+        rc=kfs_cache_write(fs,kfs_bitmap_block(g,0),fs->scratch);if(rc<0)KFS_RETURN(rc);
         kfs_zero(fs->scratch,KFS_BLOCK);
         kfs_copy(fs->scratch,fs->audit_inodes+g*(KFS_GROUP_INODES/8),KFS_GROUP_INODES/8);
         for(unsigned i=0;i<KFS_GROUP_INODES;i++)
             if(fs->audit_kind[g*KFS_GROUP_INODES+i] ||
                fs->audit_entry_kind[g*KFS_GROUP_INODES+i])kfs_setbit(fs->scratch,i);
         (void)base;
-        rc=kfs_cache_write(fs,kfs_bitmap_block(g,1),fs->scratch);if(rc<0)return rc;
+        rc=kfs_cache_write(fs,kfs_bitmap_block(g,1),fs->scratch);if(rc<0)KFS_RETURN(rc);
     }
-    rc=kfs_sync(fs);if(rc<0)return rc;
-    rc=recover_orphans(fs);if(rc<0)return rc;
-    rc=kfs_sync(fs);if(rc<0)return rc;
-    return kfs_fsck(fs,errors);
+    rc=kfs_sync(fs);if(rc<0)KFS_RETURN(rc);
+    rc=recover_orphans(fs);if(rc<0)KFS_RETURN(rc);
+    rc=kfs_sync(fs);if(rc<0)KFS_RETURN(rc);
+    KFS_RETURN(kfs_fsck(fs,errors));
+
+    kfs_guard_leave(&kfs_guard_scope);
 }

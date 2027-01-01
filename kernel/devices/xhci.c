@@ -80,7 +80,7 @@ static void wr64(volatile uint32_t *p,unsigned off,uint64_t v) {
 struct dma_page {uint64_t phys;void *ptr;};
 struct trb {volatile uint32_t a,b,c,d;};
 struct ring {struct dma_page page;unsigned index,cycle;};
-enum pending_kind {P_NONE,P_CONTROL,P_INTERRUPT};
+enum pending_kind {P_NONE,P_CONTROL,P_INTERRUPT,P_BULK};
 struct endpoint {
     struct ring ring;
     struct dma_page data;
@@ -95,6 +95,9 @@ struct endpoint {
 struct usb_hcd_device {
     struct usb_hcd *hc;
     unsigned slot,port,speed_id,entries;
+    uint32_t route;
+    unsigned depth,tt_slot,tt_port,hub_ports,think_time;
+    bool hub,multi_tt;
     enum usb_speed speed;
     bool used,addressed,closing;
     struct dma_page input,output;
@@ -119,7 +122,7 @@ struct usb_hcd {
 static struct usb_hcd controllers[HC_COUNT];
 
 static bool alloc_page(struct usb_hcd *h,struct dma_page *p) {
-    uint64_t a=page_alloc();
+    uint64_t a=h->wide?page_alloc():page_alloc_below(UINT64_C(1)<<32);
     if(!a || (a&(PAGE-1)) || (!h->wide && a>UINT32_MAX)) {
         if(a)(void)page_free(a);
         return false;
@@ -273,8 +276,10 @@ static void input_clear(struct usb_hcd_device *d,uint32_t add) {
 }
 static void slot_context(struct usb_hcd_device *d,unsigned entries) {
     unsigned s=d->hc->context_size;
-    context_word(&d->input,s,1,0,(d->speed_id<<20)|(entries<<27));
-    context_word(&d->input,s,1,1,d->port<<16);
+    context_word(&d->input,s,1,0,d->route|(d->speed_id<<20)|(entries<<27)|
+                 (d->hub?BIT(26):0)|(d->multi_tt?BIT(25):0));
+    context_word(&d->input,s,1,1,(d->port<<16)|(d->hub_ports<<24));
+    context_word(&d->input,s,1,2,d->tt_slot|(d->tt_port<<8)|(d->think_time<<16));
 }
 static void endpoint_context(struct usb_hcd_device *d,unsigned dci,unsigned type,
                              unsigned packet,unsigned interval,unsigned burst,
@@ -542,6 +547,27 @@ static bool endpoint_alloc(struct usb_hcd *h,struct endpoint *e) {
     if(!alloc_page(h,&e->data)) {free_endpoint(e);return false;}
     return true;
 }
+static int enable_route(struct usb_hcd *h,unsigned root,unsigned speed_id,enum usb_speed speed,
+                        uint32_t route,unsigned depth,unsigned tt_slot,unsigned tt_port,
+                        unsigned slot_type,struct usb_hcd_device **out) {
+    for(unsigned i=0;i<h->slots;i++)if(h->devices[i].used &&
+        h->devices[i].port==root && h->devices[i].route==route)return -K_EBUSY;
+    unsigned slot=0;
+    int rc=command(h,CMD_ENABLE,0,0,0,slot_type<<16,&slot);
+    if(rc)return rc;
+    if(!slot || slot>h->slots || h->devices[slot-1].used) {poison(h);return -K_EIO;}
+    struct usb_hcd_device *d=&h->devices[slot-1];
+    d->hc=h;d->used=true;d->slot=slot;d->port=root;d->speed=speed;
+    d->speed_id=speed_id;d->entries=1;d->route=route;d->depth=depth;
+    d->tt_slot=tt_slot;d->tt_port=tt_port;
+    if(!alloc_page(h,&d->input) || !alloc_page(h,&d->output) ||
+       !endpoint_alloc(h,&d->ep[1])) {
+        rc=command(h,CMD_DISABLE,0,slot,0,0,NULL);
+        if(rc) {d->closing=true;poison(h);return rc;}
+        free_device(d);return -K_ENOSPC;
+    }
+    *out=d;return 0;
+}
 int usb_hcd_enable_slot(struct usb_hcd *h,unsigned port,enum usb_speed speed,
                         struct usb_hcd_device **out) {
     if(!out)return -K_EINVAL;
@@ -554,22 +580,44 @@ int usb_hcd_enable_slot(struct usb_hcd *h,unsigned port,enum usb_speed speed,
     if(port_speed(h,port,v)!=speed)return -K_EINVAL;
     for(unsigned i=0;i<h->slots;i++)if(h->devices[i].used && h->devices[i].port==port)
         return -K_EBUSY;
-    unsigned slot=0;
-    int rc=command(h,CMD_ENABLE,0,0,0,(unsigned)h->port[port].slot_type<<16,&slot);
-    if(rc)return rc;
-    if(!slot || slot>h->slots || h->devices[slot-1].used) {
-        poison(h);return -K_EIO;
+    return enable_route(h,port,(v>>10)&15U,speed,0,0,0,0,h->port[port].slot_type,out);
+}
+int usb_hcd_enable_child(struct usb_hcd_device *parent,unsigned port,enum usb_speed speed,
+                         struct usb_hcd_device **out) {
+    if(!out)return -K_EINVAL;
+    *out=NULL;
+    if(!device_ok(parent) || !parent->addressed || !parent->hub || !port ||
+       port>parent->hub_ports || port>15 || parent->depth>=5 ||
+       speed<USB_SPEED_LOW || speed>USB_SPEED_SUPER_PLUS)return -K_EINVAL;
+    struct usb_hcd *h=parent->hc;
+    unsigned sid=0;
+    for(unsigned i=1;i<16;i++)if(h->port[parent->port].speed[i]==speed){sid=i;break;}
+    /* USB2 devices behind a USB3 root hub use the standard USB2 IDs. */
+    if(!sid) sid=speed==USB_SPEED_FULL?1:speed==USB_SPEED_LOW?2:
+        speed==USB_SPEED_HIGH?3:speed==USB_SPEED_SUPER?4:5;
+    unsigned tt=0,ttport=0;
+    if(speed<=USB_SPEED_FULL) {
+        if(parent->speed==USB_SPEED_HIGH){tt=parent->slot;ttport=port;}
+        else {tt=parent->tt_slot;ttport=parent->tt_port;}
     }
-    struct usb_hcd_device *d=&h->devices[slot-1];
-    d->hc=h;d->used=true;d->slot=slot;d->port=port;d->speed=speed;
-    d->speed_id=(v>>10)&15U;d->entries=1;
-    if(!alloc_page(h,&d->input) || !alloc_page(h,&d->output) ||
-       !endpoint_alloc(h,&d->ep[1])) {
-        rc=command(h,CMD_DISABLE,0,slot,0,0,NULL);
-        if(rc) {d->closing=true;poison(h);return rc;}
-        free_device(d);return -K_ENOSPC;
-    }
-    *out=d;return 0;
+    uint32_t route=parent->route|((uint32_t)port<<(4*parent->depth));
+    return enable_route(h,parent->port,sid,speed,route,parent->depth+1,tt,ttport,0,out);
+}
+int usb_hcd_set_hub(struct usb_hcd_device *d,unsigned ports,bool multi_tt,unsigned think) {
+    if(!device_ok(d) || !d->addressed || !ports || ports>15 || think>3)return -K_EINVAL;
+    unsigned s=d->hc->context_size;
+    d->hub=true;d->hub_ports=ports;d->multi_tt=multi_tt;d->think_time=think;
+    input_clear(d,1U);
+    copy((uint8_t *)d->input.ptr+s,d->output.ptr,s);
+    uint32_t w0=get_context(&d->input,s,1,0),w1=get_context(&d->input,s,1,1);
+    uint32_t w2=get_context(&d->input,s,1,2);
+    context_word(&d->input,s,1,0,(w0&~(BIT(25)|BIT(26)))|BIT(26)|(multi_tt?BIT(25):0));
+    context_word(&d->input,s,1,1,(w1&0x00ffffffU)|(ports<<24));
+    context_word(&d->input,s,1,2,(w2&~(3U<<16))|(think<<16));
+    context_word(&d->input,s,1,3,0);
+    barrier();int rc=command(d->hc,CMD_CONFIGURE,d->input.phys,d->slot,0,0,NULL);
+    if(rc){d->hub=false;d->hub_ports=0;d->multi_tt=false;d->think_time=0;}
+    return rc;
 }
 int usb_hcd_address_device(struct usb_hcd_device *d) {
     if(!device_ok(d) || d->addressed)return -K_EINVAL;
@@ -599,15 +647,26 @@ int usb_hcd_update_ep0(struct usb_hcd_device *d,uint16_t packet) {
     barrier();return command(d->hc,CMD_EVALUATE,d->input.phys,d->slot,0,0,NULL);
 }
 int usb_hcd_configure_endpoint(struct usb_hcd_device *d,const struct usb_hcd_endpoint *ep) {
-    if(!device_ok(d) || !d->addressed || !ep || (ep->address&0xf0U)!=0x80U ||
-       !(ep->address&15U) || (ep->attributes&3U)!=3U || !ep->interval)return -K_EINVAL;
-    unsigned dci=(ep->address&15U)*2U+1U;
+    if(!device_ok(d) || !d->addressed || !ep || (ep->address&0x70U) ||
+       !(ep->address&15U))return -K_EINVAL;
+    unsigned kind=ep->attributes&3U;
+    bool in=(ep->address&0x80U)!=0,bulk=kind==2;
+    if((!bulk && (kind!=3 || !in || !ep->interval)))return -K_EINVAL;
+    unsigned dci=(ep->address&15U)*2U+(in?1U:0U);
     struct endpoint *e=&d->ep[dci];
     if(e->ring.page.phys)return -K_EBUSY;
     unsigned packet=ep->max_packet_size&0x7ffU,transactions=(ep->max_packet_size>>11)&3U;
     unsigned interval=0,burst=0,limit;
     if(ep->max_packet_size&0xe000U)return -K_EINVAL;
-    if(d->speed==USB_SPEED_LOW || d->speed==USB_SPEED_FULL) {
+    if(bulk) {
+        if(d->speed==USB_SPEED_LOW || transactions || ep->bytes_per_interval ||
+           (d->speed<USB_SPEED_SUPER && ep->max_burst) || ep->max_burst>15)return -K_EINVAL;
+        limit=d->speed==USB_SPEED_FULL?64U:d->speed==USB_SPEED_HIGH?512U:1024U;
+        if(d->speed==USB_SPEED_FULL && packet!=8 && packet!=16 && packet!=32 && packet!=64)
+            return -K_EINVAL;
+        if(d->speed>=USB_SPEED_HIGH && packet!=limit)return -K_EINVAL;
+        burst=ep->max_burst;
+    } else if(d->speed==USB_SPEED_LOW || d->speed==USB_SPEED_FULL) {
         limit=d->speed==USB_SPEED_LOW?8U:64U;
         if(transactions || ep->max_burst)return -K_EINVAL;
         unsigned microframes=(unsigned)ep->interval*8U;
@@ -638,7 +697,7 @@ int usb_hcd_configure_endpoint(struct usb_hcd_device *d,const struct usb_hcd_end
     uint32_t slot0=get_context(&d->input,s,1,0);
     context_word(&d->input,s,1,0,(slot0&~(31U<<27))|(entries<<27));
     context_word(&d->input,s,1,3,0); /* output-only slot state and address */
-    endpoint_context(d,dci,7,packet,interval,burst,payload);
+    endpoint_context(d,dci,bulk?(in?6:2):7,packet,interval,burst,bulk?0:payload);
     barrier();int rc=command(d->hc,CMD_CONFIGURE,d->input.phys,d->slot,0,0,NULL);
     if(rc) {
         if(!d->hc->poisoned)free_endpoint(e);
@@ -709,6 +768,47 @@ int usb_hcd_control(struct usb_hcd_device *d,const struct usb_setup_packet *s,
     if(!rc)rc=e->status;
     if(rc) {
         if(recover(d,1))e->failed=true;
+        else e->failed=false;
+    } else {
+        *actual=e->actual;
+        if(in && e->actual)copy(buffer,e->data.ptr,e->actual);
+    }
+    clear_transfer(e);return rc;
+}
+int usb_hcd_bulk(struct usb_hcd_device *d,uint8_t address,void *buffer,size_t length,
+                 size_t *actual,uint32_t timeout_ms) {
+    if(actual)*actual=0;
+    if(!device_ok(d) || !d->addressed || (address&0x70U) || !(address&15U) ||
+       !buffer || !length || length>PAGE || !actual || !timeout_ms || timeout_ms>30000)
+        return -K_EINVAL;
+    bool in=(address&0x80U)!=0;
+    unsigned dci=(address&15U)*2U+(in?1U:0U);
+    struct endpoint *e=&d->ep[dci];
+    if(!e->ring.page.phys || e->failed || e->kind!=P_NONE)return -K_EBUSY;
+    /* An interrupt endpoint must not be used through the bulk interface. */
+    unsigned type=(get_context(&d->output,d->hc->context_size,dci,1)>>3)&7U;
+    if(type!=(in?6U:2U))return -K_EINVAL;
+    if(!in)copy(e->data.ptr,buffer,length);
+    begin_transfer(e,P_BULK,length);
+    e->first=e->last=ring_put(&e->ring,(uint32_t)e->data.phys,
+        (uint32_t)(e->data.phys>>32),(uint32_t)length,
+        TR_TYPE(TR_NORMAL)|TR_IOC|(in?TR_ISP:0),false,NULL);
+    barrier();wr(d->hc->db,d->slot*4,dci);
+    uint64_t start=interrupt_ticks();int rc=0;
+    for(unsigned i=0;!e->done;i++) {
+        pump_events(d->hc);
+        if(e->done)break;
+        if(!(i&255U)) {
+            uint32_t ps=rd(port_reg(d->hc,d->port),0);
+            if(ps==UINT32_MAX || !(ps&PORT_CONNECTED)){rc=-NO_DEVICE;break;}
+            if(rd(d->hc->op,4)&ST_FATAL){poison(d->hc);rc=-K_EIO;break;}
+        }
+        if(d->hc->poisoned || expired(start,timeout_ms,i)){rc=-TIMEOUT;break;}
+        pause_cpu();
+    }
+    if(!rc)rc=e->status;
+    if(rc) {
+        if(recover(d,dci))e->failed=true;
         else e->failed=false;
     } else {
         *actual=e->actual;

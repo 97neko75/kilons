@@ -232,6 +232,16 @@ interrupt_stub_47:
     pushq $0
     pushq $47
     jmp interrupt_common
+.global interrupt_lapic_timer
+interrupt_lapic_timer:
+    pushq $0
+    pushq $0xf0
+    jmp interrupt_common
+.global interrupt_lapic_tlb
+interrupt_lapic_tlb:
+    pushq $0
+    pushq $0xf1
+    jmp interrupt_common
 interrupt_common:
     pushq %rax
     pushq %rcx
@@ -248,7 +258,10 @@ interrupt_common:
     pushq %r13
     pushq %r14
     pushq %r15
-    movq %rsp, %rdi
+    testb $3,144(%rsp) /* saved CS */ 
+    jz 1f
+    swapgs
+1:  movq %rsp, %rdi
     movq %rsp, %r12
     andq $-16, %rsp
     cld
@@ -256,7 +269,10 @@ interrupt_common:
     movq %r12, %rsp
     testl %eax,%eax
     jnz ring3_switch_to_kernel
-    popq %r15
+    testb $3,144(%rsp)
+    jz 2f
+    swapgs
+2:  popq %r15
     popq %r14
     popq %r13
     popq %r12

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "../kernel/arch/amd64/ring3.c"
+unsigned smp_cpu_index(void){return 0;}
 
 uint64_t interrupt_ticks(void) {return 0;}
 void *kmalloc(size_t n) {return malloc(n);}
@@ -22,6 +23,19 @@ bool vm_space_map(struct vm_space *s,unsigned i,uint64_t p,bool w,bool x) {
     if(i>=VM_IMAGE_PAGES || s->owned[i])return false;
     s->owned[i]=p;return true;
 }
+/* Host-only ELF loader backend. Frames are reclaimed by each test fixture. */
+bool vm_space_load_image(struct vm_space *s,const uint8_t *used,
+                         const uint8_t *writable,const uint8_t *executable) {
+    for(unsigned i=0;i<VM_IMAGE_PAGES;i++)
+        if(used[i] && ((writable[i] && executable[i]) || s->owned[i]))return false;
+    for(unsigned i=0;i<VM_IMAGE_PAGES;i++)if(used[i]) {
+        uint64_t page=page_alloc();
+        if(!page)return false;
+        s->owned[i]=page;
+    }
+    return true;
+}
+
 int vfs_exec_read_at(int fd,size_t off,void *buf,size_t count) {
     return (int)pread(fd,buf,count,(off_t)off);
 }
@@ -49,6 +63,12 @@ bool vm_space_copyout(const struct vm_space *s,uint64_t dst,const void *src,size
 }
 bool vm_space_unmap_anonymous(struct vm_space *s,uint64_t addr,unsigned pages) {
     (void)s;(void)pages;free((void *)(uintptr_t)addr);return true;
+}
+/* The host allocator does not model page permissions. The VM permission
+ * transition itself is exercised by host_p0_vm_test. */
+bool vm_space_protect_anonymous(struct vm_space *s,uint64_t addr,unsigned pages,bool writable) {
+    (void)s;(void)writable;
+    return addr!=0 && pages!=0;
 }
 
 /* Private futex tests use host pointers, which have no kilons shared VMA. */

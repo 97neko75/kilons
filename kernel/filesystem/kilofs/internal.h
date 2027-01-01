@@ -33,7 +33,13 @@ static inline void kfs_p16(uint8_t *p,uint16_t n){p[0]=(uint8_t)n;p[1]=(uint8_t)
 static inline void kfs_p32(uint8_t *p,uint32_t n){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(n>>(8*i));}
 static inline void kfs_p64(uint8_t *p,uint64_t n){kfs_p32(p,(uint32_t)n);kfs_p32(p+4,(uint32_t)(n>>32));}
 static inline void kfs_zero(void *p,size_t n){uint8_t *q=p;for(size_t i=0;i<n;i++)q[i]=0;}
-static inline void kfs_copy(void *a,const void *b,size_t n){uint8_t *p=a;const uint8_t *q=b;for(size_t i=0;i<n;i++)p[i]=q[i];}
+static inline void kfs_copy(void *a,const void *b,size_t n){
+    uint8_t *p=a;const uint8_t *q=b;
+    /* Constant-sized copies compile to unaligned machine loads/stores on
+     * amd64 without requiring a hosted memcpy implementation. */
+    while(n>=8){uint64_t word;__builtin_memcpy(&word,q,8);__builtin_memcpy(p,&word,8);p+=8;q+=8;n-=8;}
+    while(n--)*p++=*q++;
+}
 static inline int kfs_equal(const char *a,const char *b){while(*a&&*a==*b){a++;b++;}return *a==*b;}
 static inline int kfs_name_bytes_valid(const uint8_t *p,unsigned len){
     if(!p||!len||len>KFS_NAME_MAX)return 0;
@@ -60,10 +66,13 @@ static inline void kfs_guard_leave(struct kfs_guard *guard){
 #endif
     }
 }
-#define KFS_GUARD(fs) \
-    struct kfs_guard kfs_guard_scope __attribute__((cleanup(kfs_guard_leave))) = \
-        kfs_guard_enter(fs)
+/* Evaluate the result before restoring the previous interrupt state. */
+#define KFS_GUARD(fs) struct kfs_guard kfs_guard_scope = kfs_guard_enter(fs)
+#define KFS_RETURN(value) do { __typeof__(value) kfs_result_ = (value); \
+    kfs_guard_leave(&kfs_guard_scope); return kfs_result_; } while (0)
+#define KFS_RETURN_VOID() do { kfs_guard_leave(&kfs_guard_scope); return; } while (0)
 int kfs_cache_read(struct kilofs *,uint32_t,uint8_t *);
+int kfs_cache_slice(struct kilofs *,uint32_t,unsigned,void *,size_t);
 int kfs_cache_write(struct kilofs *,uint32_t,const uint8_t *);
 int kfs_cache_write_rank(struct kilofs *,uint32_t,const uint8_t *,unsigned);
 int kfs_cache_flush(struct kilofs *);

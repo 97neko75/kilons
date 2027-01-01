@@ -116,9 +116,11 @@ bool ahci_decode_identify(const uint8_t data[512],struct ahci_identify *out) {
     if(!data || !out)return false;
     uint16_t w0=word(data,0),cap=word(data,49),cmd=word(data,83),ss=word(data,106);
     if((w0&0x8000U) || (cap&0x0300U)!=0x0300U)return false;
+    unsigned sector_size=512;
     if((ss&0xc000U)==0x4000U && (ss&(1U<<12))) {
         uint32_t words=(uint32_t)word(data,117)|((uint32_t)word(data,118)<<16);
-        if(words!=256U)return false;
+        if(words!=256U && words!=2048U)return false;
+        sector_size=words*2U;
     }
     bool valid=(cmd&0xc000U)==0x4000U;
     bool ext=valid && (cmd&(1U<<10));
@@ -130,7 +132,7 @@ bool ahci_decode_identify(const uint8_t data[512],struct ahci_identify *out) {
         sectors=(uint32_t)word(data,60)|((uint32_t)word(data,61)<<16);
         if(!sectors || sectors>0x10000000U)return false;
     }
-    struct ahci_identify info={.sectors=sectors,.lba48=ext,
+    struct ahci_identify info={.sectors=sectors,.sector_size=sector_size,.lba48=ext,
         .flush=valid && (cmd&(1U<<12)),.flush_ext=valid && ext && (cmd&(1U<<13))};
     unsigned n=0;
     for(unsigned i=27;i<=46;i++) {
@@ -173,7 +175,7 @@ static bool alloc_dma(struct ahci_port *p) {
     uint64_t *phys[2]={&p->control_phys,&p->data_phys};
     uint8_t **virt[2]={&p->control,&p->data};
     for(unsigned i=0;i<2;i++) {
-        uint64_t a=page_alloc();
+        uint64_t a=p->controller->wide?page_alloc():page_alloc_below(UINT64_C(1)<<32);
         if(!a || (a&(AHCI_PAGE-1)) || (!p->controller->wide && a>UINT32_MAX)) {
             if(a)(void)page_free(a);
             return false;
@@ -268,18 +270,18 @@ static bool transfer(struct ahci_port *p,uint64_t lba,void *buffer,bool write) {
     if(p->online && lba<p->info.sectors && (!write || p->writable)) {
         uint8_t command=p->info.lba48?(write?ATA_WRITE_DMA_EXT:ATA_READ_DMA_EXT):
                                           (write?ATA_WRITE_DMA:ATA_READ_DMA);
-        if(write)copy_bytes(p->data,buffer,BLOCK_SECTOR_SIZE);
-        ok=issue(p,command,lba,1,BLOCK_SECTOR_SIZE,write,p->info.lba48);
-        if(ok && !write)copy_bytes(buffer,p->data,BLOCK_SECTOR_SIZE);
+        if(write)copy_bytes(p->data,buffer,p->info.sector_size);
+        ok=issue(p,command,lba,1,p->info.sector_size,write,p->info.lba48);
+        if(ok && !write)copy_bytes(buffer,p->data,p->info.sector_size);
         if(!ok)offline(p);
     }
     __atomic_store_n(&p->lock,0,__ATOMIC_RELEASE);
     return ok;
 }
-static bool disk_read(void *ctx,uint64_t lba,uint8_t out[BLOCK_SECTOR_SIZE]) {
+static bool disk_read(void *ctx,uint64_t lba,void *out) {
     return transfer(ctx,lba,out,false);
 }
-static bool disk_write(void *ctx,uint64_t lba,const uint8_t in[BLOCK_SECTOR_SIZE]) {
+static bool disk_write(void *ctx,uint64_t lba,const void *in) {
     return transfer(ctx,lba,(void *)in,true);
 }
 static bool disk_flush(void *ctx) {
@@ -407,8 +409,8 @@ static int register_port(const struct pci_device *d,unsigned index,bool writable
         release_failed_port(p);goto cleanup;
     }
     p->writable=writable;p->online=true;
-    struct block_device disk={p->info.sectors,disk_read,writable?disk_write:NULL,p};
-    id=block_register(&disk);
+    struct block_native_device disk={p->info.sectors,p->info.sector_size,disk_read,writable?disk_write:NULL,p};
+    id=block_register_native(&disk);
     if(id<0){p->online=false;release_failed_port(p);goto cleanup;}
     p->registered=true;
     if(p->info.flush || p->info.flush_ext) {

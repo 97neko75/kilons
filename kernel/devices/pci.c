@@ -14,14 +14,14 @@ static uint32_t address(struct pci_address a,uint16_t off) {
 #ifndef KILONS_PCI_TEST
 static uint32_t read_config(uint32_t a) {
     uint32_t value;
-    __asm__ volatile("outl %0,%1"::"a"(a),"Nd"((uint16_t)0xcf8):"memory");
-    __asm__ volatile("inl %1,%0":"=a"(value):"Nd"((uint16_t)0xcfc));
+    __asm__ volatile("outl %0,%1"::"a"(a),"d"((uint16_t)0xcf8):"memory");
+    __asm__ volatile("inl %1,%0":"=a"(value):"d"((uint16_t)0xcfc));
     return value;
 }
 static void write_config16(uint32_t a,uint16_t off,uint16_t value) {
     uint16_t port=(uint16_t)(0xcfc+(off&2U));
-    __asm__ volatile("outl %0,%1"::"a"(a),"Nd"((uint16_t)0xcf8):"memory");
-    __asm__ volatile("outw %0,%1"::"a"(value),"Nd"(port):"memory");
+    __asm__ volatile("outl %0,%1"::"a"(a),"d"((uint16_t)0xcf8):"memory");
+    __asm__ volatile("outw %0,%1"::"a"(value),"d"(port):"memory");
 }
 #endif
 uint32_t pci_read32(struct pci_address a,uint16_t off) {
@@ -49,12 +49,34 @@ void pci_write16(struct pci_address a,uint16_t off,uint16_t value) {
 #endif
     kilons_spin_unlock_irqrestore(&config_lock,f);
 }
+/* The config address/data ports are shared by all CPUs. Keep the lock for
+ * the entire read/modify/write/readback sequence, including command W1C safety. */
+static uint16_t command_read_locked(struct pci_address a) {
+#ifdef KILONS_PCI_TEST
+    return (uint16_t)pci_test_read32(address(a,4));
+#else
+    return (uint16_t)read_config(address(a,4));
+#endif
+}
+bool pci_update_command(struct pci_address a,uint16_t clear,uint16_t set) {
+    if(!valid(a,4) || ((clear|set)&~0x07ffU) || (clear&set))return false;
+    uint64_t flags=kilons_spin_lock_irqsave(&config_lock);
+    uint16_t old=command_read_locked(a),value=(uint16_t)((old&~clear)|set);
+    bool ok=old!=UINT16_MAX;
+    if(ok) {
+#ifdef KILONS_PCI_TEST
+        pci_test_write16(address(a,4),value);
+#else
+        write_config16(address(a,4),4,value);
+#endif
+        uint16_t actual=command_read_locked(a);
+        ok=actual!=UINT16_MAX && (actual&set)==set && !(actual&clear);
+    }
+    kilons_spin_unlock_irqrestore(&config_lock,flags);
+    return ok;
+}
 bool pci_enable(const struct pci_device *d,uint16_t bits) {
-    if(!d || (bits&~7U))return false;
-    uint16_t cmd=pci_read16(d->address,4);
-    if(cmd==UINT16_MAX)return false;
-    pci_write16(d->address,4,cmd|bits);
-    return (pci_read16(d->address,4)&bits)==bits;
+    return d && !(bits&~7U) && pci_update_command(d->address,0,bits);
 }
 static bool has_pcie(struct pci_address a) {
     if(!(pci_read16(a,6)&0x10U))return false;

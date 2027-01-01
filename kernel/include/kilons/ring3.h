@@ -29,6 +29,8 @@ int ring3_wait_status(uint32_t caller,int child,int *status);
 int ring3_terminal_signal(uint32_t pgid,int sig);
 bool ring3_signal_ignored_or_blocked(uint32_t pid,int sig);
 void ring3_account_tick(bool system);
+/* Called on each local timer interrupt while user code is running. */
+bool ring3_timer_slice(void);
 /* Called by IRQ0 only for a frame that interrupted CPL3. */
 bool ring3_preempt(const uint64_t *regs,uint64_t rip,uint64_t cs,
                    uint64_t flags,uint64_t rsp,uint64_t ss);

@@ -10,6 +10,10 @@ _start:
     cli
     cld
     xorq %rbp, %rbp
+    /* The bootloader stack has no kernel-defined size. Compiler-generated
+     * frames (notably filesystem and VM audits) may exceed it. Use a
+     * supervisor-owned stack before entering any C code. */
+    leaq boot_stack_top(%rip), %rsp
     andq $-16, %rsp
     call kernel_main
 1:
@@ -17,4 +21,9 @@ _start:
     hlt
     jmp 1b
 .size _start, .-_start
+ .section .bss.boot_stack,"aw",@nobits
+.balign 16
+boot_stack_bottom:
+    .skip 2097152
+boot_stack_top:
 .section .note.GNU-stack,"",@progbits

@@ -37,6 +37,10 @@ int process_wait_event(uint32_t,int,uint32_t,int *,bool,uint32_t *);
 void process_set_name(uint32_t,const char *);
 int process_snapshot(unsigned,struct kilons_proc_info *);
 void process_note_uid(uint32_t,uint32_t,uint32_t);
+/* Return Linux-style encoded getpriority (20 - nice) or a negative errno.
+ * which is PRIO_PROCESS, PRIO_PGRP or PRIO_USER. */
+int process_priority(uint32_t caller,int which,uint32_t who,bool set,int nice,
+                     uint32_t real_uid,uint32_t effective_uid);
 int process_wait_events(uint32_t,int,uint32_t,int *,bool,uint32_t *,unsigned);
 bool process_is_stopped(uint32_t);
 void process_stop(uint32_t,int);

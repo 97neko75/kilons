@@ -43,7 +43,7 @@ struct peer {
     unsigned uid,gid,pid;
     uint32_t id;
     unsigned char *in,*out;
-    size_t used,queued,sent;
+    size_t used,queued,sent,in_capacity,out_capacity;
     char unique[32],rules[RULES][256];
 };
 struct name {char text[256];int owner[PEERS];unsigned flags[PEERS],count;};
@@ -67,12 +67,27 @@ static uint32_t read32(const unsigned char *p,int little) {
 static void put32(unsigned char *p,uint32_t n,int little) {
     for(unsigned i=0;i<4;i++)p[little?i:3-i]=(unsigned char)(n>>(8*i));
 }
+/* Grow only as traffic arrives. Limits are per connection, including data
+ * waiting for a slow reader. Preserve the old buffer on allocation failure. */
+static int reserve(unsigned char **buffer,size_t *capacity,size_t needed,size_t limit) {
+    if(needed>limit)return 0;
+    if(needed<=*capacity)return 1;
+    size_t n=*capacity?*capacity:1024;
+    while(n<needed)n=n>limit/2?limit:n*2;
+    unsigned char *next=realloc(*buffer,n);
+    if(!next)return 0;
+    *buffer=next;*capacity=n;return 1;
+}
 static int enqueue(struct peer *p,const void *buf,size_t n) {
     if(p->closing || n>QUEUE_MAX-p->queued){p->closing=1;return 0;}
-    if(p->sent && p->queued+n>QUEUE_MAX-p->sent) {
+    if(p->sent && (p->sent>p->out_capacity || p->queued+n>p->out_capacity-p->sent)) {
         memmove(p->out,p->out+p->sent,p->queued);p->sent=0;
     }
-    memcpy(p->out+p->sent+p->queued,buf,n);p->queued+=n;return 1;
+    if(!reserve(&p->out,&p->out_capacity,p->sent+p->queued+n,QUEUE_MAX)) {
+        p->closing=1;return 0;
+    }
+    if(n)memcpy(p->out+p->sent+p->queued,buf,n);
+    p->queued+=n;return 1;
 }
 static void line(struct peer *p,const char *s){enqueue(p,s,strlen(s));}
 static int valid_name(const char *s,int unique) {
@@ -778,10 +793,10 @@ int main(int argc,char **argv) {
                 if(i==PEERS || credential_error ||
                    len!=sizeof cred || cred.uid!=getuid() || !next_id)close(fd);
                 else {
-                    unsigned char *in=malloc(MESSAGE_MAX),*out=malloc(QUEUE_MAX);
-                    if(!in || !out) {free(in);free(out);close(fd);continue;}
                     memset(&peers[i],0,sizeof peers[i]);peers[i].fd=fd;
-                    peers[i].in=in;peers[i].out=out;
+                    if(!reserve(&peers[i].in,&peers[i].in_capacity,1024,MESSAGE_MAX)) {
+                        close(fd);peers[i].fd=-1;continue;
+                    }
                     peers[i].uid=cred.uid;peers[i].pid=(unsigned)cred.pid;peers[i].id=next_id++;
                     snprintf(peers[i].unique,sizeof peers[i].unique,":1.%u",peers[i].id);
                 }
@@ -792,9 +807,10 @@ int main(int argc,char **argv) {
             if(p->fd<0 || p->fd!=fds[i+1].fd)continue;
             if(ev&(POLLERR|POLLNVAL))p->closing=1;
             if(ev&POLLIN) {
-                if(p->used==MESSAGE_MAX)p->closing=1;
-                else {
-                    ssize_t n=read(p->fd,p->in+p->used,MESSAGE_MAX-p->used);
+                if(p->used==p->in_capacity &&
+                   !reserve(&p->in,&p->in_capacity,p->used+1,MESSAGE_MAX))p->closing=1;
+                if(!p->closing) {
+                    ssize_t n=read(p->fd,p->in+p->used,p->in_capacity-p->used);
                     if(n>0){p->used+=(size_t)n;process_input(i);}
                     else if(n==0 || (errno!=EAGAIN && errno!=EINTR))p->closing=1;
                 }

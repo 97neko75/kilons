@@ -3,14 +3,32 @@
 #include <stdbool.h>
 #include <stdint.h>
 #define BLOCK_SECTOR_SIZE 512U
+#define BLOCK_MAX_NATIVE_SIZE 4096U
 /* Block IDs are opaque. Tests explicitly register a temporary RAM disk. */
 typedef bool (*block_read_fn)(void *ctx,uint64_t lba,uint8_t out[BLOCK_SECTOR_SIZE]);
 typedef bool (*block_write_fn)(void *ctx,uint64_t lba,const uint8_t in[BLOCK_SECTOR_SIZE]);
 struct block_device {uint64_t sectors;block_read_fn read;block_write_fn write;void *ctx;};
+/* Native devices use one callback per native logical sector. The block API
+ * continues to expose 512-byte units. Partial native writes are serialized
+ * read/modify/write operations. The caller owns ctx until shutdown. */
+typedef bool (*block_native_read_fn)(void *,uint64_t,void *);
+typedef bool (*block_native_write_fn)(void *,uint64_t,const void *);
+struct block_native_device {
+    uint64_t sectors;
+    unsigned sector_size;
+    block_native_read_fn read;
+    block_native_write_fn write;
+    void *ctx;
+};
+int block_register_native(const struct block_native_device *dev);
+unsigned block_native_sector_size(int id);
 void block_init(void);
 int block_register_test_ramdisk(void);
 bool block_is_test_ramdisk(int id);
 int block_register(const struct block_device *dev);
+/* Permanently retire a removable device and its partitions. IDs are never
+ * reused, so existing descriptors cannot access a newly inserted disk. */
+bool block_set_offline(int id);
 bool block_read(int id,uint64_t lba,uint8_t out[BLOCK_SECTOR_SIZE]);
 bool block_write(int id,uint64_t lba,const uint8_t in[BLOCK_SECTOR_SIZE]);
 unsigned block_count(void);

@@ -9,6 +9,8 @@
 #include <kilons/ring3.h>
 #include <kilons/irq_guard.h>
 #include <kilons/vm.h>
+#include <kilons/smp.h>
+#include <kilons/amd64_smp.h>
 
 /*2026\11\9彩蛋！这是开发者的话！
  * 这个操作系统。。。。。。
@@ -37,12 +39,15 @@ static void print_hex(uint64_t v) {
 static void panic_halt(void) { console_boot_abort(); for (;;) __asm__ volatile("cli; hlt"); }
 int interrupt_dispatch(const struct frame *f) {
     uint64_t n = f->vector;
+    if(n==0xf1){smp_tlb_interrupt();return 0;}
+    smp_kernel_lock();
+    if((f->cs&3U)==3U)ring3_enter_kernel();
     if (n < 32) {
         if ((f->cs & 3U)==3U) {
             uint64_t address=0;
             if(n==14) {
                 __asm__ volatile("mov %%cr2,%0":"=r"(address));
-                if(vm_handle_cow_fault(address,f->error))return 0;
+                if(vm_handle_page_fault(address,f->error)){smp_kernel_unlock();return 0;}
             }
             (void)ring3_preempt(f->regs,f->rip,f->cs,f->flags,f->rsp,f->ss);
             ring3_on_fault(n,f->error,f->rip,address);
@@ -55,7 +60,11 @@ int interrupt_dispatch(const struct frame *f) {
         console_write("\n"); panic_halt();
     }
     int switch_user=0;
-    if (n == 32) {
+    if(n==0xf0) {
+        smp_timer_interrupt();
+        if((f->cs&3U)==3U && smp_timer_slice() && ring3_timer_slice())
+            switch_user=ring3_preempt(f->regs,f->rip,f->cs,f->flags,f->rsp,f->ss);
+    } else if (n == 32) {
         uint64_t old_ticks=ticks;
         interrupt_poll_timer();
         /* A poll may already have accounted for this same PIT period. */
@@ -64,13 +73,14 @@ int interrupt_dispatch(const struct frame *f) {
         if (ticks/5!=old_ticks/5) keyboard_service(); /* Recover buffered input after a missed IRQ1. */
         input_set_ticks(ticks);
         ring3_account_tick((f->cs&3U)!=3U);
-        /* Time slice: 5 PIT ticks = ~50ms. Never preempt a CPL0 handler. */
-        if ((f->cs&3U)==3U && ticks/5!=old_ticks/5)
+        /* Never preempt a CPL0 handler. */
+        if ((f->cs&3U)==3U && ring3_timer_slice())
             switch_user=ring3_preempt(f->regs,f->rip,f->cs,f->flags,f->rsp,f->ss);
     } else if (n == 33 || n == 44) keyboard_service();
     /* IRQ 32..47: slave must be acknowledged before master. */
     if (n >= 40 && n < 48) outb(0xa0, 0x20);
     if (n >= 32 && n < 48) outb(0x20, 0x20);
+    if(!switch_user)smp_kernel_unlock();
     return switch_user;
 }
 uint64_t interrupt_ticks(void) {
@@ -115,17 +125,6 @@ static void set_gate(unsigned n, uint64_t p) {
  * delivery before unmasking the PIC. Clear EN and EXTD together so an
  * inherited x2APIC state also transitions directly to the disabled state. */
 static void select_pic_delivery(void) {
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                     : "a"(1), "c"(0));
-    if (edx & (1U << 9)) {
-        uint32_t low, high;
-        __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x1b));
-        if (low & (1U << 11)) {
-            low &= ~((1U << 11) | (1U << 10));
-            __asm__ volatile("wrmsr" :: "c"(0x1b), "a"(low), "d"(high) : "memory");
-        }
-    }
     /* Some PC-compatible chipsets route the 8259 output through IMCR.
      * Explicitly select direct PIC delivery after a bootloader handoff. */
     outb(0x22, 0x70);
@@ -135,6 +134,9 @@ static void select_pic_delivery(void) {
 void interrupt_init(void) {
     __asm__ volatile("cli");
     for (unsigned i = 0; i < 48; ++i) set_gate(i, (uint64_t)interrupt_stub_table[i]);
+    extern void interrupt_lapic_timer(void),interrupt_lapic_tlb(void);
+    set_gate(0xf0,(uint64_t)interrupt_lapic_timer);
+    set_gate(0xf1,(uint64_t)interrupt_lapic_tlb);
     set_gate(0x80,(uint64_t)ring3_syscall_stub);
     idt[0x80].flags=0xee; /* DPL3 interrupt gate */
     struct idtr d = {(uint16_t)(sizeof(idt)-1), (uint64_t)idt};
@@ -163,4 +165,9 @@ void interrupt_init(void) {
     pit_previous|=(uint16_t)inb(0x40)<<8;
     pit_timer_ready=pit_previous<=PIT_DIVISOR;
     __asm__ volatile("sti");
+}
+
+void interrupt_load_cpu(void) {
+    struct idtr d={(uint16_t)(sizeof(idt)-1),(uint64_t)(uintptr_t)idt};
+    __asm__ volatile("lidt %0"::"m"(d):"memory");
 }

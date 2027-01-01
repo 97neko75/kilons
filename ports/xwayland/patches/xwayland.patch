@@ -1,0 +1,595 @@
+--- a/hw/xwayland/xwayland-dmabuf.h
++++ b/hw/xwayland/xwayland-dmabuf.h
+@@ -30,7 +30,11 @@
+ 
+ #include <X11/X.h>
+ #include <dix.h>
++#ifdef XWL_HAS_GLAMOR
+ #include <xf86drm.h>
++#else
++typedef struct _drmDevice *drmDevice;
++#endif
+ 
+ #include <stdio.h>
+ #include <unistd.h>
+--- a/hw/xwayland/xwayland-drm-lease.c
++++ b/hw/xwayland/xwayland-drm-lease.c
+@@ -26,459 +26,21 @@
+ 
+ #include <xwayland-config.h>
+ 
+-#ifdef WITH_LIBDRM
+-#include <xf86drm.h>
+-#include <xf86drmMode.h>
+-#endif
+-
+ #include "randrstr_priv.h"
+ #include "xwayland-drm-lease.h"
+ #include "xwayland-screen.h"
+ #include "xwayland-output.h"
+ 
+-static void
+-xwl_randr_lease_cleanup_outputs(RRLeasePtr rrLease)
+-{
+-    struct xwl_output *output;
+-    int i;
+ 
+-    for (i = 0; i < rrLease->numOutputs; ++i) {
+-        output = rrLease->outputs[i]->devPrivate;
+-        if (output) {
+-            output->lease = NULL;
+-        }
+-    }
+-}
+-
+-static void
+-xwl_randr_lease_free_outputs(RRLeasePtr rrLease)
+-{
+-    struct xwl_output *xwl_output;
+-    int i;
+-
+-    for (i = 0; i < rrLease->numOutputs; ++i) {
+-        xwl_output = rrLease->outputs[i]->devPrivate;
+-        if (xwl_output && xwl_output->withdrawn_connector) {
+-            rrLease->outputs[i]->devPrivate = NULL;
+-            xwl_output_remove(xwl_output);
+-        }
+-    }
+-}
+-
+-static void
+-drm_lease_handle_lease_fd(void *data,
+-                          struct wp_drm_lease_v1 *wp_drm_lease_v1,
+-                          int32_t lease_fd)
+-{
+-    struct xwl_drm_lease *lease = (struct xwl_drm_lease *)data;
+-
+-    lease->fd = lease_fd;
+-    AttendClient(lease->client);
+-}
+-
+-static void
+-drm_lease_handle_finished(void *data,
+-                          struct wp_drm_lease_v1 *wp_drm_lease_v1)
+-{
+-    struct xwl_drm_lease *lease = (struct xwl_drm_lease *)data;
+-
+-    if (lease->fd >= 0) {
+-        RRTerminateLease(lease->rrLease);
+-    } else {
+-        AttendClient(lease->client);
+-        xwl_randr_lease_cleanup_outputs(lease->rrLease);
+-    }
+-
+-    /* Free the xwl_outputs that have been withdrawn while lease-able */
+-    xwl_randr_lease_free_outputs(lease->rrLease);
+-}
+-
+-static struct wp_drm_lease_v1_listener drm_lease_listener = {
+-    .lease_fd = drm_lease_handle_lease_fd,
+-    .finished = drm_lease_handle_finished,
+-};
+-
+-void
+-xwl_randr_get_lease(ClientPtr client, ScreenPtr screen, RRLeasePtr *rrLease, int *fd)
+-{
+-    struct xwl_screen *xwl_screen;
+-    struct xwl_drm_lease *lease;
+-    xwl_screen = xwl_screen_get(screen);
+-
+-    xorg_list_for_each_entry(lease, &xwl_screen->drm_leases, link) {
+-        if (lease->client == client) {
+-            *rrLease = lease->rrLease;
+-            *fd = lease->fd;
+-            if (lease->fd < 0)
+-                xorg_list_del(&lease->link);
+-            return;
+-        }
+-    }
+-    *rrLease = NULL;
+-    *fd = -1;
+-}
+-
+-int
+-xwl_randr_request_lease(ClientPtr client, ScreenPtr screen, RRLeasePtr rrLease)
+-{
+-    struct xwl_screen *xwl_screen;
+-    struct wp_drm_lease_request_v1 *req;
+-    struct xwl_drm_lease *lease_private;
+-    struct xwl_drm_lease_device *lease_device = NULL;
+-    struct xwl_drm_lease_device *device_data;
+-    struct xwl_output *output;
+-    int i;
+-
+-    xwl_screen = xwl_screen_get(screen);
+-
+-    if (xorg_list_is_empty(&xwl_screen->drm_lease_devices)) {
+-        ErrorF("Attempted to create DRM lease without wp_drm_lease_device_v1\n");
+-        return BadMatch;
+-    }
+-
+-    for (i = 0; i < rrLease->numOutputs; ++i) {
+-        output = rrLease->outputs[i]->devPrivate;
+-        if (!output || !output->lease_connector || output->lease) {
+-            return BadValue;
+-        }
+-    }
+-
+-    xorg_list_for_each_entry(device_data, &xwl_screen->drm_lease_devices, link) {
+-        Bool connectors_of_device = FALSE;
+-        for (i = 0; i < rrLease->numOutputs; ++i) {
+-            output = rrLease->outputs[i]->devPrivate;
+-            if (output->lease_device == device_data) {
+-                connectors_of_device = TRUE;
+-                break;
+-            }
+-        }
+-        if (connectors_of_device) {
+-            if (lease_device != NULL) {
+-                ErrorF("Attempted to create DRM lease from multiple devices\n");
+-                return BadValue;
+-            }
+-            lease_device = device_data;
+-        }
+-    }
+-
+-    req = wp_drm_lease_device_v1_create_lease_request(
+-            lease_device->drm_lease_device);
+-    lease_private = calloc(1, sizeof(struct xwl_drm_lease));
+-    for (i = 0; i < rrLease->numOutputs; ++i) {
+-        output = rrLease->outputs[i]->devPrivate;
+-        output->lease = lease_private;
+-        wp_drm_lease_request_v1_request_connector(req, output->lease_connector);
+-    }
+-    lease_private->fd = -1;
+-    lease_private->lease = wp_drm_lease_request_v1_submit(req);
+-    lease_private->rrLease = rrLease;
+-    lease_private->client = client;
+-    rrLease->devPrivate = lease_private;
+-
+-    wp_drm_lease_v1_add_listener(lease_private->lease,
+-                                  &drm_lease_listener, lease_private);
+-    xorg_list_add(&lease_private->link, &xwl_screen->drm_leases);
+-
+-    ResetCurrentRequest(client);
+-    client->sequence--;
+-    IgnoreClient(client);
+-
+-    return Success;
+-}
+-
+-void
+-xwl_randr_terminate_lease(ScreenPtr screen, RRLeasePtr lease)
+-{
+-    struct xwl_drm_lease *lease_private = lease->devPrivate;
+-
+-    if (lease_private) {
+-        xwl_randr_lease_cleanup_outputs(lease);
+-        xorg_list_del(&lease_private->link);
+-        if (lease_private->fd >= 0)
+-            close(lease_private->fd);
+-        wp_drm_lease_v1_destroy(lease_private->lease);
+-        free(lease_private);
+-        lease->devPrivate = NULL;
+-    }
+-
+-    RRLeaseTerminated(lease);
+-}
+-
+-static void
+-lease_connector_handle_name(void *data,
+-                            struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1,
+-                            const char *name)
+-{
+-    struct xwl_output *xwl_output = data;
+-    char rr_output_name[MAX_OUTPUT_NAME] = { 0 };
+-
+-    snprintf(rr_output_name, MAX_OUTPUT_NAME, "lease-%s", name);
+-    xwl_output_set_name(xwl_output, rr_output_name);
+-}
+-
+-static void
+-lease_connector_handle_description(void *data,
+-                                   struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1,
+-                                   const char *description)
+-{
+-    /* This space is deliberately left blank */
+-}
+-
+-static RRModePtr *
+-xwl_get_rrmodes_from_connector_id(int drm, int32_t connector_id, int *nmode, int *npref)
+-{
+-#ifdef WITH_LIBDRM
+-    drmModeConnectorPtr conn;
+-    drmModeModeInfoPtr kmode;
+-    RRModePtr *rrmodes;
+-    int pref, i;
+-
+-    *nmode = *npref = 0;
+-
+-    conn = drmModeGetConnectorCurrent(drm, connector_id);
+-    if (!conn) {
+-        ErrorF("drmModeGetConnector for connector %d failed\n", connector_id);
+-        return NULL;
+-    }
+-    rrmodes = xallocarray(conn->count_modes, sizeof(RRModePtr));
+-    if (!rrmodes) {
+-        ErrorF("Failed to allocate connector modes\n");
+-        drmModeFreeConnector(conn);
+-        return NULL;
+-    }
+-
+-    /* This spaghetti brought to you courtesey of xf86RandrR12.c
+-     * It adds preferred modes first, then non-preferred modes */
+-    for (pref = 1; pref >= 0; pref--) {
+-        for (i = 0; i < conn->count_modes; ++i) {
+-            kmode = &conn->modes[i];
+-            if ((pref != 0) == ((kmode->type & DRM_MODE_TYPE_PREFERRED) != 0)) {
+-                xRRModeInfo modeInfo;
+-                RRModePtr rrmode;
+-
+-                modeInfo.nameLength = strlen(kmode->name);
+-
+-                modeInfo.width = kmode->hdisplay;
+-                modeInfo.dotClock = kmode->clock * 1000;
+-                modeInfo.hSyncStart = kmode->hsync_start;
+-                modeInfo.hSyncEnd = kmode->hsync_end;
+-                modeInfo.hTotal = kmode->htotal;
+-                modeInfo.hSkew = kmode->hskew;
+-
+-                modeInfo.height = kmode->vdisplay;
+-                modeInfo.vSyncStart = kmode->vsync_start;
+-                modeInfo.vSyncEnd = kmode->vsync_end;
+-                modeInfo.vTotal = kmode->vtotal;
+-                modeInfo.modeFlags = kmode->flags;
+-
+-                rrmode = RRModeGet(&modeInfo, kmode->name);
+-                if (rrmode) {
+-                    rrmodes[*nmode] = rrmode;
+-                    *nmode = *nmode + 1;
+-                    *npref = *npref + pref;
+-                }
+-            }
+-        }
+-    }
+-    /* workaround: there could be no preferred mode that got added */
+-    if (*nmode > 0 && *npref == 0)
+-        *npref = 1;
+-
+-    drmModeFreeConnector(conn);
+-    return rrmodes;
+-#else
+-    *nmode = *npref = 0;
+-    return NULL;
+-#endif
+-}
+-
+-static void
+-lease_connector_handle_connector_id(void *data,
+-                                    struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1,
+-                                    uint32_t connector_id)
+-{
+-    struct xwl_output *output;
+-    Atom name;
+-    INT32 value;
+-    int err;
+-    int nmode, npref;
+-    RRModePtr *rrmodes;
+-
+-    value = connector_id;
+-    output = (struct xwl_output *)data;
+-    name = MakeAtom("CONNECTOR_ID", 12, TRUE);
+-
+-    if (name != BAD_RESOURCE) {
+-        err = RRConfigureOutputProperty(output->randr_output, name,
+-                                        FALSE, FALSE, TRUE,
+-                                        1, &value);
+-        if (err != 0) {
+-            ErrorF("RRConfigureOutputProperty error, %d\n", err);
+-            return;
+-        }
+-        err = RRChangeOutputProperty(output->randr_output, name,
+-                                     XA_INTEGER, 32, PropModeReplace, 1,
+-                                     &value, FALSE, FALSE);
+-        if (err != 0) {
+-            ErrorF("RRChangeOutputProperty error, %d\n", err);
+-            return;
+-        }
+-    }
+-    rrmodes = xwl_get_rrmodes_from_connector_id(output->lease_device->drm_read_only_fd,
+-                                                connector_id, &nmode, &npref);
+-
+-    if (rrmodes != NULL)
+-        RROutputSetModes(output->randr_output, rrmodes, nmode, npref);
+-
+-    free(rrmodes);
+-}
+-
+-static void
+-lease_connector_handle_done(void *data,
+-                            struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1)
+-{
+-    /* This space is deliberately left blank */
+-}
+-
+-static void
+-lease_connector_handle_withdrawn(void *data,
+-                                 struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1)
+-{
+-    struct xwl_output *xwl_output = data;
+-
+-    xwl_output->withdrawn_connector = TRUE;
+-
+-    /* Not removing the xwl_output if currently leased with Wayland */
+-    if (xwl_output->lease)
+-        return;
+-
+-    xwl_output_remove(xwl_output);
+-}
+-
+-static const struct wp_drm_lease_connector_v1_listener lease_connector_listener = {
+-    .name = lease_connector_handle_name,
+-    .description = lease_connector_handle_description,
+-    .connector_id = lease_connector_handle_connector_id,
+-    .withdrawn = lease_connector_handle_withdrawn,
+-    .done = lease_connector_handle_done,
+-};
+-
+-static void
+-drm_lease_device_handle_drm_fd(void *data,
+-                               struct wp_drm_lease_device_v1 *wp_drm_lease_device_v1,
+-                               int fd)
+-{
+-    ((struct xwl_drm_lease_device *)data)->drm_read_only_fd = fd;
+-}
+-
+-static void
+-drm_lease_device_handle_connector(void *data,
+-                                  struct wp_drm_lease_device_v1 *wp_drm_lease_device_v1,
+-                                  struct wp_drm_lease_connector_v1 *connector)
+-{
+-    struct xwl_drm_lease_device *lease_device = data;
+-    struct xwl_screen *xwl_screen = lease_device->xwl_screen;
+-    struct xwl_output *xwl_output;
+-    char name[MAX_OUTPUT_NAME] = { 0 };
+-
+-    xwl_output = calloc(1, sizeof *xwl_output);
+-    if (xwl_output == NULL) {
+-        ErrorF("%s ENOMEM\n", __func__);
+-        return;
+-    }
+-
+-    xwl_output->lease_device = lease_device;
+-    xwl_output->xwl_screen = xwl_screen;
+-    xwl_output->lease_connector = connector;
+-    xwl_output->randr_crtc = RRCrtcCreate(xwl_screen->screen, xwl_output);
+-    if (!xwl_output->randr_crtc) {
+-        ErrorF("Failed creating RandR CRTC\n");
+-        goto err;
+-    }
+-    RRCrtcSetRotations(xwl_output->randr_crtc, ALL_ROTATIONS);
+-    xwl_output->randr_output = RROutputCreate(xwl_screen->screen,
+-                                              name, MAX_OUTPUT_NAME, xwl_output);
+-    snprintf(name, MAX_OUTPUT_NAME, "XWAYLAND%d",
+-             xwl_screen_get_next_output_serial(xwl_screen));
+-    xwl_output_set_name(xwl_output, name);
+-
+-    if (!xwl_output->randr_output) {
+-        ErrorF("Failed creating RandR Output\n");
+-        goto err;
+-    }
+-
+-    RRCrtcGammaSetSize(xwl_output->randr_crtc, 256);
+-    RROutputSetCrtcs(xwl_output->randr_output, &xwl_output->randr_crtc, 1);
+-    RROutputSetConnection(xwl_output->randr_output, RR_Connected);
+-    RROutputSetNonDesktop(xwl_output->randr_output, TRUE);
+-    xwl_output->randr_output->devPrivate = xwl_output;
+-
+-    wp_drm_lease_connector_v1_add_listener(connector,
+-                                            &lease_connector_listener,
+-                                            xwl_output);
+-
+-    xorg_list_append(&xwl_output->link, &xwl_screen->output_list);
+-    return;
+-
+-err:
+-    if (xwl_output->randr_crtc)
+-        RRCrtcDestroy(xwl_output->randr_crtc);
+-    free(xwl_output);
+-}
+-
+-static void
+-drm_lease_device_handle_released(void *data,
+-                                 struct wp_drm_lease_device_v1 *wp_drm_lease_device_v1)
+-{
+-    struct xwl_drm_lease_device *lease_device = data;
+-    xwl_screen_destroy_drm_lease_device(lease_device->xwl_screen, wp_drm_lease_device_v1);
+-}
+-
+-static void
+-drm_lease_device_handle_done(void *data,
+-                             struct wp_drm_lease_device_v1 *wp_drm_lease_device_v1)
+-{
+-    /* This space is deliberately left blank */
+-}
+-
+-static const struct wp_drm_lease_device_v1_listener drm_lease_device_listener = {
+-    .drm_fd = drm_lease_device_handle_drm_fd,
+-    .connector = drm_lease_device_handle_connector,
+-    .released = drm_lease_device_handle_released,
+-    .done = drm_lease_device_handle_done,
+-};
+-
+-void
+-xwl_screen_add_drm_lease_device(struct xwl_screen *xwl_screen, uint32_t id)
+-{
+-    struct wp_drm_lease_device_v1 *lease_device = wl_registry_bind(
+-        xwl_screen->registry, id, &wp_drm_lease_device_v1_interface, 1);
+-    struct xwl_drm_lease_device *device_data = malloc(sizeof(struct xwl_drm_lease_device));
+-
+-    device_data->drm_lease_device = lease_device;
+-    device_data->xwl_screen = xwl_screen;
+-    device_data->drm_read_only_fd = -1;
+-    device_data->id = id;
+-    xorg_list_add(&device_data->link, &xwl_screen->drm_lease_devices);
+-    wp_drm_lease_device_v1_add_listener(lease_device,
+-                                         &drm_lease_device_listener,
+-                                         device_data);
+-}
+-
+-void
+-xwl_screen_destroy_drm_lease_device(struct xwl_screen *xwl_screen,
+-                                    struct wp_drm_lease_device_v1 *wp_drm_lease_device_v1)
+-{
+-    struct xwl_drm_lease_device *device_data;
+-
+-    xorg_list_for_each_entry(device_data, &xwl_screen->drm_lease_devices, link) {
+-        if (device_data->drm_lease_device == wp_drm_lease_device_v1) {
+-            wp_drm_lease_device_v1_destroy(wp_drm_lease_device_v1);
+-            xorg_list_del(&device_data->link);
+-            if (device_data->drm_read_only_fd >= 0)
+-                close(device_data->drm_read_only_fd);
+-            free(device_data);
+-            return;
+-        }
+-    }
+-}
++/* DRM leasing is not available on kilons. */
++int xwl_randr_request_lease(ClientPtr c, ScreenPtr s, RRLeasePtr l)
++{ (void)c; (void)s; (void)l; return BadMatch; }
++void xwl_randr_get_lease(ClientPtr c, ScreenPtr s, RRLeasePtr *l, int *fd)
++{ (void)c; (void)s; if (l) *l = NULL; if (fd) *fd = -1; }
++void xwl_randr_terminate_lease(ScreenPtr s, RRLeasePtr l)
++{ (void)s; (void)l; }
++void xwl_screen_add_drm_lease_device(struct xwl_screen *s, uint32_t id)
++{ (void)s; (void)id; }
++void xwl_screen_destroy_drm_lease_device(struct xwl_screen *s,
++                                       struct wp_drm_lease_device_v1 *d)
++{ (void)s; (void)d; }
+--- a/hw/xwayland/xwayland-glamor-gbm.h
++++ b/hw/xwayland/xwayland-glamor-gbm.h
+@@ -32,6 +32,7 @@
+ 
+ #include <sys/types.h>
+ 
++#ifdef XWL_HAS_GLAMOR
+ #include <xf86drm.h>
+ 
+ #include "xwayland-types.h"
+@@ -50,4 +51,5 @@
+                                        PixmapPtr pixmap,
+                                        struct xwl_window_buffer *xwl_window_buffer);
+ 
++#endif /* XWL_HAS_GLAMOR */
+ #endif /* XWAYLAND_GLAMOR_GBM_H */
+--- a/hw/xwayland/xwayland-glamor.h
++++ b/hw/xwayland/xwayland-glamor.h
+@@ -31,7 +31,9 @@
+ #include <sys/types.h>
+ 
+ #include <wayland-client.h>
++#ifdef XWL_HAS_GLAMOR
+ #include <xf86drm.h>
++#endif
+ 
+ #include "xwayland-types.h"
+ #include "xwayland-glamor-gbm.h"
+--- a/hw/xwayland/xwayland-input.c
++++ b/hw/xwayland/xwayland-input.c
+@@ -26,7 +26,7 @@
+ 
+ #include <xwayland-config.h>
+ 
+-#include <linux/input.h>
++#include "kilons-input-codes.h"
+ #include <sys/mman.h>
+ 
+ #include <inputstr.h>
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -38,7 +38,6 @@
+ #include <propertyst.h>
+ #include <validate.h>
+ #include <wayland-util.h>
+-#include <xf86drm.h>
+ 
+ #include "xwayland-types.h"
+ #include "xwayland-dmabuf.h"
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -135,7 +135,7 @@
+ conf_data.set('HAVE_ARC4RANDOM_BUF', cc.has_function('arc4random_buf', dependencies: libbsd_dep) ? '1' : false)
+ conf_data.set('HAVE_BACKTRACE', cc.has_function('backtrace') ? '1' : false)
+ conf_data.set('HAVE_CBRT', cc.has_function('cbrt') ? '1' : false)
+-conf_data.set('HAVE_EPOLL_CREATE1', cc.has_function('epoll_create1') ? '1' : false)
++conf_data.set('HAVE_EPOLL_CREATE1', 'false' == 'true' ? '1' : false)
+ conf_data.set('HAVE_GETUID', cc.has_function('getuid') ? '1' : false)
+ conf_data.set('HAVE_GETEUID', cc.has_function('geteuid') ? '1' : false)
+ conf_data.set('HAVE_ISASTREAM', cc.has_function('isastream') ? '1' : false)
+--- a/os/access.c
++++ b/os/access.c
+@@ -96,6 +96,7 @@
+ #include "misc.h"
+ #include <errno.h>
+ #include <sys/types.h>
++#include <sys/utsname.h>
+ #ifndef WIN32
+ #include <sys/socket.h>
+ #include <sys/ioctl.h>
+--- /dev/null
++++ b/hw/xwayland/kilons-input-codes.h
+@@ -0,0 +1,22 @@
++/* Input codes used by the Xwayland Wayland input translation. */
++#define BTN_0 0x100
++#define BTN_9 0x109
++#define BTN_LEFT 0x110
++#define BTN_RIGHT 0x111
++#define BTN_MIDDLE 0x112
++#define BTN_SIDE 0x113
++#define BTN_EXTRA 0x114
++#define BTN_FORWARD 0x115
++#define BTN_BACK 0x116
++#define BTN_A 0x130
++#define BTN_Z 0x13d
++#define BTN_BASE 0x126
++#define BTN_BASE6 0x12b
++#define BTN_STYLUS 0x14b
++#define BTN_STYLUS2 0x14c
++#define BTN_STYLUS3 0x149
++#define BTN_TOUCH 0x14a
++#define KEY_LEFTCTRL 29
++#define KEY_LEFTSHIFT 42
++#define KEY_RIGHTSHIFT 54
++#define KEY_RIGHTCTRL 97
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -25,6 +25,9 @@
+  */
+ 
+ #include <xwayland-config.h>
++/* kilons supports ftruncate on anonymous temporary files. */
++#undef HAVE_MEMFD_CREATE
++#undef HAVE_POSIX_FALLOCATE
+ 
+ #include "os.h"
+ 

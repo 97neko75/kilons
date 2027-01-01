@@ -370,6 +370,12 @@ static void parse_operand(TCCState *s1, Operand *op)
                 op->type |= OP_CL;
             else if (op->type == OP_REG16 && op->reg == TREG_XDX)
                 op->type |= OP_DX;
+        } else if (tok >= TOK_ASM_xmm0 && tok <= TOK_ASM_xmm7) {
+            op->type = OP_SSE;
+            op->reg = tok - TOK_ASM_xmm0;
+        } else if (tok >= TOK_ASM_mm0 && tok <= TOK_ASM_mm7) {
+            op->type = OP_MMX;
+            op->reg = tok - TOK_ASM_mm0;
         } else if (tok >= TOK_ASM_dr0 && tok <= TOK_ASM_dr7) {
             op->type = OP_DB;
             op->reg = tok - TOK_ASM_dr0;
@@ -1161,6 +1167,11 @@ static inline int constraint_priority(const char *str)
         case 'D':
             pr = 1;
             break;
+#ifdef TCC_TARGET_X86_64
+        case 'x':
+        case 't':
+        case 'u':
+#endif
         case 'q':
             pr = 2;
             break;
@@ -1176,6 +1187,7 @@ static inline int constraint_priority(const char *str)
         case 'i':
         case 'm':
         case 'g':
+        case 'X':
             pr = 4;
             break;
         default:
@@ -1285,6 +1297,13 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
     }
 
     for(i = 0;i < NB_ASM_REGS; i++) {
+        /* An x87 st clobber permits an input in st(0): the instruction
+         * consumes it, as in fistp. Other clobbers reserve their registers. */
+#ifdef TCC_TARGET_X86_64
+        if (i==TREG_ST0 && clobber_regs[i]==2)
+            regs_allocated[i] = 0;
+        else
+#endif
         if (clobber_regs[i])
             regs_allocated[i] = REG_IN_MASK | REG_OUT_MASK;
         else
@@ -1340,6 +1359,17 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
             regs_allocated[TREG_XAX] |= reg_mask;
             regs_allocated[TREG_XDX] |= reg_mask;
             break;
+#ifdef TCC_TARGET_X86_64
+        case 'x':
+            for (reg=TREG_XMM0; reg<=TREG_XMM7; reg++)
+                if (!is_reg_allocated(reg)) goto reg_found;
+            goto try_next;
+        case 't':
+        case 'u':
+            reg = c == 't' ? TREG_ST0 : TREG_ST1;
+            if (is_reg_allocated(reg)) goto try_next;
+            goto reg_found;
+#endif
         case 'a':
             reg = TREG_XAX;
             goto alloc_reg;
@@ -1393,6 +1423,9 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
         case 'M':
             if (!((op->vt->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST))
                 goto try_next;
+            break;
+        case 'X':
+            /* Any operand is accepted without requiring a register. */
             break;
         case 'm':
         case 'g':
@@ -1523,6 +1556,15 @@ ST_FUNC void subst_asm_operand(CString *add_str,
 #endif
 		 );
         cstr_cat(add_str, buf, -1);
+#ifdef TCC_TARGET_X86_64
+    } else if (!(r & VT_LVAL) && (r & VT_VALMASK) >= TREG_XMM0 &&
+               (r & VT_VALMASK) <= TREG_XMM7) {
+        snprintf(buf, sizeof(buf), "%%xmm%d", (r & VT_VALMASK)-TREG_XMM0);
+        cstr_cat(add_str, buf, -1);
+    } else if (!(r & VT_LVAL) && ((r & VT_VALMASK)==TREG_ST0 ||
+                                  (r & VT_VALMASK)==TREG_ST1)) {
+        cstr_cat(add_str, (r & VT_VALMASK)==TREG_ST0 ? "%st" : "%st(1)", -1);
+#endif
     } else {
         /* register case */
         reg = r & VT_VALMASK;
@@ -1627,10 +1669,20 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
             }
         }
 
+        /* x87 stack inputs are loaded in reverse stack order. */
+#ifdef TCC_TARGET_X86_64
+        for(i=0; i<nb_operands; i++) {
+            op=&operands[i];
+            if(op->reg==TREG_ST1) load(TREG_ST0, op->vt);
+        }
+#endif
         /* generate load code */
         for(i = 0; i < nb_operands; i++) {
             op = &operands[i];
             if (op->reg >= 0) {
+#ifdef TCC_TARGET_X86_64
+                if(op->reg==TREG_ST1)continue;
+#endif
                 if ((op->vt->r & VT_VALMASK) == VT_LLOCAL &&
                     op->is_memory) {
                     /* memory reference case (for both input and
@@ -1680,6 +1732,23 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
                 }
             }
         }
+#ifdef TCC_TARGET_X86_64
+        {
+            int has_t=0, has_u=0, t_output=0;
+            for(i=0;i<nb_operands;i++) {
+                if(operands[i].reg==TREG_ST0) {
+                    has_t=1;
+                    if(i<nb_outputs)t_output=1;
+                }
+                if(operands[i].reg==TREG_ST1)has_u=1;
+            }
+            if(t_output) o(0xd8dd); /* fstp st(0) */
+            /* A u operand remains below the result. */
+            if(has_u) o(0xd8dd);
+            if(has_t && !t_output && clobber_regs[TREG_ST0]!=2)
+                o(0xd8dd);
+        }
+#endif
         /* generate reg restore code */
         for(i = sizeof(reg_saved)/sizeof(reg_saved[0]) - 1; i >= 0; i--) {
             reg = reg_saved[i];
@@ -1704,8 +1773,21 @@ ST_FUNC void asm_clobber(uint8_t *clobber_regs, const char *str)
         !strcmp(str, "cc") ||
 	!strcmp(str, "flags"))
         return;
+#ifdef TCC_TARGET_X86_64
+    if (!strcmp(str, "st") || !strcmp(str, "st(0)")) {
+        clobber_regs[TREG_ST0] = 2;
+        return;
+    }
     ts = tok_alloc(str, strlen(str));
     reg = ts->tok;
+    if (reg >= TOK_ASM_xmm0 && reg <= TOK_ASM_xmm7) {
+        clobber_regs[TREG_XMM0+reg-TOK_ASM_xmm0]=1;
+        return;
+    }
+#else
+    ts = tok_alloc(str, strlen(str));
+    reg = ts->tok;
+#endif
     if (reg >= TOK_ASM_eax && reg <= TOK_ASM_edi) {
         reg -= TOK_ASM_eax;
     } else if (reg >= TOK_ASM_ax && reg <= TOK_ASM_di) {

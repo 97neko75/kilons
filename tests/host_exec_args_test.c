@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>
-static unsigned char source[16384],dest[16384];
+static unsigned char source[262144],dest[262144];
 static struct vm_space old,new;
 bool vm_space_copyin(const struct vm_space *space,void *buf,uint64_t ptr,size_t n) {
     assert(space==&old);
@@ -40,6 +40,16 @@ int main(void) {
     for(unsigned i=0;i<12;i++)assert(!strcmp((char *)dest+word(sp+8+i*8),"argument"));
     assert(word(sp+13*8)==0 && strlen((char *)dest+word(sp+14*8))==500);
     assert(!word(sp+15*8) && !word(sp+16*8) && !word(sp+17*8));
+    struct exec_args script=args;
+    assert(exec_args_script(&script,"/bin/sh","-e","/tmp/script")==0);
+    assert(script.argc==14 && script.count==15);
+    assert(!strcmp(script.text,"/bin/sh"));
+    assert(!strcmp(script.text+strlen("/bin/sh")+1,"-e"));
+    assert(!strcmp(script.text+strlen("/bin/sh")+1+3,"/tmp/script"));
+    struct exec_args invalid={0};invalid.argc=invalid.count=1;invalid.used=1;invalid.text[0]='x';
+    struct exec_args saved=invalid;
+    assert(exec_args_script(&invalid,"/bin/sh",NULL,"script")==-14);
+    assert(!memcmp(&invalid,&saved,sizeof saved));
     pointer(8,5000);pointer(16,0);
     memset(source+5000,'a',EXEC_ARG_BYTES-9);
     assert(exec_args_read(&args,&old,8,0)==0);

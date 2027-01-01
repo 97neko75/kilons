@@ -89,7 +89,14 @@ int __libc_start_main(int (*main)(int,char **,char **), int argc, char **argv,
 static int libc_start_main_stage2(int (*main)(int,char **,char **), int argc, char **argv)
 {
 	char **envp = argv+argc+1;
-	__libc_start_init();
+	/* The native ELF loader supplies dependency-ordered initializers for
+	 * dynamic programs. Static programs retain the normal musl path. */
+	size_t *aux = libc.auxv;
+	void (**init)(void) = 0;
+	for (; aux && aux[0]; aux += 2)
+		if (aux[0] == 0x6b01) init = (void (**)(void))aux[1];
+	if (init) for (; *init; init++) (*init)();
+	else __libc_start_init();
 
 	/* Pass control to the application */
 	exit(main(argc, argv, envp));

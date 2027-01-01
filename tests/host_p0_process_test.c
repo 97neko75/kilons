@@ -24,6 +24,13 @@ int main(void) {
     assert(process_create_child(1,0));
     assert(process_start(1));
     process_set_reaper(1);
+    assert(process_priority(1,0,0,false,0,0,0)==20);
+    assert(process_priority(1,0,0,true,8,0,0)==0);
+    assert(process_priority(1,0,0,false,0,0,0)==12);
+    assert(process_priority(1,0,0,true,0,1000,1000)==-13);
+    assert(process_priority(1,3,0,false,0,0,0)==-22);
+    assert(process_priority(1,0,99999,false,0,0,0)==-3);
+    assert(process_priority(1,0,0,true,0,0,0)==0);
     assert(!process_create_child(1,0));
     for(uint32_t i=2;i<=16;i++)assert(process_create_child(i,1));
     assert(process_live_count()==16 && process_ready_count()==15);

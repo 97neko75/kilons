@@ -5,6 +5,7 @@
 #include "xwayland_wm.h"
 #include "wayland_server.h"
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,14 +15,15 @@
 #define XWM_WINDOWS 128
 #define XWM_BUFFER 65536
 #define XWM_REQUESTS 32
-enum { A_WM_S0, A_SURFACE, A_WM_NAME, A_NET_NAME, A_WM_PROTOCOLS,
+enum { A_WM_S0, A_SURFACE, A_SURFACE_SERIAL, A_WM_NAME, A_NET_NAME, A_WM_PROTOCOLS,
        A_WM_DELETE, A_UTF8, A_COUNT };
 static const char *const names[A_COUNT]={
-    "WM_S0","WL_SURFACE_ID","WM_NAME","_NET_WM_NAME","WM_PROTOCOLS",
+    "WM_S0","WL_SURFACE_ID","WL_SURFACE_SERIAL","WM_NAME","_NET_WM_NAME","WM_PROTOCOLS",
     "WM_DELETE_WINDOW","UTF8_STRING"
 };
 struct xwindow {
     uint32_t id,surface;
+    uint64_t serial;
     int associated,mapped;
     char title[64];
 };
@@ -61,7 +63,8 @@ static struct xwindow *window(struct kxwm *w,uint32_t id,int create) {
     return NULL;
 }
 static void drop(struct kxwm *w,struct xwindow *v) {
-    if(v->surface)kwl_xwayland_disassociate(w->wayland,v->surface);
+    if(v->serial)kwl_xwayland_disassociate_serial(w->wayland,v->serial);
+    else if(v->surface)kwl_xwayland_disassociate(w->wayland,v->surface);
     *v=(struct xwindow){0};
 }
 static void intern(struct kxwm *w,unsigned index) {
@@ -139,12 +142,16 @@ static void event(struct kxwm *w,const unsigned char *e) {
         uint32_t atom=u32(e+8);
         if(v && (atom==w->atoms[A_WM_NAME] || atom==w->atoms[A_NET_NAME]))
             title_request(w,v->id,atom);
-    } else if(type==33 && e[1]==32 && u32(e+8)==w->atoms[A_SURFACE]) {
+    } else if(type==33 && e[1]==32 &&
+              (u32(e+8)==w->atoms[A_SURFACE] || u32(e+8)==w->atoms[A_SURFACE_SERIAL])) {
+        int modern=u32(e+8)==w->atoms[A_SURFACE_SERIAL];
         uint32_t id=u32(e+4),surface=u32(e+12);
+        uint64_t serial=modern?((uint64_t)u32(e+16)<<32)|surface:0;
         struct xwindow *v=window(w,id,1);
-        if(!v || !surface){w->failed=1;return;}
-        if(v->surface && v->surface!=surface)kwl_xwayland_disassociate(w->wayland,v->surface);
-        v->surface=surface;v->associated=0;
+        if(!v || (!serial && !surface)){w->failed=1;return;}
+        if(v->serial)kwl_xwayland_disassociate_serial(w->wayland,v->serial);
+        else if(v->surface)kwl_xwayland_disassociate(w->wayland,v->surface);
+        v->serial=serial;v->surface=modern?0:surface;v->associated=0;
         title_request(w,id,w->atoms[A_NET_NAME]);title_request(w,id,w->atoms[A_WM_NAME]);
     }
 }
@@ -197,7 +204,7 @@ static int parse(struct kxwm *w) {
             for(unsigned i=0;i<XWM_REQUESTS;i++)if(w->pending[i].kind && w->pending[i].seq==seq) {
                 w->pending[i]=(struct pending){0};optional=1;
             }
-            if(!optional){w->failed=1;return -1;}
+            if(!optional){fprintf(stderr,"xwm: X error code=%u sequence=%u major=%u\n",e[1],seq,e[10]);w->failed=1;return -1;}
         } else if(e[0]==1)reply(w,e,n);
         else event(w,e);
         pos+=n;
@@ -253,8 +260,9 @@ int kxwm_dispatch(struct kxwm *w,short ev) {
     }
     for(unsigned i=0;i<XWM_WINDOWS;i++) {
         struct xwindow *v=&w->windows[i];
-        if(v->surface && !v->associated) {
-            int rc=kwl_xwayland_associate(w->wayland,v->surface,v->title);
+        if((v->surface || v->serial) && !v->associated) {
+            int rc=v->serial?kwl_xwayland_associate_serial(w->wayland,v->serial,v->title,&v->surface):
+                             kwl_xwayland_associate(w->wayland,v->surface,v->title);
             if(rc<0)return -1;
             if(!rc)v->associated=1;
         }

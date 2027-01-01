@@ -1,12 +1,12 @@
 #include <kilons/net.h>
 #include <kilons/memory.h>
+#include <kilons/vm.h>
 #include <kilons/kerrno.h>
+#include <kilons/pci.h>
 
-/* Intel 82540EM legacy descriptors, PCI I/O BAR register window. This driver
- * polls the rings and does not require an interrupt route or an MMIO map.
+/* Intel 82540EM legacy descriptors, PCI memory BAR register window. This driver
+ * polls the rings and does not require an interrupt route.
  * DMA is coherent on the supported AMD64 target, without an IOMMU. */
-#define PCI_ADDR 0xcf8U
-#define PCI_DATA 0xcfcU
 #define E1000_VENDOR 0x8086U
 #define E1000_DEVICE 0x100eU
 #define REG_CTRL 0x0000U
@@ -56,79 +56,59 @@ struct tx_desc {
 } __attribute__((packed));
 _Static_assert(sizeof(struct rx_desc)==16 && sizeof(struct tx_desc)==16,"legacy descriptor size");
 struct nic {
-    uint16_t io;
-    uint32_t pci;
+    uint64_t bar;
+    volatile uint32_t *regs;
+    struct pci_address pci;
     uint16_t command;
     uint64_t rx_ring_phys,tx_ring_phys,rx_phys[RX_COUNT],tx_phys[TX_COUNT];
     volatile struct rx_desc *rx;
     volatile struct tx_desc *tx;
     uint8_t *rx_buf[RX_COUNT],*tx_buf[TX_COUNT];
     unsigned rx_next,tx_next,tx_clean,tx_used;
-    bool active,discard;
+    bool active,discard,quarantined;
 };
-static struct nic card;
-#ifdef KILONS_E1000_TEST
-extern uint32_t e1000_test_in32(uint16_t port);
-extern void e1000_test_out32(uint16_t port,uint32_t value);
-#define port_in e1000_test_in32
-#define port_out e1000_test_out32
-#else
-static uint32_t port_in(uint16_t port) {
-    uint32_t v;__asm__ volatile("inl %1,%0":"=a"(v):"Nd"(port));return v;
+static struct nic cards[NET_MAX_INTERFACES];
+static struct nic *active_card=&cards[0];
+#define card (*active_card)
+static bool claimed(struct pci_address a) {
+    for(unsigned i=0;i<NET_MAX_INTERFACES;i++) {
+        struct pci_address b=cards[i].pci;
+        if((cards[i].active || cards[i].quarantined) &&
+           a.bus==b.bus && a.device==b.device && a.function==b.function)return true;
+    }
+    return false;
 }
-static void port_out(uint16_t port,uint32_t v) {
-    __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(port):"memory");
-}
-#endif
 static void barrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static void zero_page(void *ptr) {
     uint8_t *p=ptr;for(unsigned i=0;i<PAGE_SIZE;i++)p[i]=0;
 }
-static uint32_t pci_read(uint32_t bdf,unsigned reg) {
-    port_out(PCI_ADDR,0x80000000U|bdf|(reg&0xfcU));return port_in(PCI_DATA);
-}
-static void pci_command(uint32_t bdf,uint16_t command) {
-    /* Write zero to the W1C status half of the command/status register. */
-    port_out(PCI_ADDR,0x80000000U|bdf|4U);port_out(PCI_DATA,command);
-}
-static uint32_t reg_read(unsigned reg) {
-    port_out(card.io,reg);return port_in((uint16_t)(card.io+4));
-}
-static void reg_write(unsigned reg,uint32_t value) {
-    port_out(card.io,reg);port_out((uint16_t)(card.io+4),value);
-}
-static bool discover(void) {
-    for(unsigned bus=0;bus<256;bus++)for(unsigned dev=0;dev<32;dev++) {
-        uint32_t bdf=(bus<<16)|(dev<<11);
-        uint32_t id=pci_read(bdf,0);
-        if((id&0xffffU)==0xffffU)continue;
-        unsigned functions=(pci_read(bdf,0x0c)&0x00800000U)?8:1;
-        for(unsigned fn=0;fn<functions;fn++) {
-            uint32_t f=bdf|(fn<<8);
-            if(pci_read(f,0)!=(E1000_DEVICE<<16|E1000_VENDOR))continue;
-            if((pci_read(f,8)>>16)!=0x0200U)continue;
-            for(unsigned bar=0;bar<6;bar++) {
-                uint32_t value=pci_read(f,0x10+bar*4);
-                if(value&1U) {
-                    uint32_t base=value&~3U;
-                    if(!base || base>0xfff8U)continue;
-                    card.io=(uint16_t)base;card.pci=f;
-                    card.command=(uint16_t)pci_read(f,4);return true;
-                }
-                /* A 64-bit memory BAR occupies the following slot. */
-                if((value&7U)==4U)bar++;
-            }
-        }
-    }
-    return false;
+/* The 82540EM I/O BAR is not implemented by all emulators. Use the
+ * memory BAR for the complete register space, including descriptor rings. */
+#define REG_BYTES 0x6000U
+#ifdef KILONS_E1000_TEST
+extern uint32_t e1000_test_mmio_read(unsigned);
+extern void e1000_test_mmio_write(unsigned,uint32_t);
+static uint32_t reg_read(unsigned reg) {return e1000_test_mmio_read(reg);}
+static void reg_write(unsigned reg,uint32_t value) {e1000_test_mmio_write(reg,value);}
+#else
+static uint32_t reg_read(unsigned reg) {return card.regs[reg/4];}
+static void reg_write(unsigned reg,uint32_t value) {card.regs[reg/4]=value;}
+#endif
+/* PCI configuration accesses go through the shared, IRQ-safe config lock.
+ * The firmware assigns BARs; never probe a live BAR by writing all ones. */
+static bool supported(const struct pci_device *d) {
+    if(!d || d->vendor_id!=E1000_VENDOR || d->device_id!=E1000_DEVICE ||
+       d->class_code!=2 || d->subclass!=0 || claimed(d->address))return false;
+    struct pci_bar bar=pci_get_bar(d,0);
+    return (bar.kind==PCI_BAR_MEM32 || bar.kind==PCI_BAR_MEM64) &&
+           bar.address && bar.address<=UINT64_MAX-REG_BYTES;
 }
 static void reclaim_tx(void) {
     while(card.tx_used && (card.tx[card.tx_clean].status&TX_DD)) {
         card.tx_clean=(card.tx_clean+1)%TX_COUNT;card.tx_used--;
     }
 }
-static int transmit(void *ctx,const uint8_t *frame,size_t length) {
-    (void)ctx;
+static int transmit_selected(const uint8_t *frame,size_t length) {
     if(!card.active)return -K_EIO;
     if(!frame || length<14 || length>NET_FRAME_MAX)return -K_EINVAL;
     reclaim_tx();
@@ -142,8 +122,11 @@ static int transmit(void *ctx,const uint8_t *frame,size_t length) {
     card.tx_next=(i+1)%TX_COUNT;card.tx_used++;
     reg_write(REG_TDT,card.tx_next);return 0;
 }
-static void poll(void *ctx) {
-    (void)ctx;
+static int transmit(void *ctx,const uint8_t *frame,size_t length) {
+    struct nic *saved=active_card;active_card=ctx;
+    int rc=transmit_selected(frame,length);active_card=saved;return rc;
+}
+static void poll_selected(void) {
     if(!card.active)return;
     reclaim_tx();
     for(unsigned count=0;count<RX_COUNT;count++) {
@@ -161,6 +144,10 @@ static void poll(void *ctx) {
         d->status=0;d->errors=0;barrier();
         card.rx_next=(i+1)%RX_COUNT;reg_write(REG_RDT,i);
     }
+}
+static void poll(void *ctx) {
+    struct nic *saved=active_card;active_card=ctx;
+    poll_selected();active_card=saved;
 }
 static void free_pages(void) {
     for(unsigned i=0;i<RX_COUNT;i++)if(card.rx_phys[i]) {
@@ -211,10 +198,23 @@ static bool read_mac(uint8_t mac[6]) {
     for(unsigned i=0;i<6;i++)if(mac[i])return true;
     return false;
 }
-int e1000_init(uint64_t ticks) {
-    if(card.active)return -K_EBUSY;
-    if(!discover())return -K_ENXIO;
-    pci_command(card.pci,(uint16_t)(card.command|0x0405U));
+static int attach(const struct pci_device *pci,uint64_t ticks) {
+    struct pci_bar bar=pci_get_bar(pci,0);
+    card.bar=bar.address;card.pci=pci->address;
+    card.command=pci_read16(card.pci,4);
+    if(card.command==UINT16_MAX)return -K_EIO;
+    if(!pci_update_command(card.pci,0,PCI_COMMAND_MEMORY|PCI_COMMAND_BUS_MASTER|0x0400U)) {
+        (void)pci_update_command(card.pci,PCI_COMMAND_BUS_MASTER,0);
+        return -K_EIO;
+    }
+#ifndef KILONS_E1000_TEST
+    card.regs=vm_ioremap(card.bar,REG_BYTES);
+    if(!card.regs) {
+        (void)pci_update_command(card.pci,PCI_COMMAND_BUS_MASTER,0);
+        pci_write16(card.pci,4,(uint16_t)(card.command&~PCI_COMMAND_BUS_MASTER));
+        return -K_EIO;
+    }
+#endif
     reg_write(REG_IMC,0xffffffffU);reg_write(REG_RCTL,0);reg_write(REG_TCTL,0);
     reg_write(REG_CTRL,reg_read(REG_CTRL)|CTRL_RST);
     unsigned wait;
@@ -236,12 +236,40 @@ int e1000_init(uint64_t ticks) {
     reg_write(REG_RCTL,RCTL_EN|RCTL_MPE|RCTL_BAM|RCTL_SECRC);
     card.rx_next=card.tx_next=card.tx_clean=card.tx_used=0;card.discard=false;
     card.active=true;
-    if(net_init(&dev,ticks)<0)goto fail;
-    net_dhcp_start();return 0;
+    if(net_register(&dev,ticks)<0)goto fail;
+    return 0;
 fail:
     card.active=false;
     reg_write(REG_RCTL,0);reg_write(REG_TCTL,0);
-    /* Disable DMA before releasing any allocated pages. */
-    pci_command(card.pci,(uint16_t)(card.command&~4U));
-    free_pages();return -K_EIO;
+    /* A failed reset may leave the controller running. Never free its DMA
+     * pages or MMIO mapping until PCI bus mastering has been disabled. */
+    if(!pci_update_command(card.pci,PCI_COMMAND_BUS_MASTER,0)) {
+        card.quarantined=true;return -K_EIO;
+    }
+    free_pages();
+#ifndef KILONS_E1000_TEST
+    (void)vm_iounmap((void *)card.regs,REG_BYTES);card.regs=NULL;
+#endif
+    pci_write16(card.pci,4,(uint16_t)(card.command&~PCI_COMMAND_BUS_MASTER));
+    return -K_EIO;
+}
+
+/* Probe every matching PCI function. Each registered interface owns its
+ * descriptor rings and register window. Calls are serialized by the kernel. */
+int e1000_init(uint64_t ticks) {
+    struct nic *saved=active_card;
+    int added=0,err=-K_ENXIO;bool existing=false;
+    for(unsigned i=0;i<NET_MAX_INTERFACES;i++)if(cards[i].active)existing=true;
+    for(size_t n=0;n<pci_device_count();n++) {
+        const struct pci_device *dev=pci_device_at(n);
+        if(!supported(dev))continue;
+        unsigned i=0;
+        while(i<NET_MAX_INTERFACES && (cards[i].active || cards[i].quarantined))i++;
+        if(i==NET_MAX_INTERFACES)break;
+        active_card=&cards[i];card=(struct nic){0};
+        err=attach(dev,ticks);
+        if(!err)added++;
+    }
+    active_card=saved;
+    return added?0:existing && err==-K_ENXIO?-K_EBUSY:err;
 }

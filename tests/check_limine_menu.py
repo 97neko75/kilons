@@ -14,7 +14,7 @@ def menu():
     major, minor, patch = (int(re.search(rf"^#define KILONS_VERSION_{key} (\d+)$", header, re.M)[1])
                            for key in ("MAJOR", "MINOR", "PATCH"))
     base_version = f"v{major}.{minor}" + (f".{patch}" if patch else "")
-    assert re.fullmatch(re.escape(base_version) + r"(?:-dev(?:[1-9][0-9]*)?)?", version)
+    assert re.fullmatch(re.escape(base_version) + r"(?:-[a-z]|-dev(?:[1-9][0-9]*)?)?", version)
     name = "kilons " + version
     sections = {"": {}}
     current = sections[""]

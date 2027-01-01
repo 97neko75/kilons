@@ -37,6 +37,10 @@
      DEF(TOK_RESTRICT3, "__restrict__")
      DEF(TOK_EXTENSION, "__extension__") /* gcc keyword */
 
+     DEF(TOK_STATIC_ASSERT, "_Static_assert")
+     DEF(TOK_ALIGNAS, "_Alignas")
+     DEF(TOK_ALIGNOF_C11, "_Alignof")
+     DEF(TOK_NORETURN_C11, "_Noreturn")
      DEF(TOK_GENERIC, "_Generic")
 
      DEF(TOK_FLOAT, "float")

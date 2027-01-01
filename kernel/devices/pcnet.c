@@ -1,11 +1,10 @@
 #include <kilons/net.h>
 #include <kilons/memory.h>
 #include <kilons/kerrno.h>
+#include <kilons/pci.h>
 
 /* AMD PCnet PCI, 32-bit software style 2. Polling keeps the driver independent
  * of interrupt routing. The controller requires 32-bit DMA addresses. */
-#define PCI_ADDR 0xcf8U
-#define PCI_DATA 0xcfcU
 #define RX_COUNT 32U
 #define TX_COUNT 16U
 #define OWN 0x80000000U
@@ -22,15 +21,26 @@ struct init_block {
     uint32_t filter[2],rx_ring,tx_ring;
 } __attribute__((packed));
 _Static_assert(sizeof(struct descriptor)==16 && sizeof(struct init_block)==28,"PCnet style 2 layout");
-static struct {
+struct pcnet_card {
     uint16_t io,command;
-    uint32_t pci;
+    struct pci_address pci;
     uint64_t init_phys,rx_phys,tx_phys,rx_buf_phys[RX_COUNT],tx_buf_phys[TX_COUNT];
     volatile struct descriptor *rx,*tx;
     uint8_t *rx_buf[RX_COUNT],*tx_buf[TX_COUNT];
     unsigned rx_next,tx_next;
-    bool active,discard;
-} card;
+    bool active,discard,quarantined;
+};
+static struct pcnet_card cards[NET_MAX_INTERFACES];
+static struct pcnet_card *active_card=&cards[0];
+#define card (*active_card)
+static bool claimed(struct pci_address a) {
+    for(unsigned i=0;i<NET_MAX_INTERFACES;i++) {
+        struct pci_address b=cards[i].pci;
+        if((cards[i].active || cards[i].quarantined) &&
+           a.bus==b.bus && a.device==b.device && a.function==b.function)return true;
+    }
+    return false;
+}
 #ifdef KILONS_PCNET_TEST
 extern uint32_t pcnet_test_in32(uint16_t);
 extern uint16_t pcnet_test_in16(uint16_t);
@@ -50,12 +60,6 @@ static void port_out(uint16_t p,uint32_t v) {
 }
 #endif
 static void barrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-static uint32_t pci_read(uint32_t bdf,unsigned reg) {
-    port_out(PCI_ADDR,0x80000000U|bdf|(reg&0xfcU));return port_in(PCI_DATA);
-}
-static void pci_command(uint16_t command) {
-    port_out(PCI_ADDR,0x80000000U|card.pci|4U);port_out(PCI_DATA,command);
-}
 static uint32_t csr_read(unsigned reg) {
     port_out((uint16_t)(card.io+0x14),reg);return port_in((uint16_t)(card.io+0x10))&0xffffU;
 }
@@ -65,25 +69,15 @@ static void csr_write(unsigned reg,uint32_t v) {
 static void bcr_write(unsigned reg,uint32_t v) {
     port_out((uint16_t)(card.io+0x14),reg);port_out((uint16_t)(card.io+0x1c),v);
 }
-static bool discover(void) {
-    for(unsigned bus=0;bus<256;bus++)for(unsigned dev=0;dev<32;dev++) {
-        uint32_t bdf=(bus<<16)|(dev<<11);
-        if((pci_read(bdf,0)&0xffffU)==0xffffU)continue;
-        unsigned functions=(pci_read(bdf,0x0c)&0x00800000U)?8:1;
-        for(unsigned fn=0;fn<functions;fn++) {
-            uint32_t f=bdf|(fn<<8);
-            if(pci_read(f,0)!=0x20001022U || (pci_read(f,8)>>16)!=0x0200U)continue;
-            for(unsigned bar=0;bar<6;bar++) {
-                uint32_t v=pci_read(f,0x10+4*bar);
-                if((v&1U) && (v&~3U) && (v&~3U)<=0xffe0U) {
-                    card.io=(uint16_t)(v&~3U);card.pci=f;
-                    card.command=(uint16_t)pci_read(f,4);return true;
-                }
-                if((v&7U)==4U)bar++;
-            }
-        }
+static uint16_t io_bar(const struct pci_device *d) {
+    if(!d || d->vendor_id!=0x1022 || d->device_id!=0x2000 ||
+       d->class_code!=2 || d->subclass!=0 || claimed(d->address))return 0;
+    for(unsigned i=0;i<6;i++) {
+        struct pci_bar bar=pci_get_bar(d,i);
+        if(bar.kind==PCI_BAR_IO && bar.address && bar.address<=0xffe0U)
+            return (uint16_t)bar.address;
     }
-    return false;
+    return 0;
 }
 static void release_pages(void) {
     for(unsigned i=0;i<RX_COUNT;i++)if(card.rx_buf_phys[i]) {
@@ -97,7 +91,7 @@ static void release_pages(void) {
     if(card.tx_phys){(void)page_free(card.tx_phys);card.tx_phys=0;}
 }
 static void *alloc_dma(uint64_t *phys) {
-    *phys=page_alloc();
+    *phys=page_alloc_below(UINT64_C(1)<<32);
     if(!*phys || *phys>UINT32_MAX-(PAGE_SIZE-1))return NULL;
     uint8_t *p=memory_phys_ptr(*phys);
     if(p)for(unsigned i=0;i<PAGE_SIZE;i++)p[i]=0;
@@ -125,8 +119,7 @@ static bool allocate_pages(const uint8_t mac[6]) {
     init->rx_ring=(uint32_t)card.rx_phys;init->tx_ring=(uint32_t)card.tx_phys;
     return true;
 }
-static int transmit(void *ctx,const uint8_t *frame,size_t n) {
-    (void)ctx;
+static int transmit_selected(const uint8_t *frame,size_t n) {
     if(!card.active)return -K_EIO;
     if(!frame || n<14 || n>NET_FRAME_MAX)return -K_EINVAL;
     unsigned i=card.tx_next;volatile struct descriptor *d=&card.tx[i];
@@ -139,8 +132,11 @@ static int transmit(void *ctx,const uint8_t *frame,size_t n) {
     csr_write(0,0x0008); /* TDMD */
     return 0;
 }
-static void poll(void *ctx) {
-    (void)ctx;
+static int transmit(void *ctx,const uint8_t *frame,size_t n) {
+    struct pcnet_card *saved=active_card;active_card=ctx;
+    int rc=transmit_selected(frame,n);active_card=saved;return rc;
+}
+static void poll_selected(void) {
     if(!card.active)return;
     for(unsigned count=0;count<RX_COUNT;count++) {
         unsigned i=card.rx_next;volatile struct descriptor *d=&card.rx[i];
@@ -155,10 +151,17 @@ static void poll(void *ctx) {
         card.rx_next=(i+1)%RX_COUNT;
     }
 }
-int pcnet_init(uint64_t ticks) {
-    if(card.active)return -K_EBUSY;
-    if(!discover())return -K_ENXIO;
-    pci_command((uint16_t)(card.command|0x0405U));
+static void poll(void *ctx) {
+    struct pcnet_card *saved=active_card;active_card=ctx;
+    poll_selected();active_card=saved;
+}
+static int attach(const struct pci_device *pci,uint16_t io,uint64_t ticks) {
+    card.io=io;card.pci=pci->address;card.command=pci_read16(card.pci,4);
+    if(card.command==UINT16_MAX)return -K_EIO;
+    if(!pci_update_command(card.pci,0,PCI_COMMAND_IO|PCI_COMMAND_BUS_MASTER|0x0400U)) {
+        (void)pci_update_command(card.pci,PCI_COMMAND_BUS_MASTER,0);
+        return -K_EIO;
+    }
     /* Reset in the power-on word mode, then enter dword I/O mode. */
     (void)port_in16((uint16_t)(card.io+0x14));
     port_out((uint16_t)(card.io+0x10),0);
@@ -182,9 +185,32 @@ int pcnet_init(uint64_t ticks) {
     for(wait=0;wait<100000;wait++)if((csr_read(0)&0x0030U)==0x0030U)break;
     if(wait==100000)goto fail;
     card.rx_next=card.tx_next=0;card.discard=false;card.active=true;
-    if(net_init(&dev,ticks)<0)goto fail;
-    net_dhcp_start();return 0;
+    if(net_register(&dev,ticks)<0)goto fail;
+    return 0;
 fail:
     card.active=false;csr_write(0,0x0004);
-    pci_command((uint16_t)(card.command&~4U));release_pages();return -K_EIO;
+    if(!pci_update_command(card.pci,PCI_COMMAND_BUS_MASTER,0)) {
+        card.quarantined=true;return -K_EIO;
+    }
+    release_pages();
+    pci_write16(card.pci,4,(uint16_t)(card.command&~PCI_COMMAND_BUS_MASTER));
+    return -K_EIO;
+}
+
+int pcnet_init(uint64_t ticks) {
+    struct pcnet_card *saved=active_card;
+    int added=0,err=-K_ENXIO;bool existing=false;
+    for(unsigned i=0;i<NET_MAX_INTERFACES;i++)if(cards[i].active)existing=true;
+    for(size_t n=0;n<pci_device_count();n++) {
+        const struct pci_device *dev=pci_device_at(n);
+        uint16_t io=io_bar(dev);if(!io)continue;
+        unsigned i=0;
+        while(i<NET_MAX_INTERFACES && (cards[i].active || cards[i].quarantined))i++;
+        if(i==NET_MAX_INTERFACES)break;
+        active_card=&cards[i];card=(struct pcnet_card){0};
+        err=attach(dev,io,ticks);
+        if(!err)added++;
+    }
+    active_card=saved;
+    return added?0:existing && err==-K_ENXIO?-K_EBUSY:err;
 }

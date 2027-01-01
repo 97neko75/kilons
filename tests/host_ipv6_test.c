@@ -158,7 +158,36 @@ static void discovery_test(void) {
     assert(!net_link_set(true));i=get();assert(i.addresses[0].state==NET6_TENTATIVE);
     net_udp_close(u);
 }
+static void route_lifetime_test(void) {
+    count=0;assert(!net_init(&device,0));tick(0);tick(100);
+    struct net6_addr router2=router;router2.bytes[15]=2;
+    uint8_t ra[56]={134,0,0,0,64,0x08,0,2};
+    ra[16]=1;ra[17]=1;memcpy(ra+18,peer_mac,6);
+    ra[24]=3;ra[25]=4;ra[26]=64;ra[27]=0x80; /* On-link, no SLAAC. */
+    n_put32(ra+28,3);n_put32(ra+32,2);
+    ra[40]=0x20;ra[41]=1;ra[42]=0x0d;ra[43]=0xb8;ra[45]=1;
+    inject(&router,&nodes,255,ra,sizeof ra);
+    ra[5]=0;ra[7]=10;ra[45]=2;
+    n_put32(ra+28,8);n_put32(ra+32,4);
+    inject(&router2,&nodes,255,ra,sizeof ra);
+    struct net6_routes r;assert(!net6_routes_get(&r));
+    unsigned routers=0,prefixes=0;
+    for(unsigned j=0;j<NET6_ROUTER_SLOTS;j++)if(r.routers[j].expires)routers++;
+    for(unsigned j=0;j<NET6_PREFIX_SLOTS;j++)if(r.prefixes[j].expires)prefixes++;
+    assert(routers==2 && prefixes==2);
+    struct net6_info i=get();assert(n6_equal(&i.router,&router));
+    tick(301);i=get();assert(n6_equal(&i.router,&router2));
+    tick(401);assert(!net6_routes_get(&r));prefixes=0;
+    for(unsigned j=0;j<NET6_PREFIX_SLOTS;j++)if(r.prefixes[j].expires)prefixes++;
+    assert(prefixes==1);
+    /* Lifetime zero withdraws only the matching router and prefix. */
+    ra[7]=0;n_put32(ra+28,0);n_put32(ra+32,0);
+    inject(&router2,&nodes,255,ra,sizeof ra);
+    i=get();assert(n6_zero(&i.router));
+    assert(!net6_routes_get(&r));
+    for(unsigned j=0;j<NET6_PREFIX_SLOTS;j++)assert(!r.prefixes[j].expires);
+}
 int main(void) {
-    loopback_test();discovery_test();
+    loopback_test();discovery_test();route_lifetime_test();
     puts("IPv6 UDP/TCP/ICMP, RA/SLAAC/DAD/ND, TCP loss/retry and link lifecycle PASS");return 0;
 }

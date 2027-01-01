@@ -66,8 +66,14 @@ TYPEDEF struct { unsigned __attr[2]; } pthread_rwlockattr_t;
 STRUCT _IO_FILE { char __x; };
 TYPEDEF struct _IO_FILE FILE;
 
+#ifdef __TINYC__
+#include <bits/tcc_va_type.h>
+TYPEDEF __kilons_tcc_va_list va_list;
+TYPEDEF __kilons_tcc_va_list __isoc_va_list;
+#else
 TYPEDEF __builtin_va_list va_list;
 TYPEDEF __builtin_va_list __isoc_va_list;
+#endif
 
 TYPEDEF struct __mbstate_t { unsigned __opaque1, __opaque2; } mbstate_t;
 

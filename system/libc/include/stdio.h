@@ -182,6 +182,8 @@ int fileno_unlocked(FILE *);
 int getw(FILE *);
 int putw(int, FILE *);
 char *fgetln(FILE *, size_t *);
+#endif
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE) || defined(__KILONS_POSIX_2024)
 int asprintf(char **, const char *, ...);
 int vasprintf(char **, const char *, __isoc_va_list);
 #endif

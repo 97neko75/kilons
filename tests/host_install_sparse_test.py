@@ -26,7 +26,14 @@ with tempfile.TemporaryDirectory(prefix="kilons-sparse-test-") as tmp:
                       rng.randbytes(1024) + bytes(1536) + rng.randbytes(512))
     empty = tmp / "zero.img"
     empty.write_bytes(bytes(2048))
-    for image in (mixed, empty, real_image):
+    # The expanded disk can exceed 128 MiB while the packed module stays
+    # small. This covers a 64 MiB ESP plus a 128 MiB root filesystem.
+    large = tmp / "large-sparse.img"
+    with large.open("wb") as f:
+        f.write(rng.randbytes(512))
+        f.seek(192 * 1024 * 1024 - 512)
+        f.write(rng.randbytes(512))
+    for image in (mixed, empty, large, real_image):
         payload = tmp / (image.name + ".payload")
         run(sys.executable, packer, image, payload)
         crc = 0

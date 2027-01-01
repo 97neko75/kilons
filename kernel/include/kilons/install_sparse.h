@@ -12,6 +12,9 @@
  */
 #define KI_SPARSE_SECTOR 512U
 #define KI_SPARSE_LIMIT (128ULL * 1024 * 1024)
+/* The expanded disk includes the ESP, root and GPT. Its size may exceed
+ * the in-memory module limit even when its packed representation fits. */
+#define KI_SPARSE_IMAGE_LIMIT (1024ULL * 1024 * 1024)
 #define KI_SPARSE_ENTRY 12U
 struct ki_sparse {
     const uint8_t *module, *table, *data;
@@ -42,7 +45,7 @@ static inline bool ki_sparse_open(struct ki_sparse *out,const void *address,uint
     for(unsigned i=0;i<8;i++)if(p[i]!=magic[i])return false;
     uint64_t bytes=ki_sparse_u64(p+8);
     uint32_t count=ki_sparse_u32(p+20);
-    if(!bytes || bytes%512 || bytes>KI_SPARSE_LIMIT-512 ||
+    if(!bytes || bytes%512 || bytes>KI_SPARSE_IMAGE_LIMIT ||
        count>bytes/512 || (uint64_t)count*KI_SPARSE_ENTRY>size-512)return false;
     uint64_t table_size=((uint64_t)count*KI_SPARSE_ENTRY+511)/512*512;
     if(table_size>size-512 || ki_sparse_crc(p+512,(size_t)count*KI_SPARSE_ENTRY)!=ki_sparse_u32(p+24))

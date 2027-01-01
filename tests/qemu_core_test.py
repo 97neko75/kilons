@@ -75,7 +75,7 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                                      dir=log_dir, delete=False) as output:
         log = pathlib.Path(output.name)
     print(f"Guest serial log: {log}", flush=True)
-    args = ["qemu-system-x86_64", "-cdrom", iso, "-m", "256M", "-no-reboot",
+    args = ["qemu-system-x86_64", "-cdrom", iso, "-m", "512M" if diagnostic else "256M", "-no-reboot",
             "-display", "none", "-serial", f"file:{log}", "-monitor", "stdio"]
     if core_commands:
         # HTTPS requires a hardware entropy source. QEMU's default CPU can
@@ -89,7 +89,7 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                   b"exec argv/envp failed", b"pipeline/redirection failed", b"buscheck: FAIL", b"kdebuscheck: FAIL", b"dlcheck: FAIL", b"ftcheck: FAIL",
                   b"sync24check: FAIL", b"nativecccheck: compile FAIL", b"nativecccheck: link FAIL",
                   b"nativecccheck: execute FAIL", b"posix24check: FAIL", b"pksh-features: FAIL", b"corecmdcheck: FAIL")
-        def wait_for(marker, start=0, timeout=60):
+        def wait_for(marker, start=0, timeout=120 if diagnostic else 60):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 data = log.read_bytes() if log.exists() else b""
@@ -218,8 +218,7 @@ def exercise(iso, initramfs=False, diagnostic=False, soak_rounds=0, boot_only=Fa
                 offset = wait_for(b"p0check: streams, robust mutex, cancellation, queued signals PASS", offset)
                 offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, (*"cxxcheck", "ret"))
-                offset = wait_for(b"C++ constructors, local guards, allocation and alignment PASS", offset)
-                offset = wait_for(b"C++ static destructors PASS", offset)
+                offset = wait_for(b"C++ libstdc++ containers, threads, RTTI and exceptions PASS", offset)
                 offset = wait_for(b"pksh$ ", offset)
                 send_keys(monitor, ("s", "t", "r", "e", "s", "s", "ret"))
                 for marker in (b"kregress: process/memory stress PASS", b"pksh$ "):

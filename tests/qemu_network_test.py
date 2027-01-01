@@ -14,7 +14,7 @@ def keys(words):
     return [special.get(c, c) for c in words] + ["ret"]
 
 
-def exercise(iso, ethernet):
+def exercise(iso, ethernet, external_dns=False):
     directory = iso.parent / "guest-logs"
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix="network-", suffix=".log",
@@ -68,14 +68,15 @@ def exercise(iso, ethernet):
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"DHCP did not bind; log: {log}")
                     time.sleep(1)
-                pos = command("nslookup example.com", b"Address: ", pos)
-                pos = wait_for(b"pksh$ ", pos)
+                if external_dns:
+                    pos = command("nslookup example.com", b"Address: ", pos)
+                    pos = wait_for(b"pksh$ ", pos)
                 pos = command("ip route", b"default via 10.0.2.2", pos)
                 pos = wait_for(b"pksh$ ", pos)
             else:
                 pos = command("ip link", b"1: lo:", pos)
                 pos = wait_for(b"pksh$ ", pos)
-            print(f"Network guest {'e1000/DHCP/DNS' if ethernet else 'loopback only'} PASS")
+            print(f"Network guest {'e1000/DHCP' if ethernet else 'loopback only'} PASS")
         finally:
             guest.terminate()
             try:
@@ -88,6 +89,7 @@ def exercise(iso, ethernet):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("iso", type=pathlib.Path)
+    parser.add_argument("--external-dns", action="store_true", help="also query example.com through the host network")
     args = parser.parse_args()
     for ethernet in (False, True):
-        exercise(args.iso.resolve(), ethernet)
+        exercise(args.iso.resolve(), ethernet, args.external_dns)

@@ -34,17 +34,29 @@ struct controller {
     int volume,pcm;
     bool active,claimed,running,failed,draining;
 };
-static struct controller card;
+
 /* PCM input uses its own bus-master channel and DMA pages. Descriptors are
  * consumed once per batch, so unread samples cannot be overwritten. */
-static struct {
+struct capture_state {
     uint64_t bdl_phys,phys[BUFFERS];
     volatile struct descriptor *bdl;
     uint8_t *buffer[BUFFERS];
     unsigned head,tail,queued,completed,offset;
     bool claimed,running,failed,unsafe,halted;
-} capture;
-static int record_source=SOUND_MASK_MIC,record_gain=75|(75<<8);
+};
+#define AC97_MAX_DEVICES 4U
+struct audio_unit {
+    struct controller output;
+    struct capture_state input;
+    int source,gain;
+};
+static struct audio_unit units[AC97_MAX_DEVICES];
+static struct audio_unit *selected=&units[0];
+static unsigned unit_count;
+#define card (selected->output)
+#define capture (selected->input)
+#define record_source (selected->source)
+#define record_gain (selected->gain)
 #ifdef KILONS_AC97_TEST
 #define read8 ac97_test_in8
 #define read16 ac97_test_in16
@@ -77,24 +89,28 @@ static void discard_pages(void) {
     if(card.bdl_phys)page_free(card.bdl_phys);
     for(unsigned i=0;i<BUFFERS;i++)if(card.phys[i])page_free(card.phys[i]);
 }
-bool ac97_init(void) {
-    if(card.active)return true;
-    const struct pci_device *dev=NULL;
-    for(size_t i=0;i<pci_device_count();i++) {
-        const struct pci_device *d=pci_device_at(i);
-        if(d && d->vendor_id==0x8086 && d->device_id==0x2415 && d->class_code==4) {dev=d;break;}
-    }
-    if(!dev)return false;
+static bool attach(const struct pci_device *dev) {
     struct pci_bar m=pci_get_bar(dev,0),io=pci_get_bar(dev,1);
     if(m.kind!=PCI_BAR_IO || io.kind!=PCI_BAR_IO || !m.address || !io.address ||
        m.address>0xff80 || io.address>0xffc0)return false;
     card=(struct controller){0};card.mixer=(uint16_t)m.address;card.io=(uint16_t)io.address;
-    if(!pci_enable(dev,PCI_COMMAND_IO|PCI_COMMAND_BUS_MASTER))return false;
+    uint16_t command=pci_read16(dev->address,4);
+    if(command==UINT16_MAX)return false;
+    if(!pci_update_command(dev->address,PCI_COMMAND_BUS_MASTER,PCI_COMMAND_IO)) {
+        pci_write16(dev->address,4,(uint16_t)(command&~PCI_COMMAND_BUS_MASTER));
+        return false;
+    }
+    /* Do not give the controller access to our DMA pages until both channels
+     * are reset and all allocations have succeeded. */
     /* Cold reset deassertion, then wait for the primary codec ready bit. */
     write32(card.io+GLOB_CNT,read32(card.io+GLOB_CNT)|2U);
     bool ready=false;
-    for(unsigned i=0;i<100000;i++)if(read32(card.io+0x30)&0x100U){ready=true;break;}
-    if(!ready || !reset_channel())return false;
+    for(unsigned i=0;i<100000;i++) {
+        uint32_t status=read32(card.io+0x30);
+        if(status==UINT32_MAX)break;
+        if(status&0x100U){ready=true;break;}
+    }
+    if(!ready || !reset_channel() || !reset_at(card.io))goto fail;
     write16(card.mixer,0); /* codec reset */
     write16(card.mixer+0x02,0x0808); /* master volume */
     write16(card.mixer+0x18,0x0808); /* PCM out volume */
@@ -102,26 +118,31 @@ bool ac97_init(void) {
     write16(card.mixer+0x1c,0x0b0b); /* record gain */
     record_source=SOUND_MASK_MIC;record_gain=75|(75<<8);
     card.volume=card.pcm=74|(74<<8);
-    card.bdl_phys=page_alloc();
+    card.bdl_phys=page_alloc_below(UINT64_C(1)<<32);
     if(!card.bdl_phys || card.bdl_phys>UINT32_MAX)goto fail;
     card.bdl=memory_phys_ptr(card.bdl_phys);
     if(!card.bdl)goto fail;
     clear((void *)card.bdl,PAGE_SIZE);
     for(unsigned i=0;i<BUFFERS;i++) {
-        card.phys[i]=page_alloc();
+        card.phys[i]=page_alloc_below(UINT64_C(1)<<32);
         if(!card.phys[i] || card.phys[i]>UINT32_MAX)goto fail;
         card.buffer[i]=memory_phys_ptr(card.phys[i]);
         if(!card.buffer[i])goto fail;
     }
     for(unsigned i=0;i<BDL_COUNT;i++)card.bdl[i].address=(uint32_t)card.phys[i%BUFFERS];
+    barrier();
+    if(!pci_enable(dev,PCI_COMMAND_BUS_MASTER))goto fail;
     card.active=true;return true;
 fail:
+    /* No BDL address has been published to the device at this point. */
+    (void)pci_update_command(dev->address,PCI_COMMAND_BUS_MASTER,0);
+    pci_write16(dev->address,4,(uint16_t)(command&~PCI_COMMAND_BUS_MASTER));
     discard_pages();card=(struct controller){0};return false;
 }
 static void capture_free(void) {
     if(capture.bdl_phys)page_free(capture.bdl_phys);
     for(unsigned i=0;i<BUFFERS;i++)if(capture.phys[i])page_free(capture.phys[i]);
-    capture=(__typeof__(capture)){0};
+    capture=(struct capture_state){0};
 }
 static void capture_start(void) {
     capture.head=capture.completed=capture.offset=0;
@@ -161,13 +182,13 @@ bool ac97_capture_claim(void) {
     if(!card.active || capture.claimed || capture.unsafe || !reset_at(card.io)) {
         kilons_irq_restore(f);return false;
     }
-    capture.bdl_phys=page_alloc();
+    capture.bdl_phys=page_alloc_below(UINT64_C(1)<<32);
     if(!capture.bdl_phys || capture.bdl_phys>UINT32_MAX)goto fail;
     capture.bdl=memory_phys_ptr(capture.bdl_phys);
     if(!capture.bdl)goto fail;
     clear((void *)capture.bdl,PAGE_SIZE);
     for(unsigned i=0;i<BUFFERS;i++) {
-        capture.phys[i]=page_alloc();
+        capture.phys[i]=page_alloc_below(UINT64_C(1)<<32);
         if(!capture.phys[i] || capture.phys[i]>UINT32_MAX)goto fail;
         capture.buffer[i]=memory_phys_ptr(capture.phys[i]);
         if(!capture.buffer[i])goto fail;
@@ -398,4 +419,44 @@ int ac97_control(unsigned long request,void *arg) {
                   request==SNDCTL_DSP_STEREO?1:AFMT_S16_LE;
     /* OSS returns the actual configured value for unsupported requests. */
     *value=supported;return 0;
+}
+
+/* Each PCI controller owns independent playback and capture DMA rings.
+ * All entry points are serialized by the kernel lock. */
+bool ac97_init(void) {
+    if(unit_count)return true;
+    for(size_t i=0;i<pci_device_count() && unit_count<AC97_MAX_DEVICES;i++) {
+        const struct pci_device *dev=pci_device_at(i);
+        if(!dev || dev->vendor_id!=0x8086 || dev->device_id!=0x2415 || dev->class_code!=4)continue;
+        selected=&units[unit_count];
+        if(attach(dev))unit_count++;
+        else *selected=(struct audio_unit){0};
+    }
+    selected=&units[0];return unit_count!=0;
+}
+unsigned ac97_device_count(void) {return unit_count;}
+void ac97_poll_all(void) {
+    struct audio_unit *saved=selected;
+    for(unsigned i=0;i<unit_count;i++){selected=&units[i];ac97_poll();}
+    selected=saved;
+}
+#define SELECT_UNIT(index,fail)     if((index)>=unit_count)return (fail);     struct audio_unit *saved=selected;selected=&units[index]
+#define RESTORE_UNIT(value) do {selected=saved;return (value);} while(0)
+bool ac97_claim_at(unsigned i) {SELECT_UNIT(i,false);bool r=ac97_claim();RESTORE_UNIT(r);}
+bool ac97_capture_claim_at(unsigned i) {SELECT_UNIT(i,false);bool r=ac97_capture_claim();RESTORE_UNIT(r);}
+void ac97_release_at(unsigned i) {
+    if(i>=unit_count)return;
+    struct audio_unit *saved=selected;selected=&units[i];ac97_release();selected=saved;
+}
+void ac97_capture_release_at(unsigned i) {
+    if(i>=unit_count)return;
+    struct audio_unit *saved=selected;selected=&units[i];ac97_capture_release();selected=saved;
+}
+bool ac97_capture_ready_at(unsigned i) {SELECT_UNIT(i,false);bool r=ac97_capture_ready();RESTORE_UNIT(r);}
+bool ac97_writable_at(unsigned i) {SELECT_UNIT(i,false);bool r=ac97_writable();RESTORE_UNIT(r);}
+int ac97_read_at(unsigned i,void *p,size_t n) {SELECT_UNIT(i,-K_ENXIO);int r=ac97_capture_read(p,n);RESTORE_UNIT(r);}
+int ac97_write_at(unsigned i,const void *p,size_t n) {SELECT_UNIT(i,-K_ENXIO);int r=ac97_write(p,n);RESTORE_UNIT(r);}
+int ac97_control_at(unsigned i,unsigned long req,void *p,bool input) {
+    SELECT_UNIT(i,-K_ENXIO);
+    int r=input?ac97_capture_control(req,p):ac97_control(req,p);RESTORE_UNIT(r);
 }

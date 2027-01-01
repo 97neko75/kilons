@@ -180,16 +180,20 @@ int acct(const char *);
 long syscall(long, ...);
 int execvpe(const char *, char *const [], char *const []);
 int issetugid(void);
-int getentropy(void *, size_t);
 extern int optreset;
 #endif
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE) || defined(__KILONS_POSIX_2024)
+int getentropy(void *, size_t);
+#endif
 
-#ifdef _GNU_SOURCE
-extern char **environ;
+#if defined(_GNU_SOURCE) || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 800)
 int setresuid(uid_t, uid_t, uid_t);
 int setresgid(gid_t, gid_t, gid_t);
-int getresuid(uid_t *, uid_t *, uid_t *);
-int getresgid(gid_t *, gid_t *, gid_t *);
+int getresuid(uid_t *__restrict, uid_t *__restrict, uid_t *__restrict);
+int getresgid(gid_t *__restrict, gid_t *__restrict, gid_t *__restrict);
+#endif
+#ifdef _GNU_SOURCE
+extern char **environ;
 char *get_current_dir_name(void);
 int syncfs(int);
 int euidaccess(const char *, int);

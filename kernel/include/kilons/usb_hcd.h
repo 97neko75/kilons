@@ -15,6 +15,7 @@ enum usb_speed {
     USB_SPEED_UNKNOWN=0, USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH,
     USB_SPEED_SUPER, USB_SPEED_SUPER_PLUS
 };
+#define USB_PORT_CHANGE_CONNECT (1U << 17)
 struct usb_hcd_port_status {
     bool connected,enabled,resetting;
     enum usb_speed speed;
@@ -26,7 +27,7 @@ struct usb_setup_packet {
     uint16_t value,index,length;
 };
 /* Raw endpoint descriptor fields. max_packet_size includes the USB 2 high
- * bandwidth transaction bits. Only interrupt IN is supported beyond EP0.
+ * bandwidth transaction bits. Interrupt IN and bulk IN/OUT are supported.
  * max_burst is the SuperSpeed companion descriptor's bMaxBurst, or zero.
  * bytes_per_interval is its wBytesPerInterval, or zero if unavailable. */
 struct usb_hcd_endpoint {
@@ -46,6 +47,11 @@ int usb_hcd_port_reset(struct usb_hcd *,unsigned port);
 void usb_hcd_poll(struct usb_hcd *);
 int usb_hcd_enable_slot(struct usb_hcd *,unsigned port,enum usb_speed,
                         struct usb_hcd_device **out);
+/* A child inherits the root port and route string of its parent hub.
+ * port is the downstream port number (1..15). */
+int usb_hcd_enable_child(struct usb_hcd_device *parent,unsigned port,enum usb_speed,
+                         struct usb_hcd_device **out);
+int usb_hcd_set_hub(struct usb_hcd_device *,unsigned ports,bool multi_tt,unsigned think_time);
 int usb_hcd_address_device(struct usb_hcd_device *);
 /* max_packet is the decoded byte count, including 512 for SuperSpeed. */
 int usb_hcd_update_ep0(struct usb_hcd_device *,uint16_t max_packet);
@@ -53,6 +59,10 @@ int usb_hcd_configure_endpoint(struct usb_hcd_device *,const struct usb_hcd_endp
 /* Synchronous control transfer. timeout_ms must be 1..30000. */
 int usb_hcd_control(struct usb_hcd_device *,const struct usb_setup_packet *,
                     void *buffer,size_t length,size_t *actual,uint32_t timeout_ms);
+/* Synchronous bulk transfer, at most one page. The endpoint must already
+ * be configured. Short IN transfers are reported through actual. */
+int usb_hcd_bulk(struct usb_hcd_device *,uint8_t endpoint,void *buffer,
+                 size_t length,size_t *actual,uint32_t timeout_ms);
 /* One outstanding interrupt IN transfer per endpoint. Buffer stays owned by
  * the caller until its callback. Transfers are limited to 4096 bytes. */
 int usb_hcd_interrupt_submit(struct usb_hcd_device *,uint8_t endpoint,

@@ -4,7 +4,7 @@
 enum block_table { BLOCK_TABLE_NONE, BLOCK_TABLE_MBR, BLOCK_TABLE_GPT };
 enum { BLOCK_ID_WRITABLE=1, BLOCK_ID_FLUSH=2, BLOCK_ID_BACKUP=4,
        BLOCK_ID_DEGRADED=8, BLOCK_ID_CONFLICT=16, BLOCK_ID_INSTALLABLE=32,
-       BLOCK_ID_INSTALL_SOURCE=64 };
+       BLOCK_ID_INSTALL_SOURCE=64, BLOCK_ID_OFFLINE=128 };
 /* UUID bytes follow the on-disk GPT encoding. Zero means unavailable. */
 struct block_identity {
     uint8_t disk_uuid[16], type_uuid[16], partition_uuid[16];

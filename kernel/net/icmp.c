@@ -13,29 +13,33 @@ struct echo_slot {
     int error;
     unsigned timeout;
 };
-static struct echo_slot probes[ECHO_SLOTS];
-static uint32_t serial;
-static uint64_t last_error;
-static bool sent_error;
+struct icmp_state {
+struct echo_slot probes[ECHO_SLOTS];
+uint32_t serial;
+uint64_t last_error;
+bool sent_error;
 
+};
+static struct icmp_state states[NET_MAX_INTERFACES];
+#define S (states[net_current_index()])
 void n_echo_reset(void) {
-    n_zero(probes,sizeof probes);
-    serial=0;last_error=0;sent_error=false;
+    n_zero(S.probes,sizeof S.probes);
+    S.serial=0;S.last_error=0;S.sent_error=false;
 }
 static struct echo_slot *probe_at(int h) {
-    return h>=0 && (unsigned)h<ECHO_SLOTS && probes[h].used?&probes[h]:NULL;
+    return h>=0 && (unsigned)h<ECHO_SLOTS && S.probes[h].used?&S.probes[h]:NULL;
 }
-int net_echo_start(uint32_t address,unsigned timeout) {
+static int local_net_echo_start(uint32_t address,unsigned timeout) {
     if(!net_ready())return -N_ENETDOWN;
     if(!address || address==NET_BROADCAST || (address>>28)>=14 ||
        (!net_is_loopback(address) && (address>>24)==0) ||
        !timeout || timeout>10U*NET_HZ)return -N_EINVAL;
     if(!net_is_loopback(address) && !net_cfg.address)return -N_ENETUNREACH;
     unsigned i=0;
-    while(i<ECHO_SLOTS && probes[i].used)i++;
+    while(i<ECHO_SLOTS && S.probes[i].used)i++;
     if(i==ECHO_SLOTS)return -N_ENOBUFS;
-    uint32_t cookie=++serial;
-    struct echo_slot *s=&probes[i];
+    uint32_t cookie=++S.serial;
+    struct echo_slot *s=&S.probes[i];
     *s=(struct echo_slot){.used=true,.id=(uint16_t)(0x4b00U+i),
         .sequence=(uint16_t)cookie,.destination=address,.cookie=cookie,
         .started=net_ticks,.timeout=timeout};
@@ -48,7 +52,7 @@ int net_echo_start(uint32_t address,unsigned timeout) {
     if(rc<0) { s->used=false;return rc; }
     return (int)i;
 }
-int net_echo_result(int h,struct net_echo_reply *reply) {
+static int local_net_echo_result(int h,struct net_echo_reply *reply) {
     struct echo_slot *s=probe_at(h);
     if(!s)return -N_EBADF;
     if(!reply)return -N_EINVAL;
@@ -59,7 +63,7 @@ int net_echo_result(int h,struct net_echo_reply *reply) {
     if(s->error)return s->error;
     return net_ticks-s->started>=s->timeout?-N_ETIMEDOUT:-N_EAGAIN;
 }
-void net_echo_cancel(int h) {
+static void local_net_echo_cancel(int h) {
     struct echo_slot *s=probe_at(h);if(s)s->used=false;
 }
 void n_echo_input(uint32_t src,uint32_t dst,uint8_t ttl,const uint8_t *p,size_t n) {
@@ -96,7 +100,7 @@ void n_echo_input(uint32_t src,uint32_t dst,uint8_t ttl,const uint8_t *p,size_t 
         }
         if(ip[9]!=1 || quoted[0]!=8 || quoted[1])return;
         for(unsigned i=0;i<ECHO_SLOTS;i++) {
-            struct echo_slot *s=&probes[i];
+            struct echo_slot *s=&S.probes[i];
             if(!s->used || s->done || s->error || s->destination!=n_get32(ip+16) ||
                s->id!=n_get16(quoted+4) || s->sequence!=n_get16(quoted+6))continue;
             s->error=p[0]==11?-N_ETIMEDOUT:p[1]==4?-N_EMSGSIZE:
@@ -108,7 +112,7 @@ void n_echo_input(uint32_t src,uint32_t dst,uint8_t ttl,const uint8_t *p,size_t 
     if(p[0]!=0 || p[1] || n!=8+ECHO_DATA || n_get32(p+8)!=UINT32_C(0x4b504e47))return;
     uint16_t id=n_get16(p+4);
     for(unsigned i=0;i<ECHO_SLOTS;i++) {
-        struct echo_slot *s=&probes[i];
+        struct echo_slot *s=&S.probes[i];
         if(!s->used || s->done || s->error || s->id!=id || s->sequence!=n_get16(p+6) ||
            s->cookie!=n_get32(p+12) || s->destination!=src ||
            net_ticks-s->started>=s->timeout)continue;
@@ -122,10 +126,34 @@ void n_echo_input(uint32_t src,uint32_t dst,uint8_t ttl,const uint8_t *p,size_t 
  * Bound error generation to ten packets per second. */
 void n_icmp_port_unreachable(uint32_t src,const uint8_t *ip,size_t header,
                              const uint8_t *payload,size_t length) {
-    if(header>60 || length<8 || (sent_error && net_ticks-last_error<NET_HZ/10))return;
+    if(header>60 || length<8 || (S.sent_error && net_ticks-S.last_error<NET_HZ/10))return;
     uint8_t packet[8+60+8];n_zero(packet,8);
     packet[0]=3;packet[1]=3;
     n_copy(packet+8,ip,header);n_copy(packet+8+header,payload,8);
     size_t total=8+header+8;n_put16(packet+2,n_checksum(packet,total));
-    if(n_ip_send(1,src,packet,total)==0) { sent_error=true;last_error=net_ticks; }
+    if(n_ip_send(1,src,packet,total)==0) { S.sent_error=true;S.last_error=net_ticks; }
+}
+
+/* Echo handles encode the interface and slot, allowing independent probes on
+ * multiple links. Restoring the context also makes nested DNS operations safe. */
+int net_echo_start(uint32_t dst,unsigned timeout) {
+    unsigned saved=net_current_index();
+    int iface=net_route4(dst);if(iface<0)return iface;
+    if(net_context_select((unsigned)iface)<0)return -N_ENETUNREACH;
+    int h=local_net_echo_start(dst,timeout);
+    (void)net_context_select(saved);
+    return h<0?h:iface*(int)ECHO_SLOTS+h;
+}
+int net_echo_result(int h,struct net_echo_reply *reply) {
+    if(h<0)return -N_EBADF;
+    unsigned saved=net_current_index();
+    if(net_context_select((unsigned)h/ECHO_SLOTS)<0)return -N_EBADF;
+    int rc=local_net_echo_result(h%ECHO_SLOTS,reply);
+    (void)net_context_select(saved);return rc;
+}
+void net_echo_cancel(int h) {
+    if(h<0)return;
+    unsigned saved=net_current_index();
+    if(!net_context_select((unsigned)h/ECHO_SLOTS))local_net_echo_cancel(h%ECHO_SLOTS);
+    (void)net_context_select(saved);
 }

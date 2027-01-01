@@ -1,8 +1,8 @@
 #ifndef KILONS_IRQ_GUARD_H
 #define KILONS_IRQ_GUARD_H
 #include <stdint.h>
-/* UP kernel only: this prevents interrupt reentry, NOT SMP concurrency.
- * Always restore the caller's original IF instead of blindly enabling IRQs. */
+/* Local interrupt masking only. Shared kernel state additionally requires
+ * the dispatcher lock or a subsystem spinlock. Restore the original IF. */
 static inline uint64_t kilons_irq_save(void) {
 #ifdef KILONS_HOST_TEST
     return 0;

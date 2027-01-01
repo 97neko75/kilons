@@ -13,7 +13,7 @@ option(KILONS_QT_HOST_VIRGL "Test the Qt OpenGL path with host virglrenderer" OF
 if(KILONS_QT_HOST_TEST)
     set(KILONS_QT_VIRGL_DEFAULT OFF)
 else()
-    set(KILONS_QT_VIRGL_DEFAULT ON)
+    set(KILONS_QT_VIRGL_DEFAULT OFF)
 endif()
 option(KILONS_QT_VIRGL "Enable the kilons virgl OpenGL platform context" ${KILONS_QT_VIRGL_DEFAULT})
 

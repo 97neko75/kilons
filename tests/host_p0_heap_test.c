@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/mman.h>
 
@@ -15,6 +16,18 @@ static uint64_t mapped[PAGES];
 static bool busy[PAGES];
 static unsigned allocations, free_count;
 static unsigned fail_at;
+static void *heap_worker(void *arg) {
+    uintptr_t id=(uintptr_t)arg+1;
+    for(unsigned round=0;round<3000;round++) {
+        unsigned char *p=kmalloc(64+(round%7)*16);
+        assert(p);
+        p[0]=(unsigned char)id;
+        p[63]=(unsigned char)round;
+        assert(p[0]==(unsigned char)id && p[63]==(unsigned char)round);
+        assert(kfree(p));
+    }
+    return NULL;
+}
 uint64_t page_alloc(void){
     if(++allocations==fail_at)return 0;
     for(unsigned i=0;i<PAGES;i++)if(!busy[i]) {
@@ -112,6 +125,10 @@ int main(void){
     p=kmalloc(48);
     assert(p && !kfree((char *)p+16));
     assert(kfree(p) && heap_validate());
+    pthread_t workers[6];
+    for(unsigned i=0;i<6;i++)assert(!pthread_create(&workers[i],NULL,heap_worker,(void *)(uintptr_t)i));
+    for(unsigned i=0;i<6;i++)assert(!pthread_join(workers[i],NULL));
+    assert(!heap_used_bytes() && heap_validate());
     assert(munmap(mapping,65536)==0);
     puts("P0 heap init rollback / alloc-free / coalescing / fragmentation PASS");
     return 0;

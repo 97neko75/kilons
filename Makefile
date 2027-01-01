@@ -26,10 +26,20 @@ INITRAMFS_KILOFS := $(BUILD)/initramfs.kilofs
 INITRAMFS_BLOCKS ?= 256
 ROOTFS ?= $(BUILD)/rootfs.kilofs
 TEST_ROOTFS := $(BUILD)/rootfs-test.kilofs
-BLOCKS ?= 8192
+NATIVE_PORTAGE ?= 0
+NATIVE_DBUS ?= 0
+NATIVE_QT_DBUS ?= 0
+BLOCKS ?= $(if $(filter 1,$(NATIVE_PORTAGE)),32768,16384)
 TEST_BLOCKS ?= 16384
 NET_SRCS := kernel/net/ipv6.c kernel/net/core.c kernel/net/tcp.c kernel/net/udp.c kernel/net/dhcp.c kernel/net/dns.c kernel/net/icmp.c
-OBJS := $(BUILD)/pcnet.o $(BUILD)/usb_host.o $(BUILD)/xhci.o $(BUILD)/usb_hid.o $(BUILD)/smp.o $(BUILD)/ahci.o $(BUILD)/nvme.o $(BUILD)/smp_topology.o $(BUILD)/madt.o $(BUILD)/pci.o $(BUILD)/e1000.o $(patsubst kernel/net/%.c,$(BUILD)/net_%.o,$(NET_SRCS)) $(BUILD)/user_signal.o $(BUILD)/wall_clock.o $(BUILD)/fpu.o $(BUILD)/boot.o $(BUILD)/limine.o $(BUILD)/kernel.o $(BUILD)/console.o $(BUILD)/serial.o $(BUILD)/physical.o $(BUILD)/keyboard.o $(BUILD)/interrupt.o $(BUILD)/interrupt_stubs.o $(BUILD)/virtual.o $(BUILD)/heap.o $(BUILD)/tss.o $(BUILD)/process.o $(BUILD)/block.o $(BUILD)/boot_module.o $(BUILD)/ata_pio.o $(BUILD)/fat32_vfs.o $(BUILD)/ramfs.o $(BUILD)/vfs.o $(BUILD)/power.o $(BUILD)/ring3.o $(BUILD)/exec_args.o $(BUILD)/ring3_entry.o $(BUILD)/posix.o $(BUILD)/record_lock.o
+OBJS := $(BUILD)/exfat_vfs.o $(BUILD)/iso9660_vfs.o $(BUILD)/pcnet.o $(BUILD)/usb_host.o $(BUILD)/xhci.o $(BUILD)/usb_hid.o $(BUILD)/smp.o $(BUILD)/ahci.o $(BUILD)/nvme.o $(BUILD)/smp_topology.o $(BUILD)/madt.o $(BUILD)/pci.o $(BUILD)/e1000.o $(patsubst kernel/net/%.c,$(BUILD)/net_%.o,$(NET_SRCS)) $(BUILD)/user_signal.o $(BUILD)/wall_clock.o $(BUILD)/fpu.o $(BUILD)/boot.o $(BUILD)/limine.o $(BUILD)/kernel.o $(BUILD)/console.o $(BUILD)/serial.o $(BUILD)/physical.o $(BUILD)/keyboard.o $(BUILD)/interrupt.o $(BUILD)/interrupt_stubs.o $(BUILD)/virtual.o $(BUILD)/heap.o $(BUILD)/tss.o $(BUILD)/process.o $(BUILD)/block.o $(BUILD)/boot_module.o $(BUILD)/ata_pio.o $(BUILD)/fat32_vfs.o $(BUILD)/ramfs.o $(BUILD)/vfs.o $(BUILD)/power.o $(BUILD)/ring3.o $(BUILD)/exec_args.o $(BUILD)/ring3_entry.o $(BUILD)/posix.o $(BUILD)/record_lock.o
+# Assembly routines shared by GCC and the freestanding TinyCC kernel build.
+OBJS_EXTRA := $(BUILD)/fpu_clear.o $(BUILD)/tcc_atomics.o $(BUILD)/scheduler.o $(BUILD)/context.o
+OBJS += $(OBJS_EXTRA)
+$(BUILD)/fpu_clear.o: boot/amd64/fpu_clear.S | $(BUILD)
+	$(CC) $(ASFLAGS) -c $< -o $@
+$(BUILD)/tcc_atomics.o: boot/amd64/tcc_atomics.S | $(BUILD)
+	$(CC) $(ASFLAGS) -c $< -o $@
 .PHONY: all clean iso run run-fat32
 all: $(BUILD)/kilons.elf
 $(BUILD):
@@ -118,7 +128,11 @@ $(BUILD)/kilons-ata.iso: private IMAGE_ROOT := $(ROOTFS)
 $(BUILD)/kilons-ata.iso: private ISO_DIR := $(BUILD)/iso-ata
 $(BUILD)/kilons-ata.iso: private LIMINE_CONFIG := boot/limine/persistent-test.conf
 $(BUILD)/kilons-ata.iso: $(BUILD)/kilons.elf $(ROOTFS) boot/limine/persistent-test.conf
-$(BUILD)/kilons.iso $(BUILD)/kilons-test.iso $(BUILD)/kilons-ata.iso $(BUILD)/kilons-ahci.iso $(BUILD)/kilons-nvme.iso $(BUILD)/kilons-ahci-part.iso $(BUILD)/kilons-nvme-part.iso: $(INITRAMFS_KILOFS) $(LIMINE_READY) $(LIMINE_CONFIG) kernel/drivers/console_font.LICENSE tools/unicode/UNICODE-LICENSE.txt vendor/freetype/FTL.TXT vendor/freetype/LICENSE.TXT vendor/fonts/LICENSE.txt Makefile
+$(BUILD)/kilons-fs-test.iso: private IMAGE_ROOT := $(TEST_ROOTFS)
+$(BUILD)/kilons-fs-test.iso: private ISO_DIR := $(BUILD)/iso-fs-test
+$(BUILD)/kilons-fs-test.iso: private LIMINE_CONFIG := boot/limine/fs-write-test.conf
+$(BUILD)/kilons-fs-test.iso: $(BUILD)/kilons-test.elf $(TEST_ROOTFS) boot/limine/fs-write-test.conf
+$(BUILD)/kilons.iso $(BUILD)/kilons-test.iso $(BUILD)/kilons-ata.iso $(BUILD)/kilons-ahci.iso $(BUILD)/kilons-nvme.iso $(BUILD)/kilons-ahci-part.iso $(BUILD)/kilons-nvme-part.iso $(BUILD)/kilons-ahci-ro.iso $(BUILD)/kilons-nvme-ro.iso $(BUILD)/kilons-fs-test.iso: $(INITRAMFS_KILOFS) $(LIMINE_READY) $(LIMINE_CONFIG) kernel/drivers/console_font.LICENSE tools/unicode/UNICODE-LICENSE.txt vendor/freetype/FTL.TXT vendor/freetype/LICENSE.TXT vendor/fonts/LICENSE.txt Makefile
 	@command -v xorriso >/dev/null || (echo 'xorriso is required' && exit 1)
 	rm -rf -- $(ISO_DIR)
 	mkdir -p $(ISO_LIMINE_DIR) $(ISO_BOOT_DIR) $(ISO_DIR)/EFI/BOOT
@@ -189,6 +203,47 @@ run-fat32: iso
 clean:
 	rm -rf $(BUILD)
 
+# Optional freestanding TinyCC kernel. Normal releases continue to use CC.
+# The host compiler bootstraps TinyCC and assembles the .S files. The C
+# translation units in the separate kernel directory are compiled by TinyCC.
+HOSTCC ?= cc
+TCC_KERNEL_DIR := $(abspath $(BUILD)/tcc-kernel)
+TCC_HOST := $(abspath $(BUILD)/kilons-tcc-host)
+$(TCC_HOST): ports/tinycc/tcc.c $(wildcard ports/tinycc/*.[ch] ports/tinycc/*.def) | $(BUILD)
+	$(HOSTCC) -std=gnu11 -O2 -Iports/tinycc ports/tinycc/tcc.c -o $@ -lm -ldl -pthread
+
+.PHONY: tcc-kernel check-tcc-kernel check-tcc-kernel-guest
+tcc-kernel: $(TCC_HOST)
+	KILONS_TCC="$(TCC_HOST)" KILONS_HOST_CC="$(HOSTCC)" \
+	  $(MAKE) -B BUILD="$(TCC_KERNEL_DIR)" CC="$(CURDIR)/tools/tcc/kernel-cc.py" \
+	  "$(TCC_KERNEL_DIR)/kilons.elf" "$(TCC_KERNEL_DIR)/kilons-test.elf"
+
+check-tcc-kernel: tcc-kernel
+	KILONS_TCC="$(TCC_HOST)" KILONS_HOST_CC="$(HOSTCC)" \
+	  tools/tcc/kernel-cc.py -c tests/tcc_kernel_probe.c -o "$(TCC_KERNEL_DIR)/probe.o"
+	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/host_tcc_kernel_test.c \
+	  "$(TCC_KERNEL_DIR)/probe.o" "$(TCC_KERNEL_DIR)/tcc_atomics.o" -o "$(TCC_KERNEL_DIR)/probe-test"
+	"$(TCC_KERNEL_DIR)/probe-test"
+	python3 -B tools/tcc/check-kernel-codegen.py --dir "$(TCC_KERNEL_DIR)" --compiler "$(TCC_HOST)"
+
+# Build a diagnostic ISO using the ordinary, already generated test rootfs.
+check-tcc-kernel-guest: check-tcc-kernel test-iso
+	python3 -B tools/tcc/make-kernel-iso.py --build "$(BUILD)" --kernel "$(TCC_KERNEL_DIR)/kilons-test.elf" --output "$(BUILD)/kilons-tcc-test.iso"
+	python3 -B tests/qemu_core_test.py --diagnostic --boot-only "$(BUILD)/kilons-tcc-test.iso"
+	python3 -B tests/qemu_musl_test.py "$(BUILD)/kilons-tcc-test.iso" tccselfcheck
+
+.PHONY: iso-tcc-kernel run-tcc-kernel
+# A normal boot image with the TinyCC-built kernel and the release rootfs.
+iso-tcc-kernel: tcc-kernel iso
+	python3 -B tools/tcc/make-kernel-iso.py --build "$(BUILD)" --stage iso --kernel "$(TCC_KERNEL_DIR)/kilons.elf" --output "$(BUILD)/kilons-tcc.iso"
+
+run-tcc-kernel: iso-tcc-kernel
+	qemu-system-x86_64 -cdrom "$(BUILD)/kilons-tcc.iso" -m 512M -serial stdio -display gtk -no-reboot
+
+.PHONY: check-tcc-self
+check-tcc-self: test-iso
+	python3 -B tests/qemu_musl_test.py "$(BUILD)/kilons-test.iso" tccselfcheck
+
 $(BUILD)/exec_args.o: kernel/process/exec_args.c kernel/include/kilons/exec_args.h include/exec_limits.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/ring3.o: kernel/arch/amd64/ring3.c include/signal_numbers.h kernel/include/kilons/exec_args.h kernel/include/kilons/memory.h include/exec_limits.h include/internet_socket.h include/local_socket.h include/posix_io.h kernel/include/kilons/posix.h kernel/include/kilons/process.h kernel/include/kilons/ring3.h kernel/include/kilons/user_signal.h | $(BUILD)
@@ -210,11 +265,11 @@ USER_CFLAGS := -D_GNU_SOURCE -ffunction-sections -fdata-sections -std=c11 -O2 -W
 check: all
 	$(CC) -std=c11 -Wall -Wextra -Werror -Ikernel/include -DKILONS_HOST_TEST tests/process_state_test.c kernel/process/process.c -o $(BUILD)/process_state_test
 	./$(BUILD)/process_state_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_filesystem_block_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_filesystem_block_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_filesystem_block_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_filesystem_block_test
 	./$(BUILD)/host_filesystem_block_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_vfs_path_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_vfs_path_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_vfs_path_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_vfs_path_test
 	./$(BUILD)/host_vfs_path_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include -DKILONS_HOST_TEST tests/host_posix_io_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_posix_io_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include -DKILONS_HOST_TEST tests/host_posix_io_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_posix_io_test
 	./$(BUILD)/host_posix_io_test
 	python3 tests/check_elf.py
 	python3 tests/check_instruction_set.py
@@ -292,7 +347,7 @@ $(BUILD)/kfs_%.o: kernel/filesystem/kilofs/%.c kernel/filesystem/kilofs/internal
 $(BUILD)/kilons.elf $(BUILD)/kilons-test.elf: $(KFS_KERNEL_OBJS)
 .PHONY: check-vfs-kilofs
 check-vfs-kilofs: | $(BUILD)
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_vfs_kilofs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_vfs_kilofs_test
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_vfs_kilofs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_vfs_kilofs_test
 	./$(BUILD)/host_vfs_kilofs_test
 
 # A preformatted disposable image can be attached read-only. If its size is
@@ -317,10 +372,10 @@ LEGACY := demo second fault probe hog quick forkprobe execprobe mapprobe filter 
 INIT_MAIN := signalprobe
 UTILITIES := $(basename $(notdir $(wildcard system/bin/*.c)))
 # Explicitly classify new binaries before exposing them on the boot image.
-BASE_COMMANDS := chown ps top mount umount sudo curl wget tar gzip base32 base64 comm expand find fold grep nl od paste printenv readlink realpath rev seq strings sync tac tr unexpand vi xargs yes basename cat chmod cksum clear cmp cp cut date df dirname echo env false \
+BASE_COMMANDS := audiosrv audiomix memstat chown ps top mount umount sudo curl wget tar gzip base32 base64 comm expand find fold grep nl od paste printenv readlink realpath rev seq strings sync tac tr unexpand vi xargs yes basename cat chmod cksum clear cmp cp cut date df dirname echo env false \
 	dmesg getconf glestest gpu3d head help id ip kilons-install lsblk nslookup ping kdecheck kill kstart knotify-send ln ls mkdir mkfifo mv netprobe printf pwd rm rmdir sleep sort soundctl \
 	stat stty tail tee test touch true tty uname uniq v06check wavplay wavrecord wc
-TEST_COMMANDS := muslcheck corehttpcheck nativecccheck sync24check posix24check p0check intrcheck kregress posixcheck preempt usercheck buscheck kdeactivated kdebuscheck mediacheck dlcheck soak
+TEST_COMMANDS := tccselfcheck tccdyncheck netifcheck audiocheck muslcheck corehttpcheck nativecccheck sync24check posix24check p0check intrcheck kregress posixcheck preempt usercheck buscheck kdeactivated kdebuscheck mediacheck dlcheck dynruntimecheck soak inputcheck smpcheck fswritecheck
 ifneq ($(sort $(BASE_COMMANDS) $(TEST_COMMANDS)),$(sort $(UTILITIES)))
 $(error Classify each system/bin program in BASE_COMMANDS or TEST_COMMANDS)
 endif
@@ -351,7 +406,7 @@ include ports/musl-kilons/build.mk
 # Standalone AMD64 user development files. Install the actual declarations
 # behind the in-tree forwarding headers, so no source checkout is required.
 .PHONY: sysroot
-sysroot: $(BUILD)/libc.a $(BUILD)/crt0.o $(BUILD)/libkilons-gui.a $(BUILD)/libkilons-font.a $(BUILD)/libkilons-cxx.a $(BUILD)/libkilons-virgl.a $(BUILD)/libkilons-gles2.a $(BUILD)/sysroot/.freetype-ready
+sysroot: $(BUILD)/libc.a $(BUILD)/libc.so $(BUILD)/ld-kilons.so.1 $(BUILD)/crt0.o $(BUILD)/libkilons-gui.a $(BUILD)/libkilons-font.a $(BUILD)/libkilons-cxx.a $(BUILD)/libkilons-virgl.a $(BUILD)/libkilons-gles2.a $(BUILD)/libkilons-egl.a $(BUILD)/sysroot/.freetype-ready
 	mkdir -p $(BUILD)/sysroot/usr/include/sys $(BUILD)/sysroot/usr/include/bits $(BUILD)/sysroot/usr/lib
 	cp -a system/libc/include/. $(BUILD)/sysroot/usr/include/
 	cp system/libc/include/bits/*.h $(BUILD)/sysroot/usr/include/bits/
@@ -361,19 +416,27 @@ sysroot: $(BUILD)/libc.a $(BUILD)/crt0.o $(BUILD)/libkilons-gui.a $(BUILD)/libki
 	cp system/libc/include/sys/*.h $(BUILD)/sysroot/usr/include/sys/
 	cp include/sys/virtio_gpu.h $(BUILD)/sysroot/usr/include/sys/
 	mkdir -p $(BUILD)/sysroot/usr/include/GLES2
-	cp ports/gles2/include/GLES2/*.h $(BUILD)/sysroot/usr/include/GLES2/
+	cp ports/gles2/include/GLES2/*.h ports/gles2/include/GLES2/*.inc $(BUILD)/sysroot/usr/include/GLES2/
+	mkdir -p $(BUILD)/sysroot/usr/include/EGL
+	cp ports/egl/include/EGL/*.h $(BUILD)/sysroot/usr/include/EGL/
+	cp $(BUILD)/libkilons-egl.a $(BUILD)/sysroot/usr/lib/
 	cp include/sys/fb.h include/sys/input_event.h include/sys/soundcard.h $(BUILD)/sysroot/usr/include/sys/
 	mkdir -p $(BUILD)/sysroot/usr/include/kilons/gui
 	cp system/gui/graphics.h system/gui/protocol.h system/gui/client.h system/gui/keymap.h system/gui/font.h system/gui/font_catalog.h system/gui/virgl_client.h system/gui/virgl_pipeline.h $(BUILD)/sysroot/usr/include/kilons/gui/
 	cp system/libc/include/time.h $(BUILD)/sysroot/usr/include/
 	cp include/usage_abi.h include/resource_abi.h include/signal_numbers.h include/record_lock.h include/fcntl_flags.h include/internet_socket.h include/local_socket.h include/posix_io.h include/io_limits.h include/terminal.h include/uname_abi.h include/pty_abi.h include/tls_abi.h include/signal_info.h include/block_identity.h include/ucontext_abi.h $(BUILD)/sysroot/usr/include/bits/
-	mkdir -p $(BUILD)/sysroot/usr/include/c++/kilons
-	cp system/cxx/include/* $(BUILD)/sysroot/usr/include/c++/kilons/
+	mkdir -p $(BUILD)/sysroot/usr/include/c++/14
+	cp -a $(CXX_VENDOR)/include/. $(BUILD)/sysroot/usr/include/c++/14/
+	cp -a $(addprefix $(CXX_VENDOR)/libsupc++/,cxxabi.h cxxabi_init_exception.h exception new typeinfo initializer_list compare) $(BUILD)/sysroot/usr/include/c++/14/
 	cp $(BUILD)/libkilons-cxx.a $(BUILD)/sysroot/usr/lib/
+	cp $(BUILD)/libstdcxx/libstdc++.a $(BUILD)/sysroot/usr/lib/
+	cp "$(shell $(CXX) -print-file-name=libgcc.a)" "$(shell $(CXX) -print-file-name=libgcc_eh.a)" $(BUILD)/sysroot/usr/lib/
 	cp $(BUILD)/libc.a $(BUILD)/libkilons-gui.a $(BUILD)/libkilons-font.a $(BUILD)/libkilons-virgl.a $(BUILD)/libkilons-gles2.a $(BUILD)/crt0.o system/init/user.ld $(BUILD)/sysroot/usr/lib/
+	cp $(BUILD)/libc.so $(BUILD)/ld-kilons.so.1 $(BUILD)/sysroot/usr/lib/
 
 .PHONY: check-sysroot
 check-sysroot: sysroot
+	$(CC) $(USER_CFLAGS) -nostdinc -isystem $(BUILD)/sysroot/usr/include -isystem "$(shell $(CC) -print-file-name=include)" -nostdlib -static -no-pie -Wl,--gc-sections,--build-id=none -Wl,-T,$(BUILD)/sysroot/usr/lib/user.ld tests/egl_sysroot.c $(BUILD)/sysroot/usr/lib/crt0.o $(BUILD)/sysroot/usr/lib/libkilons-egl.a $(BUILD)/sysroot/usr/lib/libkilons-gles2.a $(BUILD)/sysroot/usr/lib/libc.a -o $(BUILD)/sysroot-egl.elf
 	$(CC) $(USER_CFLAGS) -nostdinc -isystem $(BUILD)/sysroot/usr/include -isystem "$(shell $(CC) -print-file-name=include)" $(USER_LINK) tests/media_sysroot.c $(BUILD)/sysroot/usr/lib/crt0.o $(BUILD)/sysroot/usr/lib/libc.a -o $(BUILD)/sysroot-media.elf
 	$(CC) $(USER_CFLAGS) -nostdinc -isystem $(BUILD)/sysroot/usr/include -isystem "$(shell $(CC) -print-file-name=include)" -nostdlib -static -no-pie -Wl,--gc-sections,--build-id=none -Wl,-T,$(BUILD)/sysroot/usr/lib/user.ld tests/virgl_client_sysroot.c $(BUILD)/sysroot/usr/lib/crt0.o $(BUILD)/sysroot/usr/lib/libkilons-virgl.a $(BUILD)/sysroot/usr/lib/libc.a -o $(BUILD)/sysroot-virgl.elf
 	$(CC) $(USER_CFLAGS) -nostdinc -isystem $(BUILD)/sysroot/usr/include -isystem "$(shell $(CC) -print-file-name=include)" -nostdlib -static -no-pie -Wl,--gc-sections,--build-id=none -Wl,-T,$(BUILD)/sysroot/usr/lib/user.ld system/bin/posixcheck.c $(BUILD)/sysroot/usr/lib/crt0.o $(BUILD)/sysroot/usr/lib/libc.a -o $(BUILD)/sysroot-posixcheck.elf
@@ -399,6 +462,7 @@ $(BUILD)/user_kstart.elf: system/kde/desktop_entry.c system/kde/application_acti
 $(BUILD)/user_kdecheck.elf: system/kde/dbus_wire.c system/kde/service.c system/kde/dbus_wire.h system/kde/service.h
 $(BUILD)/user_knotify-send.elf: system/kde/dbus_wire.c system/kde/service.c system/kde/dbus_wire.h system/kde/service.h
 $(BUILD)/user_kdeactivated.elf $(BUILD)/user_kdebuscheck.elf: system/kde/dbus_wire.c system/kde/service.c system/kde/dbus_wire.h system/kde/service.h
+$(BUILD)/user_audiosrv.elf: system/audio/mix.c system/audio/mix.h system/audio/service.h
 $(BUILD)/user_wavplay.elf $(BUILD)/user_wavrecord.elf: system/audio/wav.c system/audio/wav.h include/sys/soundcard.h
 $(BUILD)/user_gpu3d.elf: system/gui/virgl_triangle.c system/gui/virgl_triangle.h system/gui/virgl_client.h system/gui/virgl_pipeline.h $(BUILD)/libkilons-virgl.a
 $(BUILD)/user_glestest.elf: private USER_CFLAGS += -Iports/gles2/include
@@ -416,15 +480,17 @@ $(BUILD)/tcc-runtime/%.o: ports/tinycc/lib/%.c | $(BUILD)
 $(BUILD)/tcc-runtime/alloca86_64.o: ports/tinycc/lib/alloca86_64.S | $(BUILD)
 	mkdir -p $(BUILD)/tcc-runtime
 	$(CC) -m64 -c $< -o $@
-$(BUILD)/libtcc1.a: $(BUILD)/tcc-runtime/va_list.o $(BUILD)/tcc-runtime/alloca86_64.o
+$(BUILD)/libtcc1.a: $(BUILD)/tcc-runtime/va_list.o $(BUILD)/tcc-runtime/kilons_float.o $(BUILD)/tcc-runtime/alloca86_64.o
 	$(AR) rcs $@ $^
 # Stage the same public SDK used by the cross build for use inside the guest.
-$(BUILD)/native-sdk-ready: $(BUILD)/libtcc1.a $(BUILD)/libc.a $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a $(MUSL_PUBLIC_HEADERS) system/init/user.ld $(wildcard ports/tinycc/kilons-include/*.h) | sysroot
+$(BUILD)/native-sdk-ready: Makefile $(BUILD)/libtcc1.a $(BUILD)/libc.a $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a $(MUSL_PUBLIC_HEADERS) system/init/user.ld $(wildcard ports/tinycc/kilons-include/*.h) | sysroot
 	rm -rf -- $(BUILD)/native-sdk
 	mkdir -p $(BUILD)/native-sdk/usr/include $(BUILD)/native-sdk/usr/lib/tcc/include $(BUILD)/native-sdk/usr/lib
 	cp -a $(BUILD)/sysroot/usr/include/. $(BUILD)/native-sdk/usr/include/
 	cp ports/tinycc/kilons-include/*.h $(BUILD)/native-sdk/usr/lib/tcc/include/
-	cp $(BUILD)/libc.a $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a system/init/user.ld $(BUILD)/native-sdk/usr/lib/
+	cp $(BUILD)/libc.a $(BUILD)/libc.so $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a system/init/user.ld $(BUILD)/native-sdk/usr/lib/
+	mkdir -p $(BUILD)/native-sdk/lib
+	cp $(BUILD)/libstdcxx/libstdc++.a $(BUILD)/sysroot/usr/lib/libgcc.a $(BUILD)/sysroot/usr/lib/libgcc_eh.a $(BUILD)/native-sdk/usr/lib/
 	cp $(BUILD)/libtcc1.a $(BUILD)/native-sdk/usr/lib/tcc/
 	cp ports/tinycc/COPYING ports/tinycc/RELICENSING $(BUILD)/native-sdk/usr/lib/tcc/
 	touch $@
@@ -434,22 +500,25 @@ PKSH_SRC := system/shell/trap.c system/shell/pksh.c system/shell/script.c system
 $(BUILD)/user_pksh.elf: $(PKSH_SRC) system/shell/shell.h kernel/include/kilons/version.h $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
 	$(CC) $(USER_CFLAGS) -Isystem/libc/include -Iports/musl-kilons/include $(USER_LINK) $(PKSH_SRC) $(BUILD)/crt0.o $(BUILD)/libc.a -o $@
 # Static C++ ABI support. Exceptions and RTTI require an additional runtime.
-$(BUILD)/cxx/runtime.o: system/cxx/runtime.cpp $(wildcard system/cxx/include/*) $(MUSL_PUBLIC_HEADERS) | $(BUILD)
-	mkdir -p $(BUILD)/cxx
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pie -m64 -mno-red-zone -mno-avx -mno-mmx -Isystem/cxx/include -Isystem/libc/include -Iports/musl-kilons/include -c $< -o $@
-$(BUILD)/libkilons-cxx.a: $(BUILD)/cxx/runtime.o
-	$(AR) rcs $@ $^
+# Native GCC 14 libstdc++ and libsupc++ (all translation units rebuilt from source).
+CXX_VENDOR := vendor/libstdcxx-kilons
+CXX_INPUTS := $(shell find $(CXX_VENDOR) -type f) ports/libstdcxx-kilons-build.py
+CXX_INC := -I$(CXX_VENDOR)/include/x86_64-kilons -I$(CXX_VENDOR)/include -I$(CXX_VENDOR)/libsupc++
+CXX_FLAGS := -std=c++20 -O2 -Wall -Wextra -fno-pie -m64 -mno-red-zone -mno-avx -mno-mmx -ffunction-sections -fdata-sections -funwind-tables -fasynchronous-unwind-tables -nostdinc $(CXX_INC) -isystem system/libc/include -isystem ports/musl-kilons/include -isystem "$(shell $(CXX) -print-file-name=include)"
+CXX_LINK := $(USER_LINK) -Wl,--eh-frame-hdr
+$(BUILD)/libstdcxx/libstdc++.a: $(CXX_INPUTS) | $(BUILD)
+	python3 ports/libstdcxx-kilons-build.py --build $(BUILD) --cc "$(CC)" --cxx "$(CXX)" --ar "$(AR)"
+$(BUILD)/libkilons-cxx.a: $(BUILD)/libstdcxx/libstdc++.a
+	cp $< $@
 .PHONY: cxx check-cxx
-cxx: $(BUILD)/libkilons-cxx.a
-check-cxx: cxx $(BUILD)/crt0.o $(BUILD)/libc.a
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pie -m64 -mno-red-zone -mno-avx -mno-mmx -Isystem/cxx/include -Isystem/libc/include -Iports/musl-kilons/include -c tests/cxx_smoke.cpp -o $(BUILD)/cxx/smoke.o
-	$(CXX) $(USER_LINK) $(BUILD)/cxx/smoke.o $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a $(BUILD)/libc.a -o $(BUILD)/cxx/smoke.elf
-	readelf -sW $(BUILD)/cxx/smoke.elf | grep -q __init_array_start
-	@echo "C++ static target link PASS"
+cxx: $(BUILD)/libstdcxx/libstdc++.a
+check-cxx: cxx $(BUILD)/user_cxxcheck.elf
+	readelf -lW $(BUILD)/user_cxxcheck.elf | grep -q GNU_EH_FRAME
+	readelf -sW $(BUILD)/user_cxxcheck.elf | grep -q __cxa_throw
 TEST_PROGRAMS += cxxcheck
 USER_ROOTFS_ELFS += $(BUILD)/user_cxxcheck.elf
-$(BUILD)/user_cxxcheck.elf: tests/cxx_smoke.cpp $(BUILD)/crt0.o $(BUILD)/libc.a $(BUILD)/libkilons-cxx.a $(wildcard system/cxx/include/*)
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pie -m64 -mno-red-zone -mno-avx -mno-mmx -Isystem/cxx/include -Isystem/libc/include -Iports/musl-kilons/include $(USER_LINK) $< $(BUILD)/crt0.o $(BUILD)/libkilons-cxx.a $(BUILD)/libc.a -o $@
+$(BUILD)/user_cxxcheck.elf: tests/cxx_smoke.cpp $(BUILD)/crt0.o $(BUILD)/libc.a $(BUILD)/libstdcxx/libstdc++.a system/init/user.ld
+	$(CXX) $(CXX_FLAGS) $(CXX_LINK) $< $(BUILD)/crt0.o -Wl,--start-group $(BUILD)/libstdcxx/libstdc++.a $(BUILD)/libc.a -lgcc -lgcc_eh -Wl,--end-group -o $@
 $(BUILD)/user_knotify.elf: system/services/knotify.c kernel/include/kilons/version.h system/kde/dbus_wire.c system/kde/notification.c system/kde/dbus_wire.h system/kde/notification.h $(BUILD)/libkilons-gui.a $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
 	$(CC) $(USER_CFLAGS) -Isystem/libc/include -Iports/musl-kilons/include $(USER_LINK) system/services/knotify.c system/kde/dbus_wire.c system/kde/notification.c $(BUILD)/crt0.o $(BUILD)/libkilons-gui.a $(BUILD)/libc.a -o $@
 $(BUILD)/user_kstatushost.elf: system/services/kstatushost.c system/kde/dbus_wire.c system/kde/service.c system/kde/dbus_wire.h system/kde/service.h $(GUI_HEADERS) $(BUILD)/libkilons-gui.a $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
@@ -516,9 +585,15 @@ check-libgen: $(BUILD)/libc.a
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/host_libgen_test.c $(BUILD)/host_basename.o $(BUILD)/host_dirname.o $(BUILD)/host_strcasecmp.o $(BUILD)/host_strncasecmp.o -o $(BUILD)/host_libgen_test
 	$(BUILD)/host_libgen_test
 
-BASE_INSTALL := /etc/ssl/cert.pem=+vendor/ca-certificates/cacert.pem /usr/share/licenses/bearssl.txt=+vendor/bearssl/LICENSE.txt /usr/share/licenses/ca-MPL-2.0.txt=+vendor/ca-certificates/LICENSE-MPL-2.0 /usr/share/licenses/zlib.txt=+vendor/zlib-inflate/LICENSE /etc/passwd=+system/etc/passwd /etc/group=+system/etc/group /etc/sudoers=+system/etc/sudoers $(KDE_DATA) $(DESKTOP_INSTALL) /sbin/init=$(BUILD)/user_init.elf /bin/sh=$(BUILD)/user_pksh.elf \
+BASE_INSTALL := /usr/share/licenses/libiberty-GPL-2.0.txt=+vendor/libstdcxx-kilons/libiberty/COPYING /usr/share/licenses/libiberty-LGPL-2.1.txt=+vendor/libstdcxx-kilons/libiberty/COPYING.LIB /usr/share/licenses/gcc-GPL-3.0.txt=+vendor/libstdcxx-kilons/COPYING3 /usr/share/licenses/gcc-runtime.txt=+vendor/libstdcxx-kilons/COPYING.RUNTIME /etc/ssl/cert.pem=+vendor/ca-certificates/cacert.pem /usr/share/licenses/bearssl.txt=+vendor/bearssl/LICENSE.txt /usr/share/licenses/ca-MPL-2.0.txt=+vendor/ca-certificates/LICENSE-MPL-2.0 /usr/share/licenses/zlib.txt=+vendor/zlib-inflate/LICENSE /etc/passwd=+system/etc/passwd /etc/group=+system/etc/group /etc/sudoers=+system/etc/sudoers $(KDE_DATA) $(DESKTOP_INSTALL) /sbin/init=$(BUILD)/user_init.elf /bin/sh=$(BUILD)/user_pksh.elf \
 	$(FONT_INSTALL) \
 	/bin/tcc=$(BUILD)/user_tcc.elf /bin/pksh=@/bin/sh $(foreach p,$(BASE_COMMANDS) $(GUI_PROGRAMS) $(SERVICE_PROGRAMS),/bin/$(p)=$(BUILD)/user_$(p).elf) --setuid /bin/ip 1000 --setuid /bin/sudo 1000
+BASE_INSTALL += /etc/hosts=+system/etc/hosts /lib/libc.so=$(BUILD)/libc.so /lib/ld-kilons.so.1=$(BUILD)/ld-kilons.so.1
+$(BUILD)/plugins/libruntime.so: tests/dynamic_runtime_lib.c | $(BUILD)
+	mkdir -p $(@D)
+	$(CC) -fPIC -nostdlib -shared -Wl,--hash-style=both,-z,now,-z,max-page-size=0x1000,-soname,libruntime.so $< -o $@
+$(BUILD)/dynamic-runtime-test: tests/dynamic_runtime_main.c $(BUILD)/plugins/libruntime.so $(BUILD)/libc.so $(BUILD)/crt0.o
+	$(CC) $(USER_CFLAGS) -Isystem/libc/include -Iports/musl-kilons/include -fPIE -nostdlib -pie -Wl,--hash-style=both,-z,now,-z,max-page-size=0x1000,--dynamic-linker=/lib/ld-kilons.so.1 $(BUILD)/crt0.o $< -L$(BUILD)/plugins -lruntime $(BUILD)/libc.so -o $@
 PLUGIN_FILES := $(BUILD)/plugins/libdep.so $(BUILD)/plugins/libplugin.so $(BUILD)/plugins/libbad.so
 $(BUILD)/plugins/libdep.so: tests/plugin_dep.c | $(BUILD)
 	mkdir -p $(BUILD)/plugins
@@ -528,26 +603,80 @@ $(BUILD)/plugins/libplugin.so: tests/plugin_main.c $(BUILD)/plugins/libdep.so
 $(BUILD)/plugins/libbad.so: tests/plugin_bad.c | $(BUILD)
 	mkdir -p $(BUILD)/plugins
 	$(CC) -m64 -fPIC -fno-stack-protector -ffreestanding -shared -nostdlib -Wl,--hash-style=both,-soname,libbad.so $< -o $@
-TEST_INSTALL := $(BASE_INSTALL) /usr/share/tests/tls-ca.pem=+tests/fixtures/tls/ca.pem /usr/share/tests/core-commands.sh=+tests/core_commands_guest.sh /lib/libdep.so=$(BUILD)/plugins/libdep.so /lib/libplugin.so=$(BUILD)/plugins/libplugin.so /lib/libbad.so=$(BUILD)/plugins/libbad.so $(foreach p,$(TEST_PROGRAMS),/bin/$(p)=$(BUILD)/user_$(p).elf) \
+TEST_INSTALL := $(BASE_INSTALL) /usr/libexec/dynamic-runtime-test=$(BUILD)/dynamic-runtime-test /lib/libruntime.so=$(BUILD)/plugins/libruntime.so /usr/share/tests/tls-ca.pem=+tests/fixtures/tls/ca.pem /usr/share/tests/core-commands.sh=+tests/core_commands_guest.sh /lib/libdep.so=$(BUILD)/plugins/libdep.so /lib/libplugin.so=$(BUILD)/plugins/libplugin.so /lib/libbad.so=$(BUILD)/plugins/libbad.so $(foreach p,$(TEST_PROGRAMS),/bin/$(p)=$(BUILD)/user_$(p).elf) \
 	/bin/test19=@/bin/kregress /bin/stress=@/bin/kregress /usr/share/pksh/features.sh=+tests/pksh_features.sh
 # Optional externally built target SDK staging tree. Import only into the
 # normal rootfs. The diagnostic image and initramfs remain reproducible.
+NATIVE_XWAYLAND ?= 0
+NATIVE_XWAYLAND_TEST ?= 0
+ifeq ($(NATIVE_QT_DBUS),1)
+override NATIVE_DBUS := 1
+endif
+ifeq ($(NATIVE_PORTAGE),1)
+override NATIVE_XWAYLAND := 1
+override NATIVE_DBUS := 1
+endif
+NATIVE_JOBS ?= 4
+.PHONY: native-xwayland
+native-xwayland: $(BUILD)/native-xwayland/.ready
+$(BUILD)/native-xwayland/.ready: ports/xwayland/build.py ports/xwayland/manifest.json $(wildcard ports/xwayland/patches/* ports/xwayland/config/*) ports/xwayland/x11-smoke.c $(BUILD)/native-sdk-ready
+	python3 ports/xwayland/build.py --build "$(BUILD)/native-xwayland" --jobs "$(NATIVE_JOBS)"
+ifeq ($(NATIVE_XWAYLAND),1)
+$(ROOTFS): $(BUILD)/native-xwayland/.ready
+XWAYLAND_STAGE_ARG := --tree "$(BUILD)/native-xwayland/stage"
+ifeq ($(NATIVE_XWAYLAND_TEST),1)
+$(BUILD)/xwayland-test-overlay/usr/share/kilons/xwayland-smoke-on-boot: | $(BUILD)
+	mkdir -p "$(@D)"
+	touch "$@"
+$(ROOTFS): $(BUILD)/xwayland-test-overlay/usr/share/kilons/xwayland-smoke-on-boot
+XWAYLAND_STAGE_ARG += --tree "$(BUILD)/xwayland-test-overlay"
+endif
+endif
+ifeq ($(NATIVE_PORTAGE),1)
+$(BUILD)/native-portage/.ready: ports/portage/build.py ports/portage/stage.py ports/portage/python-setup.local ports/portage/guest-smoke.sh $(wildcard ports/portage/dist/* vendor/portage/*) $(shell find ports/portage/repo -type f) $(BUILD)/native-xwayland/.ready
+	python3 ports/portage/build.py --build "$(BUILD)/native-portage" --jobs "$(NATIVE_JOBS)"
+$(ROOTFS): $(BUILD)/native-portage/.ready
+PORTAGE_STAGE_ARG := --tree "$(BUILD)/native-portage/stage"
+endif
+ifeq ($(NATIVE_DBUS),1)
+$(BUILD)/native-dbus/.ready: ports/kde6/build-dbus.py ports/kde6/dbus-smoke.c ports/kde6/dbus-test.conf $(wildcard ports/kde6/dist/*) $(BUILD)/native-sdk-ready
+	python3 -B ports/kde6/build-dbus.py --build "$(BUILD)/native-dbus" --jobs "$(NATIVE_JOBS)"
+	touch "$@"
+$(ROOTFS): $(BUILD)/native-dbus/.ready
+DBUS_STAGE_ARG := --tree "$(BUILD)/native-dbus/stage"
+endif
+ifeq ($(NATIVE_QT_DBUS),1)
+$(BUILD)/native-qt-dbus/.ready: ports/kde6/build-qt-dbus.sh ports/kde6/qt-dbus/qt-dbus-check.cpp ports/kde6/qt-dbus/CMakeLists.txt ports/qt6/build-qtbase.sh $(BUILD)/native-dbus/.ready
+	KILONS_SDK="$(abspath $(BUILD)/sysroot)" KILONS_DBUS_PREFIX="$(abspath $(BUILD)/native-dbus/prefix)" \
+	  QT_DBUS_OUTPUT="$(abspath $(BUILD)/native-qt-dbus)" JOBS="$(NATIVE_JOBS)" sh ports/kde6/build-qt-dbus.sh
+	touch "$@"
+$(ROOTFS): $(BUILD)/native-qt-dbus/.ready
+QT_DBUS_STAGE_ARG := --tree "$(BUILD)/native-qt-dbus/stage"
+endif
 KDE_STAGING_DIR ?=
 KDE_STAGE_ARG = $(if $(strip $(KDE_STAGING_DIR)),--tree "$(KDE_STAGING_DIR)")
-$(ROOTFS) $(TEST_ROOTFS): $(BUILD)/native-sdk-ready
-$(ROOTFS): vendor/ca-certificates/cacert.pem vendor/bearssl/LICENSE.txt vendor/ca-certificates/LICENSE-MPL-2.0 vendor/zlib-inflate/LICENSE system/etc/passwd system/etc/group system/etc/sudoers $(BASE_ELFS) $(GUI_FONTS) $(KDE_ENTRIES) $(KDE_SCHEMES) $(KDE_SERVICES) $(wildcard vendor/breeze/licenses/*)
-$(ROOTFS): private ENTRIES := $(BASE_INSTALL) --tree "$(BUILD)/native-sdk" $(KDE_STAGE_ARG)
+$(ROOTFS) $(TEST_ROOTFS): $(BUILD)/native-sdk-ready $(BUILD)/libc.so $(BUILD)/ld-kilons.so.1
+$(ROOTFS): system/etc/hosts vendor/libstdcxx-kilons/libiberty/COPYING vendor/libstdcxx-kilons/libiberty/COPYING.LIB vendor/libstdcxx-kilons/COPYING3 vendor/libstdcxx-kilons/COPYING.RUNTIME vendor/ca-certificates/cacert.pem vendor/bearssl/LICENSE.txt vendor/ca-certificates/LICENSE-MPL-2.0 vendor/zlib-inflate/LICENSE system/etc/passwd system/etc/group system/etc/sudoers $(BASE_ELFS) $(GUI_FONTS) $(KDE_ENTRIES) $(KDE_SCHEMES) $(KDE_SERVICES) $(wildcard vendor/breeze/licenses/*)
+$(ROOTFS): private ENTRIES := $(BASE_INSTALL) --tree "$(BUILD)/native-sdk" $(KDE_STAGE_ARG) $(XWAYLAND_STAGE_ARG) $(PORTAGE_STAGE_ARG) $(DBUS_STAGE_ARG) $(QT_DBUS_STAGE_ARG)
 $(ROOTFS): private CAPACITY := $(BLOCKS)
-$(TEST_ROOTFS): tests/fixtures/tls/ca.pem vendor/ca-certificates/cacert.pem vendor/bearssl/LICENSE.txt vendor/ca-certificates/LICENSE-MPL-2.0 vendor/zlib-inflate/LICENSE system/etc/passwd system/etc/group system/etc/sudoers tests/core_commands_guest.sh $(USER_ROOTFS_ELFS) $(GUI_FONTS) $(KDE_ENTRIES) $(KDE_SCHEMES) $(KDE_SERVICES) $(wildcard vendor/breeze/licenses/*) $(PLUGIN_FILES) tests/pksh_features.sh
-$(TEST_ROOTFS): private ENTRIES := $(TEST_INSTALL) --tree "$(BUILD)/native-sdk"
+$(TEST_ROOTFS): system/etc/hosts vendor/libstdcxx-kilons/libiberty/COPYING vendor/libstdcxx-kilons/libiberty/COPYING.LIB vendor/libstdcxx-kilons/COPYING3 vendor/libstdcxx-kilons/COPYING.RUNTIME tests/fixtures/tls/ca.pem vendor/ca-certificates/cacert.pem vendor/bearssl/LICENSE.txt vendor/ca-certificates/LICENSE-MPL-2.0 vendor/zlib-inflate/LICENSE system/etc/passwd system/etc/group system/etc/sudoers tests/core_commands_guest.sh $(USER_ROOTFS_ELFS) $(GUI_FONTS) $(KDE_ENTRIES) $(KDE_SCHEMES) $(KDE_SERVICES) $(wildcard vendor/breeze/licenses/*) $(PLUGIN_FILES) tests/pksh_features.sh
+$(TEST_ROOTFS): private ENTRIES := $(TEST_INSTALL) --tree "$(BUILD)/native-sdk" --tree "$(BUILD)/tcc-source-stage"
+$(TEST_ROOTFS): $(BUILD)/tcc-source-stage-ready $(BUILD)/dynamic-runtime-test
 $(TEST_ROOTFS): private CAPACITY := $(TEST_BLOCKS)
 $(INITRAMFS_KILOFS): $(BUILD)/user_init.elf $(BUILD)/user_pksh.elf $(BUILD)/user_lsblk.elf $(BUILD)/user_cat.elf $(BUILD)/user_ls.elf
 $(INITRAMFS_KILOFS): private ENTRIES := /sbin/init=$(BUILD)/user_init.elf /bin/sh=$(BUILD)/user_pksh.elf /bin/lsblk=$(BUILD)/user_lsblk.elf /bin/cat=$(BUILD)/user_cat.elf /bin/ls=$(BUILD)/user_ls.elf
 $(INITRAMFS_KILOFS): private CAPACITY := $(INITRAMFS_BLOCKS)
 FORCE:
+# Diagnostic-only source tree for an actual native compiler bootstrap.
+$(BUILD)/tcc-source-stage-ready: $(TCC_FILES) $(wildcard ports/tinycc/include/*.h) | $(BUILD)
+	rm -rf -- $(BUILD)/tcc-source-stage
+	mkdir -p $(BUILD)/tcc-source-stage/usr/src/tinycc/include
+	cp ports/tinycc/*.[ch] ports/tinycc/*.def $(BUILD)/tcc-source-stage/usr/src/tinycc/
+	cp ports/tinycc/include/*.h $(BUILD)/tcc-source-stage/usr/src/tinycc/include/
+	touch $@
 $(ROOTFS) $(TEST_ROOTFS) $(INITRAMFS_KILOFS): $(BUILD)/mkrootfs.kilofs $(BUILD)/fsck.kilofs Makefile FORCE
 	@set -eu; test ! -e "$@" || test -f "$@"; \
-	if test -z "$(if $(filter $(ROOTFS),$@),$(strip $(KDE_STAGING_DIR)))" && test -f "$@" && test ! -L "$@" && test -z "$(filter-out FORCE,$?)" && \
+	if test -z "$(if $(filter $(ROOTFS),$@),$(strip $(KDE_STAGING_DIR) $(XWAYLAND_STAGE_ARG) $(PORTAGE_STAGE_ARG) $(DBUS_STAGE_ARG) $(QT_DBUS_STAGE_ARG)))" && test -f "$@" && test ! -L "$@" && test -z "$(filter-out FORCE,$?)" && \
 	   test "$$(stat -c %s -- "$@")" = "$$(expr "$(CAPACITY)" \* 4096)"; then \
 		./$(BUILD)/fsck.kilofs "$@" && exit 0; \
 	fi; \
@@ -568,15 +697,15 @@ run-rootfs-kilofs: iso
 check-p0: | $(BUILD)
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_scheduler_test.c kernel/process/scheduler.c -o $(BUILD)/host_p0_scheduler_test
 	./$(BUILD)/host_p0_scheduler_test
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_physical_test.c kernel/memory/physical.c -o $(BUILD)/host_p0_physical_test
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_physical_test.c kernel/memory/physical.c -o $(BUILD)/host_p0_physical_test
 	./$(BUILD)/host_p0_physical_test
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_vm_test.c kernel/memory/virtual.c kernel/process/user_signal.c -o $(BUILD)/host_p0_vm_test
 	./$(BUILD)/host_p0_vm_test
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_heap_test.c kernel/memory/heap.c -o $(BUILD)/host_p0_heap_test
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_heap_test.c kernel/memory/heap.c -o $(BUILD)/host_p0_heap_test
 	./$(BUILD)/host_p0_heap_test
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_p0_process_test.c kernel/process/process.c -o $(BUILD)/host_p0_process_test
 	./$(BUILD)/host_p0_process_test
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include -DKILONS_HOST_TEST tests/host_p0_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_p0_syscalls_test
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include -DKILONS_HOST_TEST tests/host_p0_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_p0_syscalls_test
 	./$(BUILD)/host_p0_syscalls_test
 
 # Optional on a machine with QEMU and Limine ISO tooling. The hosted tests
@@ -607,13 +736,13 @@ check-pksh-sanitize: | $(BUILD)
 
 .PHONY: check-boot-root
 check-boot-root: rootfs-kilofs test-rootfs-kilofs
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_boot_root_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_boot_root
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_boot_root_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_boot_root
 	$(BUILD)/host_boot_root "$(ROOTFS)" base /bin/sh $(addprefix /bin/,$(BASE_PROGRAMS))
 	$(BUILD)/host_boot_root "$(TEST_ROOTFS)" test /bin/sh $(addprefix /bin/,$(BASE_PROGRAMS) $(TEST_PROGRAMS) test19 stress)
 
 .PHONY: check-initramfs
 check-initramfs: initramfs-kilofs
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_initramfs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_initramfs_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_initramfs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_initramfs_test
 	$(BUILD)/host_initramfs_test "$(INITRAMFS_KILOFS)"
 
 .PHONY: check-boot-menu
@@ -622,7 +751,7 @@ check-boot-menu:
 
 .PHONY: check-boot-corrupt
 check-boot-corrupt: initramfs-kilofs
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_boot_corrupt_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_boot_corrupt
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_boot_corrupt_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_boot_corrupt
 	$(BUILD)/host_boot_corrupt "$(INITRAMFS_KILOFS)"
 
 .PHONY: check-exec
@@ -678,7 +807,7 @@ run-persistent-test: $(BUILD)/kilons-ata.iso
 # A temporary copy protects the generated boot image.
 .PHONY: check-persistent-root
 check-persistent-root: $(ROOTFS)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_persistent_root_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_persistent_root
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_persistent_root_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_persistent_root
 	@set -eu; dir=$$(mktemp -d); trap 'rm -rf -- "$$dir"' EXIT; \
 		cp -- "$(ROOTFS)" "$$dir/disk.kilofs"; \
 		$(BUILD)/host_persistent_root "$$dir/disk.kilofs"
@@ -727,9 +856,9 @@ $(BUILD)/kilons.elf $(BUILD)/kilons-test.elf: $(BUILD)/framebuffer.o $(BUILD)/in
 
 .PHONY: check-graphics-devices
 check-graphics-devices: | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_graphics_devices_test.c kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_graphics_devices_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_graphics_devices_test.c kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_graphics_devices_test
 	$(BUILD)/host_graphics_devices_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_desktop_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_desktop_syscalls_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_desktop_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_desktop_syscalls_test
 	$(BUILD)/host_desktop_syscalls_test
 check-core: check-graphics-devices
 
@@ -756,9 +885,9 @@ check-gui-sanitize: | $(BUILD)
 	$(GUI_SAN_ENV) $(BUILD)/host_gui_sanitize
 	$(CC) $(GUI_SAN_FLAGS) -idirafter include tests/host_desktop_test.c $(KDE_DESKTOP_SRC) system/gui/graphics.c system/gui/client.c system/gui/compositor.c $(XWAYLAND_WM_SRC) -o $(BUILD)/host_desktop_sanitize
 	$(GUI_SAN_ENV) $(BUILD)/host_desktop_sanitize
-	$(CC) $(GUI_SAN_FLAGS) -DKILONS_HOST_TEST -Ikernel/include tests/host_graphics_devices_test.c kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_graphics_devices_sanitize
+	$(CC) $(GUI_SAN_FLAGS) -DKILONS_HOST_TEST -Ikernel/include tests/host_graphics_devices_test.c kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_graphics_devices_sanitize
 	$(GUI_SAN_ENV) $(BUILD)/host_graphics_devices_sanitize
-	$(CC) $(GUI_SAN_FLAGS) -DKILONS_HOST_TEST -Ikernel/include tests/host_desktop_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_desktop_syscalls_sanitize
+	$(CC) $(GUI_SAN_FLAGS) -DKILONS_HOST_TEST -Ikernel/include tests/host_desktop_syscalls_test.c tests/host_posix_support.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/drivers/framebuffer.c kernel/drivers/input.c kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_desktop_syscalls_sanitize
 	$(GUI_SAN_ENV) $(BUILD)/host_desktop_syscalls_sanitize
 
 check-desktop-guest: iso
@@ -793,7 +922,7 @@ $(BUILD)/pcnet.o: kernel/devices/pcnet.c kernel/include/kilons/net.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD)/e1000.o: kernel/devices/e1000.c kernel/include/kilons/net.h kernel/include/kilons/pci.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(BUILD)/net_%.o: kernel/net/%.c kernel/net/internal.h kernel/include/kilons/net.h | $(BUILD)
+$(BUILD)/net_%.o: kernel/net/%.c kernel/net/internal.h kernel/include/kilons/net.h include/net6.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Includes the POSIX/stack integration and existing loopback regressions.
@@ -805,6 +934,7 @@ check-core: check-network
 .PHONY: check-network-guest check-ipv6-guest check-network-sanitize
 check-network-guest: iso
 	python3 -B tests/qemu_network_test.py $(BUILD)/kilons.iso
+	python3 -B tests/qemu_dns_test.py $(BUILD)/kilons.iso
 check-ipv6-guest: iso
 	python3 -B tests/qemu_ipv6_test.py $(BUILD)/kilons.iso
 check-network-guest: check-ipv6-guest
@@ -831,7 +961,7 @@ check-threads: | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_threads_test.c kernel/process/process.c -o $(BUILD)/host_threads_test
 	$(BUILD)/host_threads_test
 check-pty: | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_pty_test.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_pty_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_pty_test.c kernel/process/process.c kernel/arch/amd64/posix.c $(NET_SRCS) kernel/filesystem/vfs/record_lock.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_pty_test
 	$(BUILD)/host_pty_test
 check-dynamic: | $(BUILD)
 	sh tests/run_dynamic_tests.sh
@@ -839,12 +969,29 @@ check-smp: | $(BUILD)
 	sh tests/run_smp_topology_tests.sh
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -DKILONS_SMP_TEST -Ikernel/include tests/host_smp_work_test.c kernel/arch/amd64/smp.c -o $(BUILD)/host_smp_work_test
 	$(BUILD)/host_smp_work_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_SMP_TEST -Ikernel/include -pthread tests/host_smp_parallel_test.c kernel/arch/amd64/smp.c -o $(BUILD)/host_smp_parallel_test
+	$(BUILD)/host_smp_parallel_test
 check-storage: | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -DKILONS_AHCI_TEST -Ikernel/include tests/host_ahci_test.c kernel/devices/ahci.c kernel/devices/block.c -o $(BUILD)/host_ahci_test
 	$(BUILD)/host_ahci_test
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -DKILONS_NVME_TEST -Ikernel/include tests/host_nvme_test.c kernel/devices/nvme.c kernel/devices/block.c -o $(BUILD)/host_nvme_test
 	$(BUILD)/host_nvme_test
 check-core: check-threads check-pty check-dynamic check-smp check-storage
+
+.PHONY: check-native4k check-filesystem-media check-v633-sanitize
+MEDIA_TEST_SRCS := kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c
+check-native4k: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_native4k_test.c kernel/devices/block.c -o $(BUILD)/host_native4k_test
+	$(BUILD)/host_native4k_test
+check-filesystem-media: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_filesystems_media_test.c $(MEDIA_TEST_SRCS) -o $(BUILD)/host_filesystems_media_test
+	$(BUILD)/host_filesystems_media_test
+check-v633-sanitize: | $(BUILD)
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -Ikernel/include tests/host_native4k_test.c kernel/devices/block.c -o $(BUILD)/host_native4k_sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_native4k_sanitize
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie -Ikernel/include tests/host_filesystems_media_test.c $(MEDIA_TEST_SRCS) -o $(BUILD)/host_filesystems_media_sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_filesystems_media_sanitize
+check-core: check-native4k check-filesystem-media
 
 $(BUILD)/usb_hid.o: kernel/devices/usb_hid.c kernel/include/kilons/usb_hid.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -876,7 +1023,7 @@ $(BUILD)/ring3.o $(BUILD)/test-ring3.o: kernel/arch/amd64/elf_dynamic.inc includ
 
 .PHONY: check-usb-host
 check-usb-host: | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_usb_host_test.c kernel/devices/usb_host.c kernel/devices/usb_hid.c -o $(BUILD)/host_usb_host_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_usb_host_test.c kernel/devices/usb_host.c kernel/devices/usb_hid.c kernel/devices/usb_msc.c kernel/devices/block.c -o $(BUILD)/host_usb_host_test
 	$(BUILD)/host_usb_host_test
 check-core: check-usb-host
 
@@ -963,7 +1110,7 @@ check-session-bus: | $(BUILD)
 check-audio: | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -DKILONS_AC97_TEST -Ikernel/include tests/host_ac97_test.c kernel/devices/ac97.c -o $(BUILD)/host_ac97_test
 	$(BUILD)/host_ac97_test
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_audio_vfs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_audio_vfs_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_audio_vfs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_audio_vfs_test
 	$(BUILD)/host_audio_vfs_test
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/host_mixer_model_test.c system/gui/mixer_model.c -o $(BUILD)/host_mixer_model_test
 	$(BUILD)/host_mixer_model_test
@@ -1068,6 +1215,11 @@ check-virgl-guest: iso
 	python3 -B tests/qemu_virgl_test.py $(BUILD)/kilons.iso
 check-glscene-guest: iso
 	python3 -B tests/qemu_glscene_test.py $(BUILD)/kilons.iso
+.PHONY: check-xwayland-serial
+check-xwayland-serial: | $(BUILD)
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror tests/host_xwayland_serial_test.c -o $(BUILD)/host_xwayland_serial_test
+	$(BUILD)/host_xwayland_serial_test
+check-core: check-xwayland-serial
 check-xwayland-host:
 	python3 -B tests/host_xwayland_test.py
 	python3 -B tests/host_xwayland_rootless_test.py
@@ -1119,6 +1271,7 @@ check-storage-overlay: | $(BUILD)
 	$(BUILD)/host_ram_overlay_test
 check-posix2024: $(BUILD)/libc.a $(BUILD)/crt0.o
 	$(CC) $(USER_CFLAGS) -Isystem/libc/include -Iports/musl-kilons/include $(USER_LINK) tests/posix2024_strings.c $(BUILD)/crt0.o $(BUILD)/libc.a -o $(BUILD)/posix2024-strings.elf
+	$(CC) $(filter-out -D_GNU_SOURCE,$(USER_CFLAGS)) -Isystem/libc/include $(USER_LINK) tests/posix2024_xsi.c $(BUILD)/crt0.o $(BUILD)/libc.a -o $(BUILD)/posix2024-xsi.elf
 check-kilons-cc: sysroot
 	KILONS_HOST_CC="$(CC)" KILONS_SYSROOT="$(abspath $(BUILD)/sysroot)" tools/kilons-cc.py -c tests/posix2024_strings.c -o $(BUILD)/kilons-cc-test.o
 	KILONS_HOST_CC="$(CC)" KILONS_SYSROOT="$(abspath $(BUILD)/sysroot)" tools/kilons-cc.py $(BUILD)/kilons-cc-test.o -o $(BUILD)/kilons-cc-test.elf
@@ -1147,7 +1300,7 @@ check-storage-guest: $(BUILD)/kilons.iso $(BUILD)/kilons-ahci.iso $(BUILD)/kilon
 
 .PHONY: check-storage-nodes
 check-storage-nodes: | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_storage_nodes_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_storage_nodes_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_storage_nodes_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_storage_nodes_test
 	$(BUILD)/host_storage_nodes_test
 check-core: check-storage-nodes
 
@@ -1233,6 +1386,8 @@ install-disk: $(BUILD)/kilons.elf $(ROOTFS) $(INITRAMFS_KILOFS) $(LIMINE_READY) 
 	  --license ports/tinycc/COPYING TCC.TXT \
 	  --license ports/tinycc/RELICENSING TCC-REL.TXT \
 	  --license vendor/musl/COPYRIGHT MUSL.TXT \
+	  --license vendor/libstdcxx-kilons/COPYING3 GCC-GPL.TXT \
+	  --license vendor/libstdcxx-kilons/COPYING.RUNTIME GCC-EXC.TXT \
 	  --license vendor/fonts/LICENSE.txt DEJAVU.TXT
 install-media: install-disk
 	rm -f -- "$(INSTALL_MEDIA)" "$(INSTALL_PAYLOAD)"
@@ -1251,6 +1406,8 @@ install-media: install-disk
 	  --license ports/tinycc/COPYING tcc.LICENSE \
 	  --license ports/tinycc/RELICENSING tcc.RELICENSING \
 	  --license vendor/musl/COPYRIGHT musl.COPYRIGHT \
+	  --license vendor/libstdcxx-kilons/COPYING3 gcc.GPL.TXT \
+	  --license vendor/libstdcxx-kilons/COPYING.RUNTIME gcc.RUNTIME.TXT \
 	  --license vendor/fonts/LICENSE.txt dejavu.LICENSE
 check-install: install-disk check-install-uuid
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror tests/host_install_test.c -o $(BUILD)/host_install_test
@@ -1266,7 +1423,7 @@ check-install-uuid: install-disk
 # The same claim code used by the kernel is tested with an in-memory disk.
 .PHONY: check-install-vfs
 check-install-vfs: | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_install_vfs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_install_vfs_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -Ikernel/include tests/host_install_vfs_test.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_install_vfs_test
 	$(BUILD)/host_install_vfs_test
 check-install: check-install-vfs
 .PHONY: check-install-sparse
@@ -1312,13 +1469,13 @@ check-core: check-terminal-ui
 
 .PHONY: check-kilofs-recovery
 check-kilofs-recovery: | $(BUILD)
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_kilofs_recovery_test.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c -o $(BUILD)/host_kilofs_recovery_test
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_kilofs_recovery_test.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c -o $(BUILD)/host_kilofs_recovery_test
 	$(BUILD)/host_kilofs_recovery_test
 check-core: check-kilofs-recovery
 
 .PHONY: check-installed-boot-host
 check-installed-boot-host: install-disk
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_installed_boot_test.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/devices/block.c -o $(BUILD)/host_installed_boot_test
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Ikernel/include tests/host_installed_boot_test.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c -o $(BUILD)/host_installed_boot_test
 	$(BUILD)/host_installed_boot_test "$(INSTALL_DISK)"
 check-install: check-installed-boot-host
 
@@ -1385,3 +1542,237 @@ check-core-commands-guest: test-iso
 .PHONY: check-musl-guest
 check-musl-guest: test-iso
 	python3 tests/qemu_musl_test.py $(BUILD)/kilons-test.iso
+
+# Keep the kernel and user-space copies of the native network ABI in sync.
+.PHONY: check-net-abi
+check-net-abi:
+	cmp include/net6.h system/libc/include/bits/net6.h
+	cmp include/net_control.h system/libc/include/bits/net_control.h
+
+check-core: check-net-abi
+
+.PHONY: check-relr
+check-relr: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/host_relr_test.c -o $(BUILD)/host_relr_test
+	$(BUILD)/host_relr_test
+check-core: check-relr
+
+# Native EGL adapter and SDK.
+$(BUILD)/egl.o: ports/egl/egl.c $(wildcard ports/egl/include/EGL/*.h) $(wildcard ports/gles2/include/GLES2/*) | $(BUILD)
+	$(CC) $(USER_CFLAGS) -Iports/egl/include -Iports/gles2/include -Isystem/libc/include -Iports/musl-kilons/include -c $< -o $@
+$(BUILD)/libkilons-egl.a: $(BUILD)/egl.o
+	$(AR) rcs $@ $^
+.PHONY: check-egl
+check-egl: | $(BUILD)
+	$(CC) -D_GNU_SOURCE -std=c11 -O2 -g -Wall -Wextra -Werror -Iports/egl/include -Iports/gles2/include -Isystem/gui -idirafter include tests/host_egl_test.c ports/egl/egl.c ports/gles2/gles2.c ports/gles2/glsl.c system/gui/virgl_client.c system/gui/virgl_pipeline.c -pthread -Wl,--wrap=open,--wrap=close,--wrap=ioctl -o $(BUILD)/host_egl_test
+	$(BUILD)/host_egl_test
+check-core: check-egl
+
+.PHONY: check-virgl-sessions
+check-virgl-sessions: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -idirafter include tests/host_virgl_sessions_test.c system/gui/virgl_pipeline.c -o $(BUILD)/host_virgl_sessions_test
+	$(BUILD)/host_virgl_sessions_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -DKILONS_VIRTIO_GPU_TEST -Ikernel/include -idirafter include tests/host_virtio_gpu_sessions_test.c -Wl,--gc-sections -o $(BUILD)/host_virtio_gpu_sessions_test
+	$(BUILD)/host_virtio_gpu_sessions_test
+check-core: check-virgl-sessions
+
+.PHONY: check-wayland-capacity
+check-wayland-capacity: | $(BUILD)
+	$(CC) -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -Werror tests/host_wayland_capacity_test.c -o $(BUILD)/host_wayland_capacity_test
+	$(BUILD)/host_wayland_capacity_test
+check-core: check-wayland-capacity
+
+.PHONY: check-usb-msc
+check-usb-msc: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_usb_msc_test.c kernel/devices/usb_msc.c kernel/devices/block.c -o $(BUILD)/host_usb_msc_test
+	$(BUILD)/host_usb_msc_test
+check-core: check-usb-msc
+
+# USB bulk-only mass storage is part of the kernel and host driver tests.
+OBJS += $(BUILD)/usb_msc.o
+$(BUILD)/kilons.elf $(BUILD)/kilons-test.elf: $(BUILD)/usb_msc.o
+$(BUILD)/usb_msc.o: kernel/devices/usb_msc.c kernel/include/kilons/usb_msc.h kernel/include/kilons/usb_hcd.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/ring3.o $(BUILD)/test-ring3.o: include/elf_relr.h include/unwind_abi.h
+$(BUILD)/virtio_gpu.o: include/virgl_session.h
+$(BUILD)/usb_host.o: kernel/include/kilons/usb_msc.h
+
+
+.PHONY: check-graphics-extensions-sanitize
+check-graphics-extensions-sanitize: | $(BUILD)
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie tests/host_relr_test.c -o $(BUILD)/host_relr_sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_relr_sanitize
+	$(CC) -D_GNU_SOURCE -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie -Iports/egl/include -Iports/gles2/include -Isystem/gui -idirafter include tests/host_egl_test.c ports/egl/egl.c ports/gles2/gles2.c ports/gles2/glsl.c system/gui/virgl_client.c system/gui/virgl_pipeline.c -pthread -Wl,--wrap=open,--wrap=close,--wrap=ioctl -o $(BUILD)/host_egl_sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_egl_sanitize
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie -ffunction-sections -fdata-sections -DKILONS_VIRTIO_GPU_TEST -Ikernel/include -idirafter include tests/host_virtio_gpu_sessions_test.c -Wl,--gc-sections -o $(BUILD)/host_virtio_gpu_sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_virtio_gpu_sanitize
+
+$(BUILD)/exfat_vfs.o: kernel/filesystem/exfat_vfs.c kernel/include/kilons/exfat_vfs.h kernel/include/kilons/fs_unicode.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/iso9660_vfs.o: kernel/filesystem/iso9660_vfs.c kernel/include/kilons/iso9660_vfs.h kernel/include/kilons/fs_unicode.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+.PHONY: check-smp-guest
+check-smp-guest: test-iso
+	python3 -B tests/qemu_smp_test.py $(BUILD)/kilons-test.iso
+
+.PHONY: check-4kn-guest
+check-4kn-guest: $(BUILD)/kilons-ahci-ro.iso $(BUILD)/kilons-nvme-ro.iso
+	python3 -B tests/qemu_4kn_test.py --build $(BUILD)
+
+.PHONY: check-usb-guest
+check-usb-guest: $(BUILD)/kilons.iso $(ROOTFS)
+	python3 -B tests/qemu_usb_test.py --build $(BUILD)
+
+.PHONY: check-usb-input-guest
+check-usb-input-guest: test-iso
+	python3 -B tests/qemu_usb_input_test.py --build $(BUILD)
+
+
+# Local APIC and per-CPU interrupt delivery
+OBJS += $(BUILD)/lapic.o
+$(BUILD)/lapic.o: kernel/arch/amd64/lapic.c kernel/include/kilons/amd64_smp.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/kilons.elf $(BUILD)/kilons-test.elf: $(BUILD)/lapic.o
+
+.PHONY: check-usb-reports
+check-usb-reports: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Ikernel/include tests/host_usb_report_test.c kernel/devices/usb_hid.c -o $(BUILD)/host_usb_report_test
+	$(BUILD)/host_usb_report_test
+check-core: check-usb-reports
+
+.PHONY: check-usb-hub-guest
+check-usb-hub-guest: test-iso
+	python3 -B tests/qemu_usb_input_test.py --build $(BUILD) --hub
+
+.PHONY: check-fs-write-guest
+check-fs-write-guest: $(BUILD)/kilons-fs-test.iso
+	python3 -B tests/qemu_fs_write_test.py --build $(BUILD)
+
+.PHONY: check-process-smp
+check-process-smp: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pthread -DKILONS_HOST_TEST -DKILONS_PROCESS_HOST_GROW -Ikernel/include tests/host_process_smp_test.c kernel/process/process.c -o $(BUILD)/host_process_smp_test
+	$(BUILD)/host_process_smp_test
+check-core: check-process-smp
+
+.PHONY: check-audio-service check-audio-service-sanitize
+check-audio-service: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/host_audio_mix_test.c system/audio/mix.c -o $(BUILD)/host_audio_mix_test
+	$(BUILD)/host_audio_mix_test
+	$(CC) -D_GNU_SOURCE -DKILONS_AUDIO_TEST -std=c11 -O2 -Wall -Wextra -Werror system/bin/audiosrv.c system/audio/mix.c tests/audio_test_socket.c -Wl,--wrap=socket,--wrap=bind -o $(BUILD)/host_audiosrv
+	python3 tests/host_audio_service_test.py $(BUILD)/host_audiosrv
+check-audio-service-sanitize: | $(BUILD)
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie tests/host_audio_mix_test.c system/audio/mix.c -o $(BUILD)/host_audio_mix_sanitize
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/host_audio_mix_sanitize
+check-core: check-audio-service
+
+.PHONY: check-multinet-guest
+check-multinet-guest: test-iso
+	python3 -B tests/qemu_multinet_test.py $(BUILD)/kilons-test.iso
+
+.PHONY: check-audio-multi
+check-audio-multi: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DKILONS_HOST_TEST -DKILONS_AC97_TEST -Ikernel/include tests/host_ac97_multi_test.c kernel/devices/ac97.c kernel/filesystem/vfs/vfs.c kernel/filesystem/ramfs.c kernel/filesystem/fat32_vfs.c kernel/filesystem/exfat_vfs.c kernel/filesystem/iso9660_vfs.c kernel/devices/block.c $(KILOFS_SRCS) kernel/filesystem/kilofs/block_adapter.c -o $(BUILD)/host_ac97_multi_test
+	$(BUILD)/host_ac97_multi_test
+check-core: check-audio-multi
+.PHONY: check-audio-guest
+check-audio-guest: test-iso
+	python3 -B tests/qemu_audio_service_test.py $(BUILD)/kilons-test.iso
+
+# Compile-only audit. This does not imply a successful musl link or bootstrap.
+.PHONY: audit-tcc-musl
+audit-tcc-musl: $(TCC_HOST) $(BUILD)/musl/.pic-ready
+	python3 -B tools/tcc/audit-musl.py --build "$(BUILD)" --compiler "$(TCC_HOST)" --output "$(BUILD)/tcc-musl-audit.csv"
+
+# Fail the build until every musl C translation unit compiles with TinyCC.
+.PHONY: check-tcc-musl
+check-tcc-musl: $(TCC_HOST) $(BUILD)/musl/.pic-ready
+	python3 -B tools/tcc/audit-musl.py --strict --build "$(BUILD)" --compiler "$(TCC_HOST)" --output "$(BUILD)/tcc-musl-audit.csv"
+
+.PHONY: check-tcc-asm
+check-tcc-asm: $(TCC_HOST)
+	"$(TCC_HOST)" -c tests/tcc_fp_constraints.c -o $(BUILD)/tcc-fp-constraints.o
+	$(HOSTCC) -std=c11 -O2 tests/tcc_fp_driver.c $(BUILD)/tcc-fp-constraints.o -o $(BUILD)/tcc-fp-driver
+	$(BUILD)/tcc-fp-driver
+
+.PHONY: check-portage
+check-portage: sysroot
+	python3 ports/portage/check.py --sysroot $(BUILD)/sysroot
+
+# Optional native Qt Widgets smoke image. Qt is built separately with the
+# bundled source and the kilons SDK. This target never changes the normal ISO.
+QT_DEMO ?= $(BUILD)/qtbase-kilons/demo/kilons-qt-demo
+$(BUILD)/qt-guest-launcher: tests/qt_guest_launcher.c $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
+	$(CC) $(USER_CFLAGS) -Isystem/libc/include $(USER_LINK) $< $(BUILD)/crt0.o $(BUILD)/libc.a -o $@
+
+$(BUILD)/qt-guest-rootfs.kilofs: $(QT_DEMO) $(BUILD)/qt-guest-launcher $(BUILD)/user_kdesktop.elf         $(BUILD)/user_pksh.elf $(BUILD)/user_kbus.elf $(BUILD)/user_knotify.elf         $(BUILD)/user_kstatuswatcher.elf $(BUILD)/user_kstatushost.elf         $(BUILD)/mkrootfs.kilofs $(BUILD)/fsck.kilofs $(GUI_FONTS) $(KDE_SCHEMES) | $(BUILD)
+	@set -eu; tmp=$$(mktemp -d "$(BUILD)/qt-rootfs.XXXXXX"); trap 'rm -rf -- "$$tmp"' EXIT; \
+	  $(OBJCOPY) --strip-debug "$(QT_DEMO)" "$$tmp/qt-demo"; \
+	  ./$(BUILD)/mkrootfs.kilofs "$$tmp/image" 16384 \
+	    /sbin/init=$(BUILD)/qt-guest-launcher /bin/sh=$(BUILD)/user_pksh.elf \
+	    /bin/kdesktop=$(BUILD)/user_kdesktop.elf /bin/kbus=$(BUILD)/user_kbus.elf \
+	    /bin/knotify=$(BUILD)/user_knotify.elf \
+	    /bin/kstatuswatcher=$(BUILD)/user_kstatuswatcher.elf /bin/kstatushost=$(BUILD)/user_kstatushost.elf \
+	    /bin/kilons-qt-demo="$$tmp/qt-demo" $(FONT_INSTALL) $(KDE_DATA); \
+	  ./$(BUILD)/fsck.kilofs "$$tmp/image"; mv -fT -- "$$tmp/image" "$@"
+
+$(BUILD)/kilons-qt-guest.iso: $(BUILD)/qt-guest-rootfs.kilofs $(BUILD)/kilons.elf         $(INITRAMFS_KILOFS) $(LIMINE_READY) tools-deploy
+	rm -f -- "$@"
+	python3 tools/make-boot-media.py --rootfs "$(BUILD)/qt-guest-rootfs.kilofs" \
+	  --initramfs "$(INITRAMFS_KILOFS)" --kernel "$(BUILD)/kilons.elf" \
+	  --config "$(LIMINE_CONFIG)" --limine-dir "$(LIMINE_BINARY)" \
+	  --deploy "$(BUILD)/kilons-deploy" --output "$@" --objcopy "$(OBJCOPY)"
+
+.PHONY: check-qt-guest
+check-qt-guest: $(BUILD)/kilons-qt-guest.iso
+	python3 -B tests/qemu_qt_test.py "$<"
+
+# Optional native Qt OpenGL/virgl guest test. Requires a GL-capable QEMU.
+QT_GL_DEMO ?= $(BUILD)/qtbase-kilons/demo/kilons-qt-3d-demo
+$(BUILD)/qt-gl-guest-launcher: tests/qt_guest_launcher.c $(BUILD)/crt0.o $(BUILD)/libc.a | $(BUILD)
+	$(CC) $(USER_CFLAGS) -DKILONS_QT_GL_GUEST -Isystem/libc/include $(USER_LINK) $< $(BUILD)/crt0.o $(BUILD)/libc.a -o $@
+
+$(BUILD)/qt-gl-guest-rootfs.kilofs: $(QT_GL_DEMO) $(BUILD)/qt-gl-guest-launcher $(BUILD)/user_kdesktop.elf $(BUILD)/user_pksh.elf $(BUILD)/mkrootfs.kilofs $(BUILD)/fsck.kilofs $(GUI_FONTS) $(KDE_SCHEMES) | $(BUILD)
+	@set -eu; tmp=$$(mktemp -d "$(BUILD)/qt-gl-rootfs.XXXXXX"); trap 'rm -rf -- "$$tmp"' EXIT; \
+	  $(OBJCOPY) --strip-debug "$(QT_GL_DEMO)" "$$tmp/qt-gl-demo"; \
+	  ./$(BUILD)/mkrootfs.kilofs "$$tmp/image" 16384 \
+	    /sbin/init=$(BUILD)/qt-gl-guest-launcher /bin/sh=$(BUILD)/user_pksh.elf /bin/kdesktop=$(BUILD)/user_kdesktop.elf \
+	    /bin/kilons-qt-3d-demo="$$tmp/qt-gl-demo" $(FONT_INSTALL) $(KDE_DATA); \
+	  ./$(BUILD)/fsck.kilofs "$$tmp/image"; mv -fT -- "$$tmp/image" "$@"
+
+$(BUILD)/kilons-qt-gl-guest.iso: $(BUILD)/qt-gl-guest-rootfs.kilofs $(BUILD)/kilons.elf $(INITRAMFS_KILOFS) $(LIMINE_READY) tools-deploy
+	rm -f -- "$@"
+	python3 tools/make-boot-media.py --rootfs "$(BUILD)/qt-gl-guest-rootfs.kilofs" \
+	  --initramfs "$(INITRAMFS_KILOFS)" --kernel "$(BUILD)/kilons.elf" \
+	  --config "$(LIMINE_CONFIG)" --limine-dir "$(LIMINE_BINARY)" \
+	  --deploy "$(BUILD)/kilons-deploy" --output "$@" --objcopy "$(OBJCOPY)"
+
+.PHONY: check-qt-gl-guest
+check-qt-gl-guest: $(BUILD)/kilons-qt-gl-guest.iso
+	python3 -B tests/qemu_qt_gl_test.py "$<" --display "$${KILONS_QEMU_DISPLAY:-gtk,gl=on}"
+
+.PHONY: native-portage check-native-portage-guest check-native-xwayland-guest
+native-portage:
+	$(MAKE) NATIVE_PORTAGE=1 "$(BUILD)/native-portage/.ready"
+check-native-portage-guest:
+	$(MAKE) NATIVE_PORTAGE=1 iso
+	python3 -B tests/qemu_portage_guest.py "$(BUILD)/kilons.iso"
+check-native-xwayland-guest:
+	$(MAKE) NATIVE_XWAYLAND=1 NATIVE_XWAYLAND_TEST=1 iso
+	python3 -B tests/qemu_xwayland_guest.py "$(BUILD)/kilons.iso"
+
+.PHONY: check-memory-ops
+check-memory-ops: | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -Dmemset=kilons_memset -Dmemcpy=kilons_memcpy -Dmemmove=kilons_memmove -c kernel/core/memory_ops.c -o $(BUILD)/host_memory_ops.o
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/host_memory_ops_test.c $(BUILD)/host_memory_ops.o -o $(BUILD)/host_memory_ops_test
+	$(BUILD)/host_memory_ops_test
+check-core: check-memory-ops
+
+.PHONY: check-native-dbus-guest check-native-qt-dbus-guest
+check-native-dbus-guest:
+	$(MAKE) NATIVE_DBUS=1 iso
+	python3 -B tests/qemu_native_dbus_guest.py "$(BUILD)/kilons.iso"
+check-native-qt-dbus-guest:
+	$(MAKE) NATIVE_QT_DBUS=1 iso
+	python3 -B tests/qemu_native_dbus_guest.py --qt "$(BUILD)/kilons.iso"

@@ -5,15 +5,17 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Hardware model for PCI config, the indexed register window, and coherent
- * DMA pages. The driver itself runs unchanged apart from port I/O hooks. */
-#define IO 0xc000U
-#define BDF (3U<<11)
-#define PAGES 64U
+/* Hardware model for PCI config, memory-mapped registers and coherent DMA. */
+#define PCI_TEST_FIRST_BDF (3U<<3)
+#define PCI_TEST_ID 0x100e8086U
+#define PCI_TEST_BAR 0xf0000000U
+#include "nic_pci_model.h"
+#define PAGES 160U
 static _Alignas(4096) uint8_t pages[PAGES][4096];
 static bool allocated[PAGES];
 static unsigned alloc_calls,fail_call,freed;
-static uint32_t config_addr,io_addr,regs[0x6000/4],pci_cmd;
+static uint32_t regs[0x6000/4];
+#define pci_cmd nic_commands[0]
 static struct net_device device;
 static unsigned initialized,started,received;
 static uint8_t last_frame[NET_FRAME_MAX];
@@ -32,34 +34,14 @@ bool page_free(uint64_t p) {
 void *memory_phys_ptr(uint64_t p) {
     assert(!(p&4095) && p/4096<PAGES && allocated[p/4096]);return pages[p/4096];
 }
-uint32_t e1000_test_in32(uint16_t port) {
-    if(port==0xcfc) {
-        if((config_addr&0x00ffff00U)!=BDF)return UINT32_MAX;
-        switch(config_addr&0xfcU) {
-        case 0:return 0x100e8086U;
-        case 4:return pci_cmd;
-        case 8:return 0x02000001U;
-        case 0x0c:return 0;
-        case 0x10:return 0xf0000000U;
-        case 0x14:return IO|1U;
-        default:return 0;
-        }
-    }
-    assert(port==IO+4 && io_addr<sizeof regs && !(io_addr&3));
-    return regs[io_addr/4];
+uint32_t e1000_test_mmio_read(unsigned reg) {
+    assert(reg<sizeof regs && !(reg&3));return regs[reg/4];
 }
-void e1000_test_out32(uint16_t port,uint32_t value) {
-    if(port==0xcf8) { config_addr=value;return; }
-    if(port==0xcfc) {
-        assert((config_addr&0x00ffff00U)==BDF && (config_addr&0xfcU)==4);
-        pci_cmd=value;return;
-    }
-    if(port==IO) { io_addr=value;return; }
-    assert(port==IO+4 && io_addr<sizeof regs && !(io_addr&3));
-    regs[io_addr/4]=(io_addr==0)?value&~(1U<<26):value;
+void e1000_test_mmio_write(unsigned reg,uint32_t value) {
+    assert(reg<sizeof regs && !(reg&3));regs[reg/4]=reg==0?value&~(1U<<26):value;
 }
-int net_init(const struct net_device *d,uint64_t ticks) {
-    assert(ticks==123);device=*d;initialized++;return 0;
+int net_register(const struct net_device *d,uint64_t ticks) {
+    assert(ticks==123);device=*d;initialized++;started++;return 0;
 }
 void net_dhcp_start(void) { started++; }
 void net_receive(const void *p,size_t n) {
@@ -67,13 +49,14 @@ void net_receive(const void *p,size_t n) {
 }
 struct desc { uint64_t addr;uint16_t len;uint8_t a,b,status,c;uint16_t special; } __attribute__((packed));
 int main(void) {
+    pci_scan();
     regs[0x5400/4]=0x12005452;regs[0x5404/4]=0x80005634;
     fail_call=5;
     assert(e1000_init(123)==-EIO && freed==4 && !initialized && !(pci_cmd&4));
     fail_call=0;
     assert(!e1000_init(123) && initialized==1 && started==1);
     assert(!memcmp(device.mac,(uint8_t[]){0x52,0x54,0,0x12,0x34,0x56},6));
-    assert((pci_cmd&0x405)==0x405 && regs[0x2808/4]==32*16 && regs[0x3808/4]==16*16);
+    assert((pci_cmd&0x406)==0x406 && regs[0x2808/4]==32*16 && regs[0x3808/4]==16*16);
     assert(e1000_init(123)==-EBUSY);
     uint8_t frame[60];memset(frame,0x42,sizeof frame);
     struct desc *tx=memory_phys_ptr(regs[0x3800/4]);
@@ -96,5 +79,9 @@ int main(void) {
     assert(received==29 && regs[0x2818/4]==31);
     rx[0].len=60;rx[0].status=3;device.poll(device.context);
     assert(received==30 && regs[0x2818/4]==0);
-    puts("82540EM PCI/DMA ring PASS");return 0;
+    /* A failed second function must not prevent probing the third. */
+    nic_present=3;nic_reject=2;pci_scan();
+    assert(!e1000_init(123) && initialized==2 && !nic_commands[1] &&
+           (nic_commands[2]&PCI_COMMAND_BUS_MASTER));
+    puts("82540EM PCI/DMA ring and multi-device failure isolation PASS");return 0;
 }

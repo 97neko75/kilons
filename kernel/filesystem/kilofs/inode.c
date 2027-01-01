@@ -53,8 +53,9 @@ static int validate_indirect(struct kilofs *fs,const struct kfs_node *node,
 int kfs_inode_load(struct kilofs *fs,uint32_t ino,struct kfs_node *out){
     if(!fs||!out||!ino||ino>=fs->inode_count)return -K_EINVAL;
     uint32_t block=kfs_inode_block(ino),offset=kfs_inode_offset(ino);
-    int rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
-    const uint8_t *p=fs->scratch+offset;
+    uint8_t record[KFS_INODE_BYTES];
+    int rc=kfs_cache_slice(fs,block,offset,record,sizeof record);if(rc<0)return rc;
+    const uint8_t *p=record;
     out->kind=kfs_u16(p);out->mode=kfs_u16(p+2);
     out->uid=kfs_u32(p+4);out->gid=kfs_u32(p+8);
     out->links=kfs_u32(p+12);out->parent=kfs_u32(p+16);

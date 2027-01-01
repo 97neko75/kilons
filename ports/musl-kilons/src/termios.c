@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <termios.h>
+#include <bits/terminal.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <unistd.h>

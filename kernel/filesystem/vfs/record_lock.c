@@ -1,3 +1,4 @@
+#include <kilons/checked.h>
 #include <kilons/record_lock.h>
 #include <kilons/vfs.h>
 #include <kilons/kerrno.h>
@@ -87,7 +88,7 @@ static int interval_from(int fd,const struct flock *arg,struct interval *req) {
         if(info.size>INT64_MAX)return -K_EOVERFLOW;
         base=(int64_t)info.size;
     } else if(arg->l_whence!=0)return -K_EINVAL;
-    if(__builtin_add_overflow(base,arg->l_start,&start))return -K_EOVERFLOW;
+    if(kilons_add_i64(base,arg->l_start,&start))return -K_EOVERFLOW;
     if(start<0)return -K_EINVAL;
     req->first=(uint64_t)start;
     req->end=UINT64_MAX;

@@ -4,7 +4,8 @@ This is an offscreen OpenGL ES 2.0-style subset backed by
 `system/gui/virgl_client` and `virgl_pipeline`. It renders through the
 virtio-gpu virgl session and reads pixels back from the render target.
 The library is offscreen. The Qt QPA bridge can present its default target
-through the kilons compositor. EGL and Qt Quick integration are unavailable.
+through the kilons compositor. The native EGL subset is described in
+[ports/egl/README.md](../egl/README.md).
 
 ## Using the API
 
@@ -27,13 +28,13 @@ Alternatively, compile `gles2.c` and `glsl.c` with `system/gui/virgl_client.c` a
 `system/gui` and the project `include` directory on the include path.
 Avoid linking both copies of the virgl objects.
 
-`kilons_gles2_create` opens an exclusive device session and creates a
-color/depth target. Select it with `kilons_gles2_make_current`. Passing
-NULL to make-current releases the current selection. Destroy the context
-to close the device. Destruction frees the context even if closing fails
-and reports that failure through its return value and errno. Calls use a
-process-global current context and must be externally serialized. The
-underlying session must not be used in a forked child.
+`kilons_gles2_create` opens a device session and creates a color/depth
+target. Up to eight sessions can coexist. Select a context with
+`kilons_gles2_make_current`; selection is thread-local. Serialize access
+to each context. Passing NULL releases the selection. Destroy the context
+to close the session. The underlying session must not be used in a forked
+child. `kilons_gles2_resize` replaces the default target while retaining
+GL objects. Resizing needs two free resource IDs temporarily.
 
 The following example draws a solid triangle and reads its center. TGSI is
 described below.
@@ -189,7 +190,7 @@ requires matching attachment dimensions and a color attachment.
 
 The library supports level-zero RGBA 2D textures, subimage updates,
 nearest/linear filtering and clamp/repeat/mirrored-repeat wrapping.
-Four texture units are exposed. Mipmaps, multisampling, EGL and the remaining
+Four texture units are exposed. Mipmaps, multisampling and the remaining
 GLES entry points are outside this subset.
 Textures and buffers share the device's resource limit.
 

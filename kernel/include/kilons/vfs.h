@@ -63,6 +63,8 @@ int vfs_chmod(const char *path,unsigned mode);
 int vfs_umount(const char *path);
 int vfs_mount_kilofs_extra(const char *path,int block_id);
 int vfs_mount_fat32(const char *path,int block_id);
+int vfs_mount_exfat(const char *,int);
+int vfs_mount_iso9660(const char *,int);
 int vfs_mount_kilofs(const char *path,int block_id,int rw_test_ramdisk);
 int vfs_mount_kilofs_persistent(const char *path,int block_id);
 /* Exclusive installed root, with conservative dirty-volume recovery. */

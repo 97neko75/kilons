@@ -198,21 +198,31 @@ int kfs_node_block_count(struct kilofs *fs,const struct kfs_node *node,unsigned 
     }
     if(node->indirect){
         if(!valid_data_block(fs,node->indirect))return -K_EIO;
+        int rc=kfs_cache_read(fs,node->indirect,fs->scratch);if(rc<0)return rc;
         count++;
         for(unsigned i=0;i<KFS_POINTERS_PER_BLOCK;i++){
-            int rc=pointer_read(fs,node->indirect,i,&block);if(rc<0)return rc;
+            block=kfs_u32(fs->scratch+i*4U);
+            if(block && !valid_data_block(fs,block))return -K_EIO;
             if(block)count++;
         }
     }
     if(node->double_indirect){
         if(!valid_data_block(fs,node->double_indirect))return -K_EIO;
+        int rc=kfs_cache_read(fs,node->double_indirect,fs->scratch);if(rc<0)return rc;
+        /* Child reads reuse scratch, so preserve the root pointers first. */
+        uint32_t levels[KFS_POINTERS_PER_BLOCK];
+        for(unsigned i=0;i<KFS_POINTERS_PER_BLOCK;i++){
+            levels[i]=kfs_u32(fs->scratch+i*4U);
+            if(levels[i] && !valid_data_block(fs,levels[i]))return -K_EIO;
+        }
         count++;
         for(unsigned outer=0;outer<KFS_POINTERS_PER_BLOCK;outer++){
-            uint32_t level;int rc=pointer_read(fs,node->double_indirect,outer,&level);if(rc<0)return rc;
-            if(!level)continue;
+            if(!levels[outer])continue;
+            rc=kfs_cache_read(fs,levels[outer],fs->scratch);if(rc<0)return rc;
             count++;
             for(unsigned inner=0;inner<KFS_POINTERS_PER_BLOCK;inner++){
-                rc=pointer_read(fs,level,inner,&block);if(rc<0)return rc;
+                block=kfs_u32(fs->scratch+inner*4U);
+                if(block && !valid_data_block(fs,block))return -K_EIO;
                 if(block)count++;
             }
         }
@@ -232,9 +242,8 @@ int kfs_read_bytes(struct kilofs *fs,struct kfs_node *node,uint64_t pos,
         uint32_t block;int rc=kfs_data_block_get(fs,node,index,0,&block);
         if(rc<0)return done?(int)done:rc;
         size_t n=KFS_BLOCK-within;if(n>count-done)n=count-done;
-        if(!block)kfs_zero(fs->scratch,KFS_BLOCK);
-        else {rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return done?(int)done:rc;}
-        kfs_copy(out+done,fs->scratch+within,n);
+        if(!block)kfs_zero(out+done,n);
+        else {rc=kfs_cache_slice(fs,block,within,out+done,n);if(rc<0)return done?(int)done:rc;}
         pos+=n;done+=n;
     }
     return (int)done;

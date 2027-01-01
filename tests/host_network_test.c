@@ -291,6 +291,72 @@ static void test_dns(void) {
     udp_in(DNS,LOCAL,53,port,answer,n,false);poll_at(2);
     assert(!net_dns_result(h,&addr) && addr==NET_IPV4(1,2,3,4));
     net_dns_cancel(h);assert(net_dns_result(h,&addr)==-EBADF);
+    /* Case and trailing-dot normalization share a cache entry. A hit must
+     * not allocate a socket or transmit another query. */
+    h=net_dns_start("example.com");assert(h>=0);
+    assert(!net_dns_result(h,&addr) && addr==NET_IPV4(1,2,3,4));
+    poll_at(3);assert(!count);net_dns_cancel(h);
+    /* TTL is measured from receipt, not from the last cache hit. */
+    poll_at(2+60*NET_HZ);
+    h=net_dns_start("EXAMPLE.com.");assert(h>=0 && net_dns_result(h,&addr)==-EAGAIN);
+    poll_at(2+60*NET_HZ);assert(count);net_dns_cancel(h);clear_sent();
+    struct net_config config=net_config_get();config.dns=NET_IPV4(10,0,2,4);
+    net_config_set(&config);
+    h=net_dns_start("example.com");assert(h>=0 && net_dns_result(h,&addr)==-EAGAIN);
+    net_dns_cancel(h);
+}
+static void test_dns_ptr(void) {
+    setup(true);arp_reply(DNS);
+    int h=net_dnsptr_start("4.3.2.1.in-addr.arpa");assert(h>=0);
+    poll_at(0);
+    struct frame f=pop();const uint8_t *udp=verify_ip(&f,17);
+    uint16_t port=get16(udp);size_t qlen=get16(udp+4)-8;
+    assert(get16(udp+8+qlen-4)==12);
+    uint8_t answer[512];assert(qlen<sizeof answer-64);memcpy(answer,udp+8,qlen);
+    answer[2]=0x81;answer[3]=0x80;put16(answer+6,1);
+    size_t n=qlen;answer[n++]=0xc0;answer[n++]=0x0c;
+    put16(answer+n,12);put16(answer+n+2,1);put32(answer+n+4,30);
+    static const uint8_t target[]={4,'h','o','s','t',7,'e','x','a','m','p','l','e',0};
+    put16(answer+n+8,sizeof target);memcpy(answer+n+10,target,sizeof target);
+    n+=10+sizeof target;
+    udp_in(DNS,LOCAL,53,port,answer,n,false);poll_at(1);
+    char name[254];
+    assert(!net_dnsptr_result(h,name,sizeof name) && !strcmp(name,"host.example"));
+    assert(net_dnsptr_result(h,name,4)==-EMSGSIZE);
+    assert(net_dns_result(h,NULL)==-EINVAL);
+    net_dns_cancel(h);
+    h=net_dnsptr_start("4.3.2.1.IN-ADDR.ARPA.");
+    assert(h>=0 && !net_dnsptr_result(h,name,sizeof name) && !strcmp(name,"host.example"));
+    net_dns_cancel(h);
+    h=net_dns_start("4.3.2.1.in-addr.arpa");
+    assert(h>=0 && net_dns_result(h,NULL)==-EAGAIN);net_dns_cancel(h);
+    struct net_config c=net_config_get();c.gateway=NET_IPV4(10,0,2,99);
+    net_config_set(&c);
+    h=net_dnsptr_start("4.3.2.1.in-addr.arpa");
+    assert(h>=0 && net_dnsptr_result(h,name,sizeof name)==-EAGAIN);net_dns_cancel(h);
+}
+static void test_dns_negative(void) {
+    setup(true);arp_reply(DNS);
+    int h=net_dns_start("missing.example");assert(h>=0);
+    poll_at(0);
+    struct frame f=pop();const uint8_t *udp=verify_ip(&f,17);
+    uint16_t port=get16(udp);size_t qlen=get16(udp+4)-8;
+    uint8_t answer[512]={0};memcpy(answer,udp+8,qlen);
+    answer[2]=0x81;answer[3]=0x83;put16(answer+8,1);
+    size_t n=qlen;
+    /* SOA owner example, followed by two root names and five integers. */
+    answer[n++]=7;memcpy(answer+n,"example",7);n+=7;answer[n++]=0;
+    put16(answer+n,6);put16(answer+n+2,1);put32(answer+n+4,60);
+    put16(answer+n+8,22);n+=10;
+    answer[n++]=0;answer[n++]=0;
+    put32(answer+n+16,5);n+=20;
+    udp_in(DNS,LOCAL,53,port,answer,n,false);poll_at(1);
+    assert(net_dns_result(h,NULL)==-ENOENT);net_dns_cancel(h);clear_sent();
+    h=net_dns_start("MISSING.example.");
+    assert(h>=0 && net_dns_result(h,NULL)==-ENOENT);net_dns_cancel(h);
+    poll_at(1+5*NET_HZ);
+    h=net_dns_start("missing.example");
+    assert(h>=0 && net_dns_result(h,NULL)==-EAGAIN);net_dns_cancel(h);
 }
 static void test_dns_tcp(void) {
     setup(true);arp_reply(DNS);
@@ -444,7 +510,7 @@ static void test_fragments(void) {
     net_udp_close(txs);net_udp_close(rx);
 }
 int main(void) {
-    test_udp_arp();test_tcp();test_tcp_windows();test_tcp_pmtu();test_zero_window();test_dhcp();test_dns();test_dns_tcp();test_local_tcp();
+    test_udp_arp();test_tcp();test_tcp_windows();test_tcp_pmtu();test_zero_window();test_dhcp();test_dns();test_dns_ptr();test_dns_negative();test_dns_tcp();test_local_tcp();
     test_echo_and_config();test_udp_error();test_fragments();
     puts("Ethernet/ARP/IPv4/UDP/TCP/DHCP/DNS/ICMP/loopback PASS");return 0;
 }

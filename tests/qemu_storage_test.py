@@ -59,6 +59,10 @@ def boot(build, kind, disk, verify=False):
             off = wait(b"pksh$ ")
             send_keys(guest, keys("lsblk\n"))
             off = wait(b"NAME           BYTES        ACCESS TABLE PART UUID", off)
+            off = wait(b"pksh$ ", off)
+            # Detailed partition metadata requires access to the raw device.
+            send_keys(guest, keys("sudo lsblk\n"))
+            off = wait(b"NAME           BYTES        ACCESS TABLE PART UUID", off)
             if kind in ("ahci-ro", "nvme-ro"):
                 off = wait(b" ro GPT 1 ", off)
                 off = wait(b"pksh$ ", off)

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "../../../include/statvfs_abi.h"
 #define KFS_BLOCK 4096U
-#define KFS_MAX_BLOCKS 32768U
+#define KFS_MAX_BLOCKS 65536U
 /* KILOFS v3 is a non-journaled, little-endian block-group format.
  * Every group reserves its first eight blocks for a superblock copy,
  * descriptor table, block bitmap, inode bitmap and 128 fixed-size inodes. */
@@ -60,8 +60,11 @@ struct kfs_info {
 struct kfs_dirent {char name[KFS_NAME_MAX+1];uint32_t ino;uint8_t kind;};
 struct kfs_cache_slot {uint32_t block;uint8_t data[KFS_BLOCK];uint8_t valid,dirty,rank;};
 struct kfs_handle {uint32_t ino;uint64_t offset;unsigned flags;unsigned used;};
+#define KFS_NAME_CACHE_SLOTS 512U
+struct kfs_name_cache { uint32_t parent,ino; uint8_t kind,valid; char name[KFS_NAME_MAX+1]; };
 struct kilofs {
     struct kfs_device dev;
+    struct kfs_name_cache names[KFS_NAME_CACHE_SLOTS];
     struct kfs_cache_slot cache[KFS_CACHE_SLOTS];
     struct kfs_handle handles[KFS_HANDLES];
     uint8_t scratch[KFS_BLOCK];

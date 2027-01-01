@@ -33,6 +33,15 @@ return an error, generally ENOSYS or ENOTSUP.
 The bundled musl sources contain platform changes. Compare against the
 published 1.2.5 release before updating them. The kilons-specific code is
 under `ports/musl-kilons` and native ABI definitions remain in the kernel
-and sysroot headers. The existing native ELF plugin loader supports a
-limited set of plugins. Full dynamic executable loading, Linux binaries,
-Linux-specific syscalls and a general musl dynamic loader are not provided.
+and sysroot headers.
+
+The native AMD64 ELF loader supports startup dependencies, versioned
+symbols and initial TLS modules. The runtime plugin loader supports
+versioned symbols, per-thread dynamic TLS and eager relocation. Its
+per-object mapping limit is 32 MiB. Packed RELR relocations are supported. Lazy PLT binding and IFUNC are not supported. Linux executables and Linux system
+calls are outside the ABI contract.
+
+The build also produces libc.so and ld-kilons.so.1. The kernel maps and
+eagerly relocates the startup dependency graph, then the interpreter enters
+the executable through AT_ENTRY. See RELEASE-0.6.42.md for verified behavior
+and remaining compiler and POSIX audit limitations.

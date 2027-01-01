@@ -196,6 +196,76 @@ static void swizzle(struct parser *p,struct value *v) {
     w[4]=0;strcpy(v->swz,w);v->type=(int)n;next(p);
 }
 static struct value expression(struct parser *,int);
+/* GLSL built-ins are lowered to TGSI. Scalar-only TGSI operations are
+ * emitted component by component so vector overloads preserve every lane. */
+static int numeric(struct value v) {return v.type>=KGSL_FLOAT && v.type<=KGSL_VEC4;}
+static struct value binary(struct parser *p,const char *op,struct value a,struct value b,int type) {
+    struct value v=temp(p,type);char x[48],y[48];
+    operand(x,sizeof x,a);operand(y,sizeof y,b);
+    append(p,p->body,&p->bn,"%s %s, %s, %s\n",op,v.reg,x,y);
+    return v;
+}
+static struct value unary(struct parser *p,const char *op,struct value a,int scalar_op) {
+    struct value v=temp(p,a.type);char x[48];operand(x,sizeof x,a);
+    if(!scalar_op || a.type==KGSL_FLOAT)append(p,p->body,&p->bn,"%s %s, %s\n",op,v.reg,x);
+    else for(int i=0;i<a.type;i++) {
+        struct value lane=a;memset(lane.swz,a.swz[i],4);lane.swz[4]=0;
+        operand(x,sizeof x,lane);
+        append(p,p->body,&p->bn,"%s %s.%c, %s\n",op,v.reg,"xyzw"[i],x);
+    }
+    return v;
+}
+static struct value dot_value(struct parser *p,struct value a,struct value b) {
+    char x[48],y[48];operand(x,sizeof x,a);operand(y,sizeof y,b);
+    struct value v=temp(p,KGSL_FLOAT);
+    append(p,p->body,&p->bn,"DP%d %s, %s, %s\n",a.type,v.reg,x,y);
+    return v;
+}
+static struct value builtin(struct parser *p,const char *name) {
+    struct value args[3];int n=0;
+    if(!is(p,")"))do {
+        if(n==3){fail(p,"Too many built-in arguments.");return invalid();}
+        args[n++]=expression(p,0);
+        if(!numeric(args[n-1])){fail(p,"Invalid built-in argument.");return invalid();}
+    } while(take(p,","));
+    need(p,")");
+    if(p->failed)return invalid();
+    struct value a=n?args[0]:invalid();
+    static const struct {const char *name,*op;int scalar;} unary_ops[]={
+        {"abs","ABS",0},{"floor","FLR",0},{"fract","FRC",0},
+        {"sqrt","SQRT",1},{"inversesqrt","RSQ",1},{"sin","SIN",1},
+        {"cos","COS",1},{"exp2","EX2",1},{"log2","LG2",1}
+    };
+    for(size_t i=0;i<sizeof unary_ops/sizeof unary_ops[0];i++)if(!strcmp(name,unary_ops[i].name)) {
+        if(n!=1)break;
+        return unary(p,unary_ops[i].op,a,unary_ops[i].scalar);
+    }
+    if((!strcmp(name,"length") || !strcmp(name,"normalize")) && n==1 && a.type>=2) {
+        struct value d=dot_value(p,a,a);
+        if(!strcmp(name,"length"))return unary(p,"SQRT",d,1);
+        return binary(p,"MUL",a,unary(p,"RSQ",d,1),a.type);
+    }
+    if((!strcmp(name,"min") || !strcmp(name,"max")) && n==2 &&
+       (args[1].type==a.type || args[1].type==KGSL_FLOAT))
+        return binary(p,!strcmp(name,"min")?"MIN":"MAX",a,args[1],a.type);
+    if(!strcmp(name,"clamp") && n==3 && args[1].type==args[2].type &&
+       (args[1].type==a.type || args[1].type==KGSL_FLOAT)) {
+        struct value v=binary(p,"MAX",a,args[1],a.type);
+        return binary(p,"MIN",v,args[2],a.type);
+    }
+    if(!strcmp(name,"mix") && n==3 && args[1].type==a.type &&
+       (args[2].type==a.type || args[2].type==KGSL_FLOAT)) {
+        /* x + a * (y - x), including extrapolation. */
+        struct value delta=binary(p,"SUB",args[1],a,a.type);
+        struct value scaled=binary(p,"MUL",delta,args[2],a.type);
+        return binary(p,"ADD",a,scaled,a.type);
+    }
+    if(!strcmp(name,"distance") && n==2 && a.type>=2 && args[1].type==a.type) {
+        struct value d=binary(p,"SUB",a,args[1],a.type);
+        return unary(p,"SQRT",dot_value(p,d,d),1);
+    }
+    fail(p,"Unsupported built-in or incompatible arguments.");return invalid();
+}
 static struct value primary(struct parser *p) {
     struct value v=invalid();
     if(take(p,"(")) {v=expression(p,0);need(p,")");}
@@ -239,7 +309,7 @@ static struct value primary(struct parser *p) {
                 if(a.type!=b.type || a.type<2 || a.type>4){fail(p,"dot requires equal vectors.");return invalid();}
                 char x[48],y[48];operand(x,sizeof x,a);operand(y,sizeof y,b);
                 v=temp(p,KGSL_FLOAT);append(p,p->body,&p->bn,"DP%d %s, %s, %s\n",a.type,v.reg,x,y);
-            } else {fail(p,"Unsupported shader function.");return invalid();}
+            } else v=builtin(p,name);
         } else {
             const struct kgsl_var *var=find_any(p->info,name);
             if(var)v=varval(p,var);
@@ -264,7 +334,7 @@ static struct value expression(struct parser *p,int min) {
     if(++p->depth>32){fail(p,"Expression nesting limit exceeded.");--p->depth;return invalid();}
     if(take(p,"-")) {
         a=expression(p,3);
-        if(a.type<1 || a.type>4){fail(p,"Invalid unary minus.");return invalid();}
+        if(a.type<1 || a.type>4){fail(p,"Invalid unary minus.");--p->depth;return invalid();}
         struct value v=temp(p,a.type);char x[48];operand(x,sizeof x,a);
         append(p,p->body,&p->bn,"MOV %s, -%s\n",v.reg,x);a=v;
     } else if(take(p,"+"))a=expression(p,3);
@@ -288,7 +358,7 @@ static struct value expression(struct parser *p,int min) {
         }
         if(a.type<1 || a.type>4 || b.type<1 || b.type>4 ||
            (a.type!=b.type && a.type!=1 && b.type!=1)) {
-            fail(p,"Incompatible arithmetic operands.");return invalid();
+            fail(p,"Incompatible arithmetic operands.");--p->depth;return invalid();
         }
         int type=a.type>b.type?a.type:b.type;
         struct value v=temp(p,type);

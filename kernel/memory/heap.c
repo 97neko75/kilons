@@ -2,6 +2,7 @@
 #include <kilons/vm.h>
 #include <kilons/memory.h>
 #include <kilons/irq_guard.h>
+#include <kilons/spinlock.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -15,7 +16,7 @@
  * Block headers live in the heap. There are no hidden host allocations, and
  * pages are mapped only as allocations need them. Metadata is checked on
  * every walk; invalid/double frees fail without changing the free list.
- * UP IRQ exclusion is NOT an SMP lock. */
+ * The heap lock is acquired before any frame allocator lock. */
 struct heap_block {
     size_t size;          /* total size, including this 16-byte header */
     uint32_t magic;
@@ -25,6 +26,7 @@ _Static_assert(sizeof(struct heap_block)==16, "heap header alignment");
 static size_t used;
 static size_t heap_size;
 static bool ready;
+static struct kilons_spinlock heap_lock=KILONS_SPINLOCK_INIT;
 static struct heap_block *heap_head(void) {
     return (struct heap_block *)(uintptr_t)VM_HEAP_BASE;
 }
@@ -100,7 +102,7 @@ rollback:
 }
 /* Grow in page batches, with all-or-nothing mapping. The free-list metadata is
  * changed only after every backing frame has been installed. Caller holds the
- * UP IRQ guard. */
+ * heap lock. */
 static bool grow_heap(size_t required_tail) {
     if(heap_size>=HEAP_MAX_SIZE)return false;
     size_t increment=16U*(size_t)PAGE_SIZE;
@@ -149,8 +151,8 @@ void *kmalloc(size_t bytes) {
     if(!ready || !bytes || bytes>HEAP_MAX_SIZE-sizeof(struct heap_block))return NULL;
     size_t payload=(bytes+(HEAP_ALIGN-1))&~(size_t)(HEAP_ALIGN-1);
     size_t want=payload+sizeof(struct heap_block);
-    uint64_t irq=kilons_irq_save();
-    if(!heap_walk(NULL,NULL)) {kilons_irq_restore(irq);return NULL;}
+    uint64_t irq=kilons_spin_lock_irqsave(&heap_lock);
+    if(!heap_walk(NULL,NULL)) {kilons_spin_unlock_irqrestore(&heap_lock,irq);return NULL;}
 retry:
     for(size_t pos=0;pos<heap_size;) {
         struct heap_block *b=(struct heap_block *)(uintptr_t)(VM_HEAP_BASE+pos);
@@ -165,7 +167,7 @@ retry:
             b->magic=USED_MAGIC;
             used+=b->size-sizeof(*b);
             void *answer=b+1;
-            kilons_irq_restore(irq);
+            kilons_spin_unlock_irqrestore(&heap_lock,irq);
             return answer;
         }
         pos+=b->size;
@@ -185,33 +187,33 @@ retry:
         required_tail=want+sizeof(struct heap_block);
     }
     if(grow_heap(required_tail))goto retry;
-    kilons_irq_restore(irq);
+    kilons_spin_unlock_irqrestore(&heap_lock,irq);
     return NULL;
 }
 bool kfree(void *ptr) {
     if(!ready || !ptr || (uintptr_t)ptr<VM_HEAP_BASE+sizeof(struct heap_block) ||
-       (uintptr_t)ptr>=VM_HEAP_BASE+heap_size || ((uintptr_t)ptr&(HEAP_ALIGN-1)))return false;
-    uint64_t irq=kilons_irq_save();
+       ((uintptr_t)ptr&(HEAP_ALIGN-1)))return false;
+    uint64_t irq=kilons_spin_lock_irqsave(&heap_lock);
     struct heap_block *b=NULL;
-    if(!heap_walk(ptr,&b) || !b || b->magic!=USED_MAGIC) {
-        kilons_irq_restore(irq);return false;
+    if((uintptr_t)ptr>=VM_HEAP_BASE+heap_size || !heap_walk(ptr,&b) || !b || b->magic!=USED_MAGIC) {
+        kilons_spin_unlock_irqrestore(&heap_lock,irq);return false;
     }
     used-=b->size-sizeof(*b);
     b->magic=FREE_MAGIC;
     bool ok=coalesce();
-    kilons_irq_restore(irq);
+    kilons_spin_unlock_irqrestore(&heap_lock,irq);
     return ok;
 }
 size_t heap_used_bytes(void) {
-    uint64_t irq=kilons_irq_save();
+    uint64_t irq=kilons_spin_lock_irqsave(&heap_lock);
     size_t result=used;
-    kilons_irq_restore(irq);
+    kilons_spin_unlock_irqrestore(&heap_lock,irq);
     return result;
 }
 bool heap_validate(void) {
-    uint64_t flags=kilons_irq_save();
+    uint64_t flags=kilons_spin_lock_irqsave(&heap_lock);
     bool result=ready && heap_walk(NULL,NULL);
-    kilons_irq_restore(flags);
+    kilons_spin_unlock_irqrestore(&heap_lock,flags);
     return result;
 }
 size_t heap_capacity_bytes(void) {return (size_t)HEAP_MAX_SIZE;}

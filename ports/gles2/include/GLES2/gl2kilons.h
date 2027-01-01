@@ -13,7 +13,14 @@ typedef struct kilons_gles2_context kilons_gles2_context;
  * NULL device selects /dev/gpu0. Failure returns NULL and sets errno. */
 kilons_gles2_context *kilons_gles2_create(const char *device, unsigned width,
                                           unsigned height);
-/* The current context is process-global. Serialize all calls externally. */
+/* Resize the default color/depth target. GL objects and viewport state are
+ * retained. Returns -1 with errno on failure. A device error can lose the
+ * context; allocation failure leaves the old target intact. */
+int kilons_gles2_resize(kilons_gles2_context *context, unsigned width, unsigned height);
+/* Read the entire default framebuffer as tightly packed, bottom-up RGBA8.
+ * Independent of GL framebuffer bindings and pixel packing. */
+int kilons_gles2_read_default(kilons_gles2_context *,void *pixels,size_t bytes);
+/* The current context is thread-local. Serialize access to each context. */
 void kilons_gles2_make_current(kilons_gles2_context *context);
 /* Release the session even if closing fails. Returns -1 with errno on failure. */
 int kilons_gles2_destroy(kilons_gles2_context *context);

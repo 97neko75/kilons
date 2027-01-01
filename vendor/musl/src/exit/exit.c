@@ -27,7 +27,13 @@ weak_alias(libc_exit_fini, __libc_exit_fini);
 _Noreturn void exit(int code)
 {
 	__funcs_on_exit();
-	__libc_exit_fini();
+	/* The kernel orders startup DSOs in reverse dependency order. */
+	size_t *aux = libc.auxv;
+	void (**fini)(void) = 0;
+	for (; aux && aux[0]; aux += 2)
+		if (aux[0] == 0x6b02) fini = (void (**)(void))aux[1];
+	if (fini) for (; *fini; fini++) (*fini)();
+	else __libc_exit_fini();
 	__stdio_exit();
 	_Exit(code);
 }

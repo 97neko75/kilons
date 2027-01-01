@@ -23,8 +23,12 @@
 #define N_ENOBUFS 105
 #define N_ENOENT K_ENOENT
 extern uint64_t net_ticks;
-extern struct net_config net_cfg;
-extern struct net_device net_dev;
+unsigned net_current_index(void);
+struct net_config *net_config_ref(void);
+struct net_device *net_device_ref(void);
+int net_context_select(unsigned index);
+#define net_cfg (*net_config_ref())
+#define net_dev (*net_device_ref())
 static inline uint16_t n_get16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0]<<8)|p[1]); }
 static inline uint32_t n_get32(const uint8_t *p) { return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]; }
 static inline void n_put16(uint8_t *p,uint16_t x) { p[0]=(uint8_t)(x>>8);p[1]=(uint8_t)x; }
@@ -52,6 +56,7 @@ void n_tcp_mtu(uint32_t local,uint32_t remote,const uint8_t *quote,unsigned mtu,
 void n_dhcp_reset(void);
 void n_dhcp_tick(void);
 void n_dns_reset(void);
+void n_dns_cache_flush(void);
 void n_dns_tick(void);
 uint32_t n_source_address(uint32_t destination);
 void n_echo_reset(void);

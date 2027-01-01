@@ -425,6 +425,34 @@ static void test_texture(void) {
     glDeleteBuffers(1,&buf);glDeleteProgram(p);glUseProgram(0);
     glDeleteShader(v);glDeleteShader(f);glActiveTexture(GL_TEXTURE0);no_error();
 }
+/* Exercise the compiler through the public GL API and real virgl readback. */
+static void test_glsl_builtins(void) {
+    const char *vs="attribute vec4 p; void main(){gl_Position=p;}";
+    const char *fs="precision mediump float; void main(){"
+        "vec3 a = normalize(vec3(0.0, 2.0, 0.0));"
+        "vec3 b = mix(vec3(1.0,0.0,0.0),a,0.75);"
+        "vec3 c = clamp(b,0.0,1.0);"
+        "float d = distance(vec2(0.0,0.0),vec2(0.0,1.0));"
+        "gl_FragColor=vec4(c,d);}";
+    GLuint v=glsl_shader(GL_VERTEX_SHADER,vs),f=glsl_shader(GL_FRAGMENT_SHADER,fs);
+    GLuint p=glCreateProgram();glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);
+    GLint ok=0;glGetProgramiv(p,GL_LINK_STATUS,&ok);
+    if(!ok){char log[160];glGetProgramInfoLog(p,sizeof log,NULL,log);fprintf(stderr,"%s\n",log);}
+    assert(ok);glUseProgram(p);
+    const float vertices[]={-.8f,-.8f,0,1,.8f,-.8f,0,1,0,.8f,0,1};
+    GLuint b;glGenBuffers(1,&b);glBindBuffer(GL_ARRAY_BUFFER,b);
+    glBufferData(GL_ARRAY_BUFFER,sizeof vertices,vertices,GL_STATIC_DRAW);
+    glVertexAttribPointer(0,4,GL_FLOAT,GL_FALSE,0,0);glEnableVertexAttribArray(0);
+    glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES,0,3);no_error();pixel(32,32,64,191,0,255);
+    glDisableVertexAttribArray(0);glDeleteBuffers(1,&b);glUseProgram(0);
+    glDeleteProgram(p);glDeleteShader(v);glDeleteShader(f);no_error();
+    GLuint bad=glCreateShader(GL_FRAGMENT_SHADER);
+    const char *src="void main(){gl_FragColor=vec4(clamp(vec3(1.0),vec2(0.0),1.0),1.0);}";
+    glShaderSource(bad,1,&src,NULL);glCompileShader(bad);
+    glGetShaderiv(bad,GL_COMPILE_STATUS,&ok);assert(!ok);
+    glDeleteShader(bad);no_error();
+}
 static void test_framebuffer(void) {
     GLuint fb,tex,rb;
     GLint v=0;
@@ -488,7 +516,7 @@ int main(void) {
     assert(!kilons_gles2_create(NULL,0,1) && errno==EINVAL);
     kilons_gles2_context *c=kilons_gles2_create(NULL,64,64);assert(c);
     kilons_gles2_make_current(c);
-    test_api();test_render();test_state();test_limits();test_texture();test_glsl();
+    test_api();test_render();test_state();test_limits();test_texture();test_glsl();test_glsl_builtins();
     test_framebuffer();test_stencil();
 #ifndef GLES2_TEST_REAL
     fail_submit=submits+1;

@@ -81,6 +81,7 @@ struct kilons_gles2_context {
     virgl_client *client;
     unsigned width,height, resource_mask;
     unsigned target_width,target_height;
+    uint32_t default_color,default_depth,default_color_surface,default_depth_surface;
     uint32_t target_color;
     int target_bgra, user_surfaces;
     GLenum error, depth_func, blend_src, blend_dst;
@@ -103,8 +104,8 @@ struct kilons_gles2_context {
     uint32_t next_shader, internal;
 };
 
-/* The device is exclusive and this interface requires external serialization. */
-static kilons_gles2_context *current;
+/* Each context requires external serialization. */
+static __thread kilons_gles2_context *current;
 
 static kilons_gles2_context *context(void) {
     return current && !current->lost ? current : NULL;
@@ -232,11 +233,11 @@ static int activate_framebuffer(kilons_gles2_context *c) {
     struct kgpu_submit s;
     struct kv3_encoder e;
     kv3_begin(&e,&s);
-    kv3_framebuffer_depth(&e,SURFACE_COLOR,SURFACE_DEPTH);
+    kv3_framebuffer_depth(&e,c->default_color_surface,c->default_depth_surface);
     if(c->user_surfaces&1)kv3_destroy(&e,KV3_SURFACE,USER_COLOR);
     if(c->user_surfaces&2)kv3_destroy(&e,KV3_SURFACE,USER_DEPTH);
     if(!submit(c,&e))return 0;
-    c->user_surfaces=0;c->target_color=COLOR;c->target_bgra=1;
+    c->user_surfaces=0;c->target_color=c->default_color;c->target_bgra=1;
     c->target_width=c->width;c->target_height=c->height;c->fixed_dirty=1;
     struct framebuffer *f=c->framebuffer;
     if(!f || framebuffer_status(f)!=GL_FRAMEBUFFER_COMPLETE)return 1;
@@ -300,6 +301,8 @@ kilons_gles2_context *kilons_gles2_create(const char *device,unsigned width,unsi
     kilons_gles2_context *c=calloc(1,sizeof *c);
     if(!c)return NULL;
     c->width=width;c->height=height;c->target_width=width;c->target_height=height;
+    c->default_color=COLOR;c->default_depth=DEPTH;
+    c->default_color_surface=SURFACE_COLOR;c->default_depth_surface=SURFACE_DEPTH;
     c->target_color=COLOR;c->target_bgra=1;c->next_name=1;c->next_shader=FIRST_SHADER;
     c->depth_func=GL_LESS;c->depth_write=1;c->blend_src=GL_ONE;c->blend_dst=GL_ZERO;
     for(unsigned i=0;i<2;i++)c->stencil[i]=(struct stencil_face){
@@ -332,6 +335,58 @@ failed: {
         return NULL;
     }
 }
+/* Replace the default framebuffer without destroying GL objects. Allocate
+ * both resources first; an exhausted resource table leaves the old target
+ * usable. A failed GPU submission can have executed partially and loses the
+ * context, as with other commands. */
+int kilons_gles2_resize(kilons_gles2_context *c,unsigned width,unsigned height) {
+    if(!c || !width || !height || width>VIRGL_CLIENT_MAX_TEXTURE_DIMENSION ||
+       height>VIRGL_CLIENT_MAX_TEXTURE_DIMENSION || width>KGPU_MAX_PIXELS/height) {
+        errno=EINVAL;return -1;
+    }
+    if(c->lost){errno=EIO;return -1;}
+    if(c->width==width && c->height==height)return 0;
+    uint32_t color=resource_new(c,width,height,KGPU_BGRA8);
+    if(!color){errno=c->lost?EIO:ENOSPC;return -1;}
+    uint32_t depth=resource_new(c,width,height,KGPU_Z24S8);
+    if(!depth) {
+        if(!c->lost)(void)resource_drop(c,color);
+        errno=c->lost?EIO:ENOSPC;return -1;
+    }
+    uint32_t cs=c->default_color_surface==SURFACE_COLOR?9U:SURFACE_COLOR;
+    uint32_t ds=c->default_depth_surface==SURFACE_DEPTH?10U:SURFACE_DEPTH;
+    struct kgpu_submit stream;struct kv3_encoder e;
+    kv3_begin(&e,&stream);
+    kv3_surface(&e,cs,color,KGPU_BGRA8);
+    kv3_surface(&e,ds,depth,KGPU_Z24S8);
+    if(!c->framebuffer)kv3_framebuffer_depth(&e,cs,ds);
+    kv3_destroy(&e,KV3_SURFACE,c->default_color_surface);
+    kv3_destroy(&e,KV3_SURFACE,c->default_depth_surface);
+    if(!submit(c,&e)){errno=EIO;return -1;}
+    uint32_t old_color=c->default_color,old_depth=c->default_depth;
+    c->default_color=color;c->default_depth=depth;
+    c->default_color_surface=cs;c->default_depth_surface=ds;
+    c->width=width;c->height=height;
+    if(!c->framebuffer) {
+        c->target_color=color;c->target_width=width;c->target_height=height;
+    }
+    c->fixed_dirty=1;
+    if(!resource_drop(c,old_color) || !resource_drop(c,old_depth)) {
+        errno=EIO;return -1;
+    }
+    return 0;
+}
+int kilons_gles2_read_default(kilons_gles2_context *c,void *pixels,size_t bytes) {
+    if(!c || !pixels || bytes!=(size_t)c->width*c->height*4U) {errno=EINVAL;return -1;}
+    if(c->lost){errno=EIO;return -1;}
+    if(virgl_client_resource_transfer(c->client,c->default_color,KGPU_FROM_HOST)<0 ||
+       virgl_client_resource_read(c->client,c->default_color,0,pixels,bytes)<0) {
+        gpu_lost(c);errno=EIO;return -1;
+    }
+    unsigned char *p=pixels;
+    for(size_t i=0;i<bytes;i+=4) {unsigned char b=p[i];p[i]=p[i+2];p[i+2]=b;}
+    return 0;
+}
 void kilons_gles2_make_current(kilons_gles2_context *c) {current=c;}
 int kilons_gles2_destroy(kilons_gles2_context *c) {
     if(!c)return 0;
@@ -360,7 +415,7 @@ const GLubyte *glGetString(GLenum name) {
     case GL_RENDERER:return (const GLubyte *)"virgl";
     case GL_VERSION:return (const GLubyte *)"OpenGL ES 2.0 kilons subset";
     case GL_SHADING_LANGUAGE_VERSION:return (const GLubyte *)"OpenGL ES GLSL ES 1.00 kilons subset";
-    case GL_EXTENSIONS:return (const GLubyte *)"GL_KILONS_shader_tgsi";
+    case GL_EXTENSIONS:return (const GLubyte *)"GL_OES_packed_depth_stencil GL_KILONS_shader_tgsi";
     default:error_at(c,GL_INVALID_ENUM);return NULL;
     }
 }

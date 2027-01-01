@@ -1,7 +1,8 @@
 #ifndef _FEATURES_H
 #define _FEATURES_H
 
-#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 202405L && !defined(_XOPEN_SOURCE)
+#if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 202405L) \
+ || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 800)
 #define __KILONS_POSIX_2024 1
 #endif
 

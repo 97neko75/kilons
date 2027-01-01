@@ -22,7 +22,8 @@ static bool disk_read(void *ctx,uint64_t lba,uint8_t out[512]){
     if(lba==0){out[510]=0x55;out[511]=0xaa;out[446+4]=0x0c;le32(out+446+8,START);le32(out+446+12,TOTAL);return true;}
     if(lba==START){out[510]=0x55;out[511]=0xaa;le16(out+11,512);out[13]=1;le16(out+14,32);out[16]=1;le32(out+32,TOTAL);le32(out+36,600);le32(out+44,2);return true;}
     if(lba==START+32){
-        le32(out,0x0ffffff8);le32(out+4,0x0fffffff);
+        /* Dirty volumes are mounted read-only until checked externally. */
+        le32(out,0x0ffffff8);le32(out+4,0x07ffffff);
         for(unsigned i=2;i<=5;i++)le32(out+4*i,0x0fffffff);
         return true;
     }
@@ -228,6 +229,6 @@ int main(void){
     assert(vfs_access("/mnt/disk/HELLO.TXT",2)==-1 && vfs_errno()==K_EROFS);
     assert(vfs_unlink("/mnt/disk/HELLO.TXT")==-1 && vfs_errno()==K_EROFS);
     assert(vfs_rmdir("/mnt/disk")==-1);
-    puts(KILONS_VERSION_STRING " pathname/inode/dentry/permissions/lseek/MBR/read-only FAT32 PASS");
+    puts(KILONS_VERSION_STRING " pathname/inode/dentry/permissions/lseek/MBR/dirty FAT32 read-only PASS");
     return 0;
 }

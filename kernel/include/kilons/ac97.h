@@ -16,6 +16,18 @@ bool ac97_capture_ready(void);
 int ac97_capture_read(void *,size_t);
 int ac97_capture_control(unsigned long,void *);
 int ac97_control(unsigned long,void *);
+unsigned ac97_device_count(void);
+void ac97_poll_all(void);
+bool ac97_claim_at(unsigned);
+void ac97_release_at(unsigned);
+bool ac97_capture_claim_at(unsigned);
+void ac97_capture_release_at(unsigned);
+bool ac97_capture_ready_at(unsigned);
+bool ac97_writable_at(unsigned);
+int ac97_read_at(unsigned,void *,size_t);
+int ac97_write_at(unsigned,const void *,size_t);
+int ac97_control_at(unsigned,unsigned long,void *,bool);
+
 /* Test harness substitutes port and physical memory access. */
 #ifdef KILONS_AC97_TEST
 uint8_t ac97_test_in8(uint16_t);

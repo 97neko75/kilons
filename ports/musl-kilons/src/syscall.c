@@ -99,6 +99,7 @@ static long native_select_timeval(long count,fd_set *r,fd_set *w,fd_set *e,
 }
 long __kilons_syscall(long n,long a,long b,long c,long d,long e,long f)
 {
+    if(n==290 || n==284)return kilons_raw(640,a,n==290?b:0,0,0,0,0);
     if(n==7) {
         struct timespec timeout={c>=0?c/1000:0,c>=0?(c%1000)*1000000:0};
         return native_poll((void *)a,b,c>=0?&timeout:0,0,0);
@@ -170,6 +171,13 @@ long __kilons_syscall(long n,long a,long b,long c,long d,long e,long f)
         if(op==0)return d?kilons_raw(609,a,c,d,shared,0,0):kilons_raw(606,a,c,0,shared,0,0);
         if(op==1)return kilons_raw(607,a,c,0,shared,0,0);
         return -ENOSYS;
+    }
+    if(n==309) {
+        long cpu=kilons_raw(634,0,0,0,0,0,0);
+        if(cpu<0)return cpu;
+        if(a)*(unsigned *)a=(unsigned)cpu;
+        if(b)*(unsigned *)b=0;
+        return 0;
     }
     if(n==318) { long r=kilons_raw(614,a,b,0,0,0,0);return r<0?r:b; }
     if(n==218)return kilons_raw(631,a,0,0,0,0,0);
@@ -265,6 +273,10 @@ long __kilons_syscall(long n,long a,long b,long c,long d,long e,long f)
         extern long __kilons_getdents(long,void *,size_t);
         return __kilons_getdents(a,(void *)b,c);
     }
+    /* musl uses the legacy chown numbers on x86-64. The native kernel
+     * represents all ownership changes through fchownat, including fds. */
+    if(n==92 || n==94)return kilons_raw(260,-100,a,b,c,n==94?0x100:0,0);
+    if(n==93)return kilons_raw(260,a,0,b,c,0,1);
     /* musl futimens uses utimensat(fd, NULL, ...); kilons has a by-fd flag. */
     if(n==280)return kilons_raw(280,a,b,c,d,!b,0);
     if(n==86)return kilons_raw(265,-100,a,-100,b,0,0);
@@ -281,7 +293,7 @@ long __kilons_syscall(long n,long a,long b,long c,long d,long e,long f)
     /* Native entries with the same argument layouts. */
     switch(n) {
     case 0: case 1: case 3: case 16: case 8: case 9: case 10: case 11:
-    case 17: case 18: case 19: case 20: case 21: case 22: case 24: case 26:
+    case 17: case 18: case 19: case 20: case 21: case 22: case 24: case 26: case 27: case 28:
     case 32: case 33: case 34: case 35: case 36: case 38: case 39:
     case 41: case 42: case 43: case 44: case 45: case 46: case 47:
     case 48: case 49: case 50: case 51: case 52: case 53: case 55:
@@ -290,7 +302,7 @@ long __kilons_syscall(long n,long a,long b,long c,long d,long e,long f)
     case 84: case 87: case 88: case 89: case 90: case 91: case 95:
     case 102: case 104: case 105: case 106: case 107: case 108:
     case 109: case 110: case 112: case 115: case 117: case 119:
-    case 121: case 124: case 137: case 138: case 158: case 162:
+    case 121: case 124: case 137: case 138: case 140: case 141: case 158: case 162:
     case 228: case 229: case 230: case 247: case 257: case 258:
     case 260: case 263: case 264: case 265: case 266: case 267:
     case 280: case 288: case 292: case 293: case 295:

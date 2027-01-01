@@ -197,6 +197,16 @@ def main(binary):
                    (3, 's', 'Changed')], 's', ('hello',))
         m = b.receive(lambda m: m[0] == 4 and m[2].get(3) == 'Changed')
         assert m[2][7] == a.name and body_string(m[3]) == 'hello'
+        # Exercise growth of both the incoming and outgoing queues. Fragment
+        # the wire message so it crosses several allocation boundaries.
+        payload = 'kilons-' * 4096
+        wire = message(4, a.seq, [(1, 'o', '/test'), (2, 's', 'org.kilons.Test'),
+                                 (3, 's', 'Large')], 's', (payload,))
+        a.seq += 1
+        for offset in range(0, len(wire), 701):
+            a.s.sendall(wire[offset:offset+701])
+        m = b.receive(lambda m: m[0] == 4 and m[2].get(3) == 'Large')
+        assert m[2][7] == a.name and body_string(m[3]) == payload
         seq = b.send(1, [(1, 'o', '/test'), (2, 's', 'org.kilons.Test'),
                          (3, 's', 'Ping'), (6, 's', 'org.kilons.Test')], 's', ('ping',))
         m = a.receive(lambda m: m[0] == 1 and m[2].get(3) == 'Ping')

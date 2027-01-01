@@ -122,11 +122,14 @@ static char *dummy_gettextdomain()
 
 weak_alias(dummy_gettextdomain, __gettextdomain);
 
-char *dcngettext(const char *domainname, const char *msgid1, const char *msgid2, unsigned long int n, int category)
+/* Explicit locale selection avoids changing the calling thread's locale. */
+static char *translate(const char *domainname, const char *msgid1,
+                       const char *msgid2, unsigned long n, int category,
+                       locale_t loc)
 {
 	static struct msgcat *volatile cats;
 	struct msgcat *p;
-	struct __locale_struct *loc = CURRENT_LOCALE;
+	if (loc == LC_GLOBAL_LOCALE) loc = &libc.global_locale;
 	const struct __locale_map *lm;
 	size_t domlen;
 	struct binding *q;
@@ -265,6 +268,38 @@ notrans:
 	}
 	errno = old_errno;
 	return (char *)trans;
+}
+
+char *dcngettext(const char *domain, const char *one, const char *many,
+                 unsigned long n, int category)
+{
+    return translate(domain, one, many, n, category, CURRENT_LOCALE);
+}
+char *dcngettext_l(const char *domain, const char *one, const char *many,
+                   unsigned long n, int category, locale_t loc)
+{
+    return translate(domain, one, many, n, category, loc);
+}
+char *dcgettext_l(const char *domain, const char *msg, int category, locale_t loc)
+{
+    return translate(domain, msg, 0, 1, category, loc);
+}
+char *dgettext_l(const char *domain, const char *msg, locale_t loc)
+{
+    return translate(domain, msg, 0, 1, LC_MESSAGES, loc);
+}
+char *gettext_l(const char *msg, locale_t loc)
+{
+    return translate(0, msg, 0, 1, LC_MESSAGES, loc);
+}
+char *dngettext_l(const char *domain, const char *one, const char *many,
+                    unsigned long n, locale_t loc)
+{
+    return translate(domain, one, many, n, LC_MESSAGES, loc);
+}
+char *ngettext_l(const char *one, const char *many, unsigned long n, locale_t loc)
+{
+    return translate(0, one, many, n, LC_MESSAGES, loc);
 }
 
 char *dcgettext(const char *domainname, const char *msgid, int category)

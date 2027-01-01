@@ -4,6 +4,7 @@
 /* The kernel and libc agree on these values. User programs use the
  * standard declarations in <poll.h> and <sys/uio.h>. */
 #include "io_limits.h"
+#define KILONS_SYS_EVENTFD 640
 #define KILONS_SYS_READV 19
 #define KILONS_SYS_WRITEV 20
 #define KILONS_SYS_PREADV 295

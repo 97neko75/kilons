@@ -9,13 +9,14 @@ import zlib
 
 SECTOR = 512
 LIMIT = 128 * 1024 * 1024
+IMAGE_LIMIT = 1024 * 1024 * 1024
 ENTRY = struct.Struct("<III")
 
 
 def pack(source, output):
     size = source.stat().st_size
-    if not source.is_file() or not size or size % SECTOR or size > LIMIT - SECTOR:
-        raise ValueError("image must be sector aligned and smaller than 128 MiB")
+    if not source.is_file() or not size or size % SECTOR or size > IMAGE_LIMIT:
+        raise ValueError("image must be sector aligned and at most 1 GiB")
     if output.exists() or output.is_symlink():
         raise ValueError("output already exists")
     entries, crc, packed = [], 0, 0

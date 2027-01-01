@@ -30,6 +30,9 @@ const struct pci_device *pci_find_class(uint8_t class_code,uint8_t subclass,uint
 uint32_t pci_read32(struct pci_address,uint16_t offset);
 uint16_t pci_read16(struct pci_address,uint16_t offset);
 void pci_write16(struct pci_address,uint16_t offset,uint16_t value);
+/* Atomically modify the command word without touching W1C status bits.
+ * The readback must reflect every requested change. */
+bool pci_update_command(struct pci_address,uint16_t clear_bits,uint16_t set_bits);
 bool pci_enable(const struct pci_device *,uint16_t command_bits);
 struct pci_bar pci_get_bar(const struct pci_device *,unsigned index);
 #ifdef KILONS_PCI_TEST

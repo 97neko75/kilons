@@ -7,6 +7,8 @@
 #define KILONS_SYS_MOUNT_INFO 628
 #define KILONS_FS_KILOFS 1
 #define KILONS_FS_FAT32 2
+#define KILONS_FS_EXFAT 3
+#define KILONS_FS_ISO9660 4
 /* Stable fixed-size records for copying across the kernel boundary. */
 struct kilons_proc_info {
     uint32_t pid,ppid,uid,state;

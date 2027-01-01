@@ -34,6 +34,10 @@ uint64_t page_alloc(void) {
     }
     return 0;
 }
+uint64_t page_alloc_below(uint64_t ceiling) {
+    if(high_dma && ceiling<=UINT64_C(0x100000000))return 0;
+    return page_alloc();
+}
 bool page_free(uint64_t p) {
     for(unsigned i=0;i<48;i++)if(allocated[i] && addresses[i]==p) {
         allocated[i]=false;return true;
@@ -71,7 +75,7 @@ static void identify(uint8_t *buf,unsigned n) {
         setword(buf,83,n==2?0x4400:0x7400);
         setword(buf,100,0x4000);setword(buf,101,0x1234);setword(buf,102,1);
     }
-    if(mode[n]==BAD_SECTOR){setword(buf,106,0x5000);setword(buf,117,2048);}
+    if(mode[n]==BAD_SECTOR){setword(buf,106,0x5000);setword(buf,117,1024);}
     setword(buf,27,0x5445);setword(buf,28,0x5354);
 }
 static void execute(unsigned n) {
@@ -165,6 +169,8 @@ static void identify_validation(void) {
     setword(data,49,0x200);assert(!ahci_decode_identify(data,&info));
     identify(data,0);setword(data,0,0x8000);assert(!ahci_decode_identify(data,&info));
     mode[0]=BAD_SECTOR;identify(data,0);assert(!ahci_decode_identify(data,&info));mode[0]=NORMAL;
+    identify(data,0);setword(data,106,0x5000);setword(data,117,2048);
+    assert(ahci_decode_identify(data,&info) && info.sector_size==4096);
     assert(!ahci_decode_identify(NULL,&info) && !ahci_decode_identify(data,NULL));
 }
 int main(void) {

@@ -1,10 +1,6 @@
 /* Ring 3 entry, cooperative syscall suspension, process exit/fault recovery.
  * Every return to kernel passes through the saved kernel launcher frame.
- * Only one user process executes at any instant on this bootstrap CPU. */
-.section .bss,"aw",@nobits
-.align 8
-ring3_saved_rsp: .quad 0
-ring3_saved_fpu: .quad 0
+ * Each CPU has its own launcher frame and FPU save pointer in GS. */
 .section .text,"ax"
 .code64
 .global ring3_resume
@@ -15,9 +11,9 @@ ring3_resume:
     pushq %r13
     pushq %r14
     pushq %r15
-    movq %rsp,ring3_saved_rsp(%rip)
+    movq %rsp,%gs:0
     cli
-    movq %rsi,ring3_saved_fpu(%rip)
+    movq %rsi,%gs:8
     fxrstor64 (%rsi)
     /* Build a valid 64-bit privilege-change iret frame. */
     movq %rdi,%r11
@@ -41,9 +37,11 @@ ring3_resume:
     movq 104(%r11),%rcx
     movq 112(%r11),%rax
     movq 32(%r11),%r11
+    swapgs
     iretq
 .global ring3_syscall_stub
 ring3_syscall_stub:
+    swapgs
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -82,19 +80,19 @@ ring3_syscall_stub:
     popq %rdx
     popq %rcx
     popq %rax
+    swapgs
     iretq
 .global ring3_switch_to_kernel
 ring3_switch_to_kernel:
     cli
-    movq ring3_saved_fpu(%rip),%rax
+    movq %gs:8,%rax
     fxsave64 (%rax)
-    movq ring3_saved_rsp(%rip),%rsp
+    movq %gs:0,%rsp
     popq %r15
     popq %r14
     popq %r13
     popq %r12
     popq %rbx
     popq %rbp
-    sti
     ret
 .section .note.GNU-stack,"",@progbits

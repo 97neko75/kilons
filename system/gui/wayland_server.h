@@ -3,12 +3,13 @@
 #include "wayland_wire.h"
 #include <poll.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define KWL_MAX_CLIENTS 12
+#define KWL_MAX_CLIENTS 64
 #define KWL_POLL_COUNT (1+KWL_MAX_CLIENTS)
 #define KWL_MAX_WIDTH 1024
 #define KWL_MAX_HEIGHT 768
@@ -45,6 +46,11 @@ void kwl_server_remove_xwayland_client(struct kwl_server *);
  * surface has not arrived yet, 0 on success, and -1 for an invalid role. */
 int kwl_xwayland_associate(struct kwl_server *,uint32_t surface_id,const char *title);
 void kwl_xwayland_disassociate(struct kwl_server *,uint32_t surface_id);
+/* Modern Xwayland associates windows using a commit-synchronized serial.
+ * Return 1 while the matching commit is pending, 0 on success, -1 on error. */
+int kwl_xwayland_associate_serial(struct kwl_server *,uint64_t serial,
+                                  const char *title,uint32_t *surface_id);
+void kwl_xwayland_disassociate_serial(struct kwl_server *,uint64_t serial);
 /* Returns the private Xwayland wl_surface ID, or zero for other surfaces. */
 uint32_t kwl_xwayland_surface_id(const struct kwl_surface *);
 void kwl_server_pollfds(struct kwl_server *,struct pollfd [KWL_POLL_COUNT]);

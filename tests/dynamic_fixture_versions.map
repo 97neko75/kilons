@@ -1,0 +1,4 @@
+KILONS_FIXTURE_1 {
+    global: shared_value; shared_function; lib_initialized; shared_tls; relr_pointer;
+    local: *;
+};

@@ -4,14 +4,15 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* UP, polled network stack. IPv4 addresses are host-order numbers with the
+/* Serialized, polled network stack. IPv4 addresses are host-order numbers with the
  * first octet in bits 31..24. Ports and ticks are also in host order.
  * Transmit must copy the frame before returning and must never call back into
- * the stack. All entry points must be serialized by the caller on UP. */
+ * the stack. All entry points must be serialized by the kernel network lock. */
 #define NET_IPV4(a,b,c,d) (((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(uint32_t)(d))
 #define NET_BROADCAST UINT32_C(0xffffffff)
 #define NET_LOOPBACK UINT32_C(0x7f000001)
 #define NET_HZ 100U
+#define NET_MAX_INTERFACES 4U
 #define NET_MTU 1500U
 #define NET_UDP_MAX 8192U
 #define NET_FRAME_MAX 1514U
@@ -32,6 +33,7 @@ struct net_peer {
     struct net6_addr v6;
 };
 int net6_info_get(struct net6_info *);
+int net6_routes_get(struct net6_routes *);
 int net_link_set(bool up);
 bool net_link_up(void);
 int net6_address_add(const struct net6_addr *,unsigned prefix);
@@ -57,6 +59,17 @@ int net_tcp6_connect(int,const struct net6_addr *,uint16_t);
 int net_init(const struct net_device *device,uint64_t ticks);
 /* Initialize the software loopback before probing physical devices. */
 void net_init_loopback(uint64_t ticks);
+/* Registration preserves existing interfaces and their protocol state.
+ * Index zero is the default interface. Selection is internal to serialized
+ * kernel operations and must be restored after a scoped operation. */
+int net_register(const struct net_device *,uint64_t ticks);
+unsigned net_interface_count(void);
+unsigned net_current_index(void);
+int net_context_select(unsigned index);
+int net_interface_find4(uint32_t address);
+int net_interface_find6(const struct net6_addr *address);
+int net_route4(uint32_t destination);
+int net_route6(const struct net6_addr *destination);
 bool net_has_device(void);
 bool net_is_loopback(uint32_t address);
 bool net_ready(void);
@@ -128,6 +141,8 @@ void net_dhcp_start(void);
 void net_dhcp_stop(void);
 int net_dns_start(const char *name);
 int net_dns6_start(const char *name);
+int net_dnsptr_start(const char *name);
+int net_dnsptr_result(int handle,char *name,size_t capacity);
 int net_dns6_result(int handle,struct net6_addr *address);
 int net_dns_result(int handle,uint32_t *address);
 void net_dns_cancel(int handle);

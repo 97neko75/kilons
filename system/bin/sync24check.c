@@ -218,6 +218,9 @@ int main(void)
     int master,slave;
     struct winsize size={.ws_row=24,.ws_col=80},readback={0};
     CHECK(!openpty(&master,&slave,NULL,NULL,&size));
+    char ptyname[64];
+    CHECK(!ptsname_r(master,ptyname,sizeof ptyname) && !strncmp(ptyname,"/dev/pts/",9));
+    CHECK(ptsname_r(master,ptyname,1)==ERANGE && ptsname_r(-1,ptyname,sizeof ptyname)==EBADF);
     CHECK(!tcgetwinsize(slave,&readback) && readback.ws_col==80);
     size.ws_col=100;
     CHECK(!tcsetwinsize(slave,&size));

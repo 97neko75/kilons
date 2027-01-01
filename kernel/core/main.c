@@ -26,6 +26,7 @@
 #include <kilons/limine.h>
 #include <kilons/smp_topology.h>
 #include <kilons/smp.h>
+#include <kilons/amd64_smp.h>
 #include <kilons/usb_host.h>
 #include "../../include/partition_uuid.h"
 static void print_number(uint64_t n) {
@@ -46,19 +47,26 @@ void kernel_main(void) {
                      boot.kernel_phys_end, boot.hhdm_offset)) {
         console_write("kilons: ERROR invalid Limine memory map\n"); halt();
     }
-    uint32_t before = memory_free_pages();
+    struct memory_stats physical;
+    memory_get_stats(&physical);
+    uint64_t before=physical.free_pages;
     console_write("kilons: usable free 4KiB frames: "); print_number(before); console_write("\n");
     if(KILONS_DIAGNOSTIC) {
         uint64_t a = page_alloc(), b = page_alloc();
-        if (!a || !b || a == b || memory_free_pages() != before-2 ||
-            !page_free(a) || !page_free(b) || memory_free_pages() != before || page_free(a)) {
+        struct memory_stats current;
+        memory_get_stats(&current);
+        if (!a || !b || a == b || current.free_pages != before-2 ||
+            !page_free(a) || !page_free(b) || page_free(a)) {
             console_write("kilons: ERROR physical allocator self-test failed\n"); halt();
         }
+        memory_get_stats(&current);
+        if(current.free_pages!=before) {console_write("kilons: ERROR physical allocator count\n");halt();}
         console_write("kilons: physical page allocator self-test passed\n");
     }
     if(!memory_validate()) {
         console_write("kilons: ERROR physical bitmap invariant violated\n");halt();
     }
+    smp_local_init_bsp();
     tss_init();
     console_write("kilons: GDT/TSS and IST initialized\n");
     if (!vm_init()) { console_write("kilons: ERROR VM init\n"); halt(); }
@@ -105,12 +113,18 @@ void kernel_main(void) {
         console_write("kilons: bootstrap heap self-test passed\n");
     }
     console_boot_stage("Kernel heap");
-    /* AP workers remain on the kernel CR3 and keep interrupts disabled.
-     * The user scheduler still runs on the bootstrap processor. */
+    interrupt_init();
+    /* Start auxiliary CPUs before enabling user dispatch. */
     smp_start();
     console_write("kilons: online kernel worker CPUs: ");
     print_number(smp_online_cpus()); console_write("\n");
-    interrupt_init();
+    if(KILONS_DIAGNOSTIC) {
+        if(!smp_worker_selftest()) {
+            console_write("kilons: ERROR SMP worker self-test\n");halt();
+        }
+        console_write("kilons: SMP worker ranges self-test PASS\n");
+    }
+
     wall_clock_init();
     console_write("kilons: IDT/PIC/PIT initialized (100 Hz nominal)\n");
     console_boot_stage("Interrupts and system clock");
@@ -130,15 +144,13 @@ void kernel_main(void) {
     }
     if(ac97_init())console_write("kilons: AC97 PCM output initialized\n");
     usb_host_init();
-    int network=e1000_init(interrupt_ticks());
-    if(network>=0)console_write("kilons: e1000 initialized, DHCP started\n");
-    else {
-        network=pcnet_init(interrupt_ticks());
-        if(network>=0)console_write("kilons: PCnet initialized, DHCP started\n");
-        else {
-            net_init_loopback(interrupt_ticks());
-            console_write("kilons: Ethernet unavailable; loopback enabled\n");
-        }
+    int intel=e1000_init(interrupt_ticks());
+    int amd=pcnet_init(interrupt_ticks());
+    if(intel>=0)console_write("kilons: e1000 initialized, DHCP started\n");
+    if(amd>=0)console_write("kilons: PCnet initialized, DHCP started\n");
+    if(intel<0 && amd<0) {
+        net_init_loopback(interrupt_ticks());
+        console_write("kilons: Ethernet unavailable; loopback enabled\n");
     }
     block_init();
     console_boot_stage("Hardware discovery");
@@ -156,6 +168,9 @@ void kernel_main(void) {
         console_write("kilons: ERROR invalid or conflicting boot request\n");halt();
     }
     int selected_disk=-1;
+    /* Only the diagnostic kernel accepts the disposable media test entry.
+     * Production boots never grant this write access. */
+    bool test_storage=KILONS_DIAGNOSTIC && boot_module_test_storage_requested();
     for(size_t i=0;i<pci_device_count();i++) {
         const struct pci_device *d=pci_device_at(i);
         if(d->class_code!=PCI_CLASS_STORAGE)continue;
@@ -168,7 +183,7 @@ void kernel_main(void) {
                     else id=ahci_register_block(d,port);
                     if(id>=0)selected_disk=id;
                     else if(disk_writable)id=ahci_register_block(d,port);
-                } else if(installer || uuid_request==1) {
+                } else if(installer || uuid_request==1 || test_storage) {
                     id=ahci_register_writable_block(d,port);
                     if(id<0)id=ahci_register_block(d,port);
                 } else id=ahci_register_block(d,port);
@@ -261,7 +276,8 @@ void kernel_main(void) {
     if(boot_rootfs>=0 && uuid_request!=1 && !boot_module_persistent_requested() && !boot_module_ram_requested() && disk_kind==BOOT_DISK_NONE){
         if(vfs_mkdir("/mnt/disk")==0 && vfs_mount_kilofs("/mnt/disk",boot_rootfs,0)==0)
             console_write("kilons: boot KILOFS module mounted read-only at /mnt/disk\n");
-        else console_write("kilons: ERROR boot KILOFS module mount failed\n");
+        else { console_write("kilons: ERROR boot KILOFS module mount failed errno=");
+            print_number(vfs_errno()); console_write("\n"); }
     }
     /* Discover the primary-master ATA disk even when booting from ISO.
      * Do not re-register an explicitly writable ATA root. */

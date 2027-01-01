@@ -9,6 +9,7 @@
 
 #include <sys/stat.h>
 #include "../kernel/arch/amd64/ring3.c"
+unsigned smp_cpu_index(void){return 0;}
 extern int open(const char *,int,...);
 #define O_RDONLY 0
 static const char *library_dir;
@@ -20,6 +21,19 @@ void *memory_phys_ptr(uint64_t p){return (void *)(uintptr_t)p;}
 bool vm_space_map(struct vm_space *s,unsigned i,uint64_t p,bool w,bool x) {
     (void)w;(void)x;if(i>=VM_USER_PAGES || s->owned[i])return false;s->owned[i]=p;return true;
 }
+/* Host-only ELF loader backend. Frames are reclaimed by each test fixture. */
+bool vm_space_load_image(struct vm_space *s,const uint8_t *used,
+                         const uint8_t *writable,const uint8_t *executable) {
+    for(unsigned i=0;i<VM_IMAGE_PAGES;i++)
+        if(used[i] && ((writable[i] && executable[i]) || s->owned[i]))return false;
+    for(unsigned i=0;i<VM_IMAGE_PAGES;i++)if(used[i]) {
+        uint64_t page=page_alloc();
+        if(!page)return false;
+        s->owned[i]=page;
+    }
+    return true;
+}
+
 static bool copy(const struct vm_space *s,uint64_t addr,void *buf,size_t n,bool to) {
     if(addr<VM_USER_BASE || addr-VM_USER_BASE>VM_USER_PAGES*PAGE ||
        n>VM_USER_PAGES*PAGE-(addr-VM_USER_BASE))return false;
@@ -50,6 +64,10 @@ uint64_t vm_space_anonymous(struct vm_space *s,unsigned pages) {
     }
     return 0;
 }
+bool vm_space_protect_anonymous(struct vm_space *s,uint64_t addr,unsigned pages,bool writable) {
+    (void)s;(void)writable;
+    return addr!=0 && pages!=0;
+}
 int64_t vfs_offset(int fd){return lseek(fd,0,SEEK_CUR);}
 int vfs_seek(int fd,size_t n){return lseek(fd,(off_t)n,SEEK_SET)<0?-1:0;}
 int vfs_read(int fd,void *p,size_t n){return (int)read(fd,p,n);}
@@ -68,9 +86,28 @@ int main(int argc,char **argv) {
     assert(argc==3);library_dir=argv[1];int fd=open(argv[2],O_RDONLY);assert(fd>=0);
     struct stat st;assert(!fstat(fd,&st));struct task_memory m={0};uint64_t entry=0;
     assert(load_elf(&m,fd,(size_t)st.st_size,&entry));
-    assert(elf_stage.count==2 && m.tls_count==2 && m.tls_image && m.init_list);
+    assert(elf_stage.count==3 && m.tls_count==2 && m.tls_image && m.init_list);
+    assert(m.interp_base && entry==elf_stage.obj[2].entry);
+    assert(elf_stage.obj[0].has_interp && !elf_stage.obj[2].has_interp);
     assert(entry>=VM_USER_BASE && vm_space_check_execute(&m.space,entry,1));
     assert(elf_stage.obj[0].rela && elf_stage.obj[1].symtab);
+    unsigned packed=0;
+    for(unsigned i=0;i<elf_stage.count;i++) {
+        struct elf_image *o=&elf_stage.obj[i];
+        if(!o->relrsz)continue;
+        packed++;
+        for(uint64_t j=1;j<o->symbols;j++) {
+            struct elf_symbol sym;char name[256];
+            assert(elf_sym(&m,o,j,&sym));
+            if(!elf_string(&m,o,sym.name,name) ||
+               (strcmp(name,"relr_pointer") && strcmp(name,"main_relr_pointer")))continue;
+            uint64_t addr,value;int content;
+            assert(elf_address(o,sym.value,&addr) && elf_read(&m,o,addr,&value,8));
+            assert(elf_read(&m,o,value,&content,sizeof content));
+            assert(content==(i?1234:5678));
+        }
+    }
+    if(getenv("REQUIRE_RELR"))assert(packed==2);
     unsigned total=0;
     for(unsigned i=0;i<elf_stage.count;i++) {
         struct elf_image *o=&elf_stage.obj[i];

@@ -1,6 +1,8 @@
 /* Eager AMD64 ELF linking. Images and all relocation targets are bounded
  * by the private image arena. The dispatcher serializes exec. */
-#define ELF_OBJECTS 16
+#include "../../../include/elf_relr.h"
+#include "../../../include/unwind_abi.h"
+#define ELF_OBJECTS 64
 #define ELF_PHDRS 32
 #define ELF_SYMBOLS 65536U
 #define ELF_INIT_MAX 256
@@ -10,9 +12,14 @@ struct elf_dyn { int64_t tag; uint64_t value; };
 struct elf_image {
     struct phdr ph[ELF_PHDRS];
     unsigned nph,ndep,ntags;
+    bool has_interp;
     unsigned deps[ELF_OBJECTS];
-    uint64_t base,entry,strtab,strsz,symtab,symbols,rela,relasz,jmprel,jmpsz;
+    uint64_t base,entry,strtab,strsz,symtab,symbols,hash,rela,relasz,jmprel,jmpsz;
+    uint64_t relr,relrsz,relrent;
+    unsigned relr_tags;
     uint64_t init,fini,init_array,init_size,fini_array,fini_size;
+    uint64_t versym,verdef,verneed;
+    unsigned verdef_count,verneed_count;
     uint64_t tls_addr,tls_filesz,tls_size,tls_align,tls_offset;
     unsigned tls_id;
     uint64_t needed[ELF_OBJECTS];
@@ -74,7 +81,9 @@ static bool elf_symbol_count(struct task_memory *m,struct elf_image *o,uint64_t 
     uint32_t head[4];
     if(hash) {
         if(!elf_read(m,o,hash,head,8) || !head[0] || head[1]>ELF_SYMBOLS)return false;
-        o->symbols=head[1];return true;
+        if(head[0]>ELF_SYMBOLS || !head[1] ||
+           !elf_range(o,hash,8+4ULL*(head[0]+head[1]),4))return false;
+        o->hash=hash;o->symbols=head[1];return true;
     }
     if(!gnu || !elf_read(m,o,gnu,head,sizeof head) || !head[0] || !head[2] ||
        head[0]>ELF_SYMBOLS || head[2]>ELF_SYMBOLS || head[1]>ELF_SYMBOLS)return false;
@@ -124,9 +133,10 @@ static bool elf_dynamic_tags(struct task_memory *m,struct elf_image *o) {
         case 12:target=&o->init;break;
         case 13:target=&o->fini;break;
         case 14:soname=v;break;
-        case 17:case 18:case 19:case 22:case 35:case 36:case 37:
-        case 0x6ffffffe: /* versioned dependencies are not supported */
-            return false;
+        case 17:case 18:case 19:case 22:return false;
+        case 35:if(o->relr_tags&1)return false;o->relr_tags|=1;o->relrsz=v;break;
+        case 36:if(o->relr_tags&2)return false;o->relr_tags|=2;o->relr=v;break;
+        case 37:if(o->relr_tags&4)return false;o->relr_tags|=4;o->relrent=v;break;
         case 20:if(v!=7)return false;break;
         case 23:target=&o->jmprel;break;
         case 25:target=&o->init_array;break;
@@ -135,12 +145,21 @@ static bool elf_dynamic_tags(struct task_memory *m,struct elf_image *o) {
         case 28:o->fini_size=v;break;
         case 30:if(v&4U)return false;break;
         case 0x6ffffef5:target=&gnu;break;
+        case 0x6ffffff0:target=&o->versym;break;
+        case 0x6ffffffc:target=&o->verdef;break;
+        case 0x6ffffffd:if(v>256)return false;o->verdef_count=(unsigned)v;break;
+        case 0x6ffffffe:target=&o->verneed;break;
+        case 0x6fffffff:if(v>256)return false;o->verneed_count=(unsigned)v;break;
         default:break;
         }
         if(end)break;
         if(target && v && !elf_address(o,v,target))return false;
     }
     if(!end || (o->relasz && !o->rela) || (o->jmpsz && !o->jmprel))return false;
+    if(o->relr_tags && (o->relr_tags!=7 || o->relrent!=8 ||
+       (o->relrsz && !o->relr)))return false;
+    if(!!o->verdef!=!!o->verdef_count || !!o->verneed!=!!o->verneed_count ||
+       ((o->verdef || o->verneed) && !o->versym))return false;
     if(o->symtab && (!o->strtab || !o->strsz || !elf_symbol_count(m,o,hash,gnu)))return false;
     if(soname!=UINT64_MAX && !elf_string(m,o,soname,o->name))return false;
     return true;
@@ -161,9 +180,10 @@ static bool elf_map_image(struct task_memory *m,int fd,uint64_t len,bool main,ui
         struct phdr *p=&o->ph[i];
         if(p->type==3) {
             char interp[64];
-            if(!main || !p->filesz || p->filesz>sizeof interp || p->offset>len ||
+            if(!main || o->has_interp || !p->filesz || p->filesz>sizeof interp || p->offset>len ||
                p->filesz>len-p->offset || !elf_file_read(fd,p->offset,interp,p->filesz) ||
                interp[p->filesz-1] || !elf_same(interp,"/lib/ld-kilons.so.1"))return false;
+            o->has_interp=true;
         }
         if(p->type!=1 || !p->memsz)continue;
         if(p->filesz>p->memsz || p->offset>len || p->filesz>len-p->offset ||
@@ -232,6 +252,67 @@ static bool elf_map_image(struct task_memory *m,int fd,uint64_t len,bool main,ui
     return elf_dynamic_tags(m,o);
 }
 struct elf_resolution { const struct elf_image *obj;struct elf_symbol sym; };
+/* SysV hash lookup avoids a full dynamic-symbol scan per relocation. */
+static uint32_t elf_name_hash(const char *name) {
+    uint32_t h=0;
+    while(*name) {
+        h=(h<<4)+(unsigned char)*name++;
+        uint32_t g=h&0xf0000000U;
+        if(g)h^=g>>24;
+        h&=~g;
+    }
+    return h;
+}
+static bool elf_hash_word(const struct task_memory *m,const struct elf_image *o,
+                          uint64_t index,uint32_t *word) {
+    return index<=2ULL*ELF_SYMBOLS+2 && o->hash<=UINT64_MAX-index*4 &&
+        elf_read(m,o,o->hash+index*4,word,4);
+}
+struct elf_verneed { uint16_t version,count;uint32_t file,aux,next; };
+struct elf_vernaux { uint32_t hash;uint16_t flags,index;uint32_t name,next; };
+struct elf_verdef { uint16_t version,flags,index,count;uint32_t hash,aux,next; };
+struct elf_verdaux { uint32_t name,next; };
+static bool elf_offset(uint64_t base,uint64_t off,uint64_t *out) {
+    if(off>UINT64_MAX-base)return false;
+    *out=base+off;return true;
+}
+/* Return 0 for an unversioned symbol, 1 for a named version and -1 for
+ * malformed metadata. Version chains are bounded even for cyclic input. */
+static int elf_version(struct task_memory *m,const struct elf_image *o,uint64_t sym,
+                       char name[256],bool *hidden) {
+    *hidden=false;name[0]=0;
+    if(!o->versym)return 0;
+    uint64_t addr;
+    uint16_t raw;
+    if(sym>=o->symbols || !elf_offset(o->versym,sym*2,&addr) ||
+       !elf_read(m,o,addr,&raw,2))return -1;
+    *hidden=!!(raw&0x8000U);
+    unsigned index=raw&0x7fffU;
+    if(index<2)return 0;
+    uint64_t cur=o->verdef;
+    for(unsigned i=0;i<o->verdef_count;i++) {
+        struct elf_verdef d;struct elf_verdaux a;
+        if(!cur || !elf_read(m,o,cur,&d,sizeof d) || d.version!=1 ||
+           !d.count || !d.aux || !elf_offset(cur,d.aux,&addr) ||
+           !elf_read(m,o,addr,&a,sizeof a))return -1;
+        if((d.index&0x7fffU)==index)return elf_string(m,o,a.name,name)?1:-1;
+        if(i+1<o->verdef_count && (!d.next || !elf_offset(cur,d.next,&cur)))return -1;
+    }
+    cur=o->verneed;
+    for(unsigned i=0;i<o->verneed_count;i++) {
+        struct elf_verneed d;
+        if(!cur || !elf_read(m,o,cur,&d,sizeof d) || d.version!=1 ||
+           !d.count || d.count>256 || !d.aux || !elf_offset(cur,d.aux,&addr))return -1;
+        for(unsigned j=0;j<d.count;j++) {
+            struct elf_vernaux a;
+            if(!elf_read(m,o,addr,&a,sizeof a))return -1;
+            if((a.index&0x7fffU)==index)return elf_string(m,o,a.name,name)?1:-1;
+            if(j+1<d.count && (!a.next || !elf_offset(addr,a.next,&addr)))return -1;
+        }
+        if(i+1<o->verneed_count && (!d.next || !elf_offset(cur,d.next,&cur)))return -1;
+    }
+    return -1;
+}
 static bool elf_resolve(struct task_memory *m,const struct elf_image *from,uint64_t index,
                         bool skip_main,struct elf_resolution *out) {
     struct elf_symbol s;
@@ -239,26 +320,62 @@ static bool elf_resolve(struct task_memory *m,const struct elf_image *from,uint6
     if(s.section && ((s.info>>4)==0 || (s.other&3U))) {
         *out=(struct elf_resolution){from,s};return true;
     }
-    char name[256];
+    char name[256],version[256];bool hidden;
     if(!elf_string(m,from,s.name,name))return false;
+    int required=elf_version(m,from,index,version,&hidden);
+    if(required<0)return false;
+    uint32_t hash=elf_name_hash(name);
     struct elf_resolution weak={0};
     for(unsigned i=skip_main?1:0;i<elf_stage.count;i++) {
         struct elf_image *o=&elf_stage.obj[i];
-        for(uint64_t j=1;j<o->symbols;j++) {
+        uint32_t buckets=0,chain=0;
+        if(o->hash && (!elf_hash_word(m,o,0,&buckets) || !buckets ||
+           !elf_hash_word(m,o,2+hash%buckets,&chain)))return false;
+        for(uint64_t j=o->hash?chain:1, steps=0;j && j<o->symbols && steps<o->symbols;steps++) {
             struct elf_symbol candidate;
             if(!elf_sym(m,o,j,&candidate))return false;
             unsigned bind=candidate.info>>4;
-            if(!candidate.section || (bind!=1 && bind!=2) || (candidate.other&3U)==2)continue;
+            bool match=candidate.section && (bind==1 || bind==2) && (candidate.other&3U)!=2;
             char other[256];
-            if(!elf_string(m,o,candidate.name,other))return false;
-            if(!elf_same(name,other))continue;
-            if(bind==1){*out=(struct elf_resolution){o,candidate};return true;}
-            if(!weak.obj)weak=(struct elf_resolution){o,candidate};
+            if(match) {
+                if(!elf_string(m,o,candidate.name,other))return false;
+                match=elf_same(name,other);
+            }
+            if(match) {
+                char candidate_version[256];bool candidate_hidden;
+                int defined=elf_version(m,o,j,candidate_version,&candidate_hidden);
+                if(defined<0)return false;
+                if(required ? (defined && elf_same(version,candidate_version)) : !candidate_hidden) {
+                    if(bind==1){*out=(struct elf_resolution){o,candidate};return true;}
+                    if(!weak.obj)weak=(struct elf_resolution){o,candidate};
+                }
+            }
+            if(o->hash) {
+                uint32_t next;
+                if(!elf_hash_word(m,o,2+(uint64_t)buckets+j,&next) || next>=o->symbols)return false;
+                j=next;
+            } else j++;
         }
     }
     if(weak.obj){*out=weak;return true;}
     if((s.info>>4)==2){*out=(struct elf_resolution){0};return true;}
     return false;
+}
+struct elf_relr_context { struct task_memory *memory; struct elf_image *image; };
+static int elf_relr_read(void *ctx,uint64_t va,uint64_t *word) {
+    struct elf_relr_context *c=ctx;uint64_t addr;
+    return elf_address(c->image,va,&addr) && elf_read(c->memory,c->image,addr,word,8);
+}
+static int elf_relr_apply(void *ctx,uint64_t va) {
+    struct elf_relr_context *c=ctx;uint64_t addr,value;
+    if(!elf_address(c->image,va,&addr) || !elf_range(c->image,addr,8,2) ||
+       !vm_space_copyin(&c->memory->space,&value,addr,8))return 0;
+    value+=c->image->base;
+    return vm_space_copyout(&c->memory->space,addr,&value,8);
+}
+static bool elf_relocate_relr(struct task_memory *m,struct elf_image *o) {
+    struct elf_relr_context c={m,o};
+    return !o->relrsz || elf_relr_walk(&c,o->relr,o->relrsz,elf_relr_read,elf_relr_apply);
 }
 static bool elf_relocate(struct task_memory *m,struct elf_image *o,uint64_t addr,uint64_t size) {
     if(size%sizeof(struct elf_rela) || size/sizeof(struct elf_rela)>65536)return false;
@@ -404,6 +521,22 @@ static bool elf_load_dynamic(struct task_memory *m,int fd,uint64_t len,uint64_t 
             o->deps[o->ndep++]=id;
         }
     }
+    /* The interpreter is a separate, dependency-free entry stub. The kernel
+     * resolves the graph eagerly and passes AT_ENTRY and AT_BASE to it. */
+    if(elf_stage.obj[0].has_interp) {
+        if(elf_stage.count==ELF_OBJECTS)return false;
+        int interp=vfs_open("/lib/ld-kilons.so.1",VFS_READ,0);
+        if(interp<0)return false;
+        struct vfs_info info;
+        struct elf_image *o=&elf_stage.obj[elf_stage.count];
+        bool ok=vfs_fstat(interp,&info)>=0 && elf_map_image(m,interp,info.size,false,&next,o);
+        (void)vfs_close(interp);
+        if(!ok || !elf_range(o,o->entry,1,1) || o->ndep || o->tls_size ||
+           o->relasz || o->jmpsz || o->relrsz || o->init || o->init_size ||
+           o->fini || o->fini_size)return false;
+        m->interp_base=o->base;
+        elf_stage.count++;
+    }
     uint64_t total=0,align=16;
     for(unsigned i=0;i<elf_stage.count;i++) {
         struct elf_image *o=&elf_stage.obj[i];
@@ -417,7 +550,8 @@ static bool elf_load_dynamic(struct task_memory *m,int fd,uint64_t len,uint64_t 
     }
     for(unsigned i=0;i<elf_stage.count;i++) {
         struct elf_image *o=&elf_stage.obj[i];
-        if(!elf_relocate(m,o,o->rela,o->relasz) || !elf_relocate(m,o,o->jmprel,o->jmpsz))return false;
+        if(!elf_relocate_relr(m,o) || !elf_relocate(m,o,o->rela,o->relasz) ||
+           !elf_relocate(m,o,o->jmprel,o->jmpsz))return false;
     }
     if(total) {
         total=(total+align-1)&~(align-1);
@@ -432,7 +566,50 @@ static bool elf_load_dynamic(struct task_memory *m,int fd,uint64_t len,uint64_t 
         }
     }
     if(!elf_functions(m))return false;
-    *entry=elf_stage.obj[0].entry;
+    /* Program headers need not be in a PT_LOAD. Publish validated copies and
+     * a read-only catalog for dl_iterate_phdr, dlopen(NULL) and unwinding. */
+    struct elf_image *main_image=&elf_stage.obj[0];
+    size_t phbytes=0;
+    for(unsigned i=0;i<elf_stage.count;i++)phbytes+=elf_stage.obj[i].nph*sizeof(struct phdr);
+    size_t catalog_bytes=sizeof(struct kilons_elf_catalog)+elf_stage.count*sizeof(struct kilons_elf_image);
+    size_t bytes=phbytes+catalog_bytes+elf_stage.count*sizeof(struct kilons_unwind_image);
+    unsigned pages=(unsigned)((bytes+PAGE-1)/PAGE);
+    uint64_t meta=vm_space_anonymous(&m->space,pages);
+    if(!meta)return false;
+    uint64_t catalog=meta+phbytes,unwind=catalog+catalog_bytes;
+    uint64_t image_count=elf_stage.count;
+    if(!vm_space_copyout(&m->space,catalog,&image_count,sizeof image_count))return false;
+    size_t phoff=0;
+    struct kilons_unwind_image images[ELF_OBJECTS];
+    unsigned count=0;
+    for(unsigned i=0;i<elf_stage.count;i++) {
+        struct elf_image *o=&elf_stage.obj[i];
+        size_t size=o->nph*sizeof(struct phdr);
+        struct kilons_elf_image info={.base=o->base,.phdr=meta+phoff,.phnum=o->nph,.tls_id=o->tls_id};
+        const char *name=i?o->name:"/proc/self/exe";
+        for(unsigned j=0;j<sizeof info.name-1 && name[j];j++)info.name[j]=name[j];
+        if(!vm_space_copyout(&m->space,meta+phoff,o->ph,size) ||
+           !vm_space_copyout(&m->space,catalog+sizeof image_count+i*sizeof info,&info,sizeof info))return false;
+        phoff+=size;
+        uint64_t low=UINT64_MAX,high=0,eh=0;
+        for(unsigned j=0;j<o->nph;j++) {
+            struct phdr *p=&o->ph[j];
+            uint64_t va;
+            if(p->type==1 && (p->flags&1) && p->memsz && elf_address(o,p->vaddr,&va)) {
+                if(va<low)low=va;
+                if(p->memsz<=UINT64_MAX-va && va+p->memsz>high)high=va+p->memsz;
+            }
+            if(p->type==0x6474e550U && p->memsz && elf_address(o,p->vaddr,&va) &&
+               elf_range(o,va,p->memsz,4))eh=va;
+        }
+        if(eh && low<high)images[count++]=(struct kilons_unwind_image){low,high,eh};
+    }
+    if(count && !vm_space_copyout(&m->space,unwind,images,count*sizeof images[0]))return false;
+    if(!vm_space_protect_anonymous(&m->space,meta,pages,false))return false;
+    m->phdr=meta;m->phnum=main_image->nph;m->entry=main_image->entry;
+    m->elf_images=catalog;
+    if(count){m->unwind=unwind;m->unwind_count=count;}
+    *entry=m->interp_base?elf_stage.obj[elf_stage.count-1].entry:elf_stage.obj[0].entry;
     return true;
 }
 #undef ELF_OBJECTS

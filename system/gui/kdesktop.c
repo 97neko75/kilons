@@ -198,6 +198,7 @@ static int wl_commit(void *unused,struct kwl_surface *surface,int token,
         }
         p->z=++top;
         select_window(i);
+        fprintf(stderr,"kdesktop: window created %s\n",p->win.title);
     }
     if(token) {
         p->win.x+=p->origin_x-origin_x;
@@ -227,7 +228,11 @@ static void wl_title(void *unused,int token,const char *title) {
     (void)unused;
     if(token<=0 || token>KG_WINDOWS || !clients[token-1].wl)return;
     size_t n=strlen(title);if(n>KG_TITLE)n=KG_TITLE;
-    memcpy(clients[token-1].win.title,title,n);clients[token-1].win.title[n]=0;dirty=1;
+    if(strlen(clients[token-1].win.title)!=n || strncmp(clients[token-1].win.title,title,n)) {
+        memcpy(clients[token-1].win.title,title,n);clients[token-1].win.title[n]=0;
+        fprintf(stderr,"kdesktop: window title %s\n",clients[token-1].win.title);
+    }
+    dirty=1;
 }
 static void wl_interactive(void *unused,int token,int resize,uint32_t edges) {
     (void)unused;
@@ -902,10 +907,21 @@ int main(void) {
         if(host_pid<0)fprintf(stderr,"kdesktop: cannot start status host\n");
     }
     const char *xexe=getenv("KILONS_XWAYLAND");
+    if(!xexe) {
+        if(access("/bin/Xwayland",X_OK)==0)xexe="/bin/Xwayland";
+        else if(access("/bin/Xwayland",F_OK)==0)
+            fprintf(stderr,"kdesktop: Xwayland not executable (errno %d)\n",errno);
+    }
     if(xexe && *xexe) {
         const char *cookie=getenv("KILONS_XWAYLAND_COOKIE");
-        if(cookie)xwayland=kxwl_start(wayland,xexe,cookie,getenv("XDG_RUNTIME_DIR"),0);
+        xwayland=kxwl_start(wayland,xexe,cookie,getenv("XDG_RUNTIME_DIR"),0);
         if(!xwayland)fprintf(stderr,"kdesktop: Xwayland startup failed (errno %d)\n",errno);
+        else {
+            fprintf(stderr,"kdesktop: Xwayland session spawned\n");
+            /* An opt-in guest fixture runs the X11 client without keyboard timing. */
+            if(access("/usr/share/kilons/xwayland-smoke-on-boot",F_OK)==0)
+                launch_app("/bin/x11-smoke");
+        }
     }
 #endif
     menu_refresh();
@@ -960,7 +976,7 @@ int main(void) {
             if(reaped==host_pid){host_pid=-1;fprintf(stderr,"kdesktop: status host exited\n");}
             if(reaped==bus_pid){bus_pid=-1;fprintf(stderr,"kdesktop: session bus exited\n");}
             if(reaped==kxwl_pid(xwayland)) {
-                fprintf(stderr,"kdesktop: Xwayland exited\n");
+                fprintf(stderr,"kdesktop: Xwayland exited (status %d)\n",status);
                 kxwl_stop(xwayland);xwayland=NULL;
             }
         }

@@ -1,3 +1,6 @@
+#include <kilons/checked.h>
+#include <kilons/smp.h>
+#include <kilons/smp_topology.h>
 #include <kilons/ac97.h>
 #include <kilons/virtio_gpu.h>
 #include <stdint.h>
@@ -9,6 +12,8 @@
 #include <stddef.h>
 #include <kilons/heap.h>
 #include <kilons/memory.h>
+#include "../../../include/memory_abi.h"
+#include "../../../include/smp_abi.h"
 #include <kilons/vm.h>
 #include <kilons/tss.h>
 #include <kilons/console.h>
@@ -24,6 +29,7 @@
 #include <kilons/power.h>
 #include <kilons/boot_module.h>
 #include "../../../include/tls_abi.h"
+#include "../../../include/unwind_abi.h"
 #include "../../../include/net_control.h"
 #include "../../../include/pthread_mutex_abi.h"
 _Static_assert(offsetof(struct user_context,r15)==0, "ring3 frame r15 offset");
@@ -84,7 +90,7 @@ struct task_memory {
     uint64_t tls_filesz,tls_size,tls_align,tls_vaddr;
     uint64_t tls_offsets[KILONS_TLS_MODULES];
     unsigned tls_count;
-    uint64_t init_list,fini_list;
+    uint64_t init_list,fini_list,phdr,phnum,entry,interp_base,unwind,unwind_count,elf_images;
 };
 struct robust_mutex_node { uint64_t address; struct robust_mutex_node *next; };
 struct user_task {
@@ -92,6 +98,7 @@ struct user_task {
     unsigned futex_id;
     uint64_t futex_pa, futex_key;
     uint32_t pid;
+    unsigned slice_ticks,slice_limit;
     bool used,started;
     int reason,exit_status; /* 1=yield, 2=exit/fault, 3=wait */
     int wait_child,wait_status;
@@ -119,9 +126,10 @@ struct user_task {
     bool thread_parked;
     bool cancel_pending,cancel_disabled,cancel_async,cancel_point;
     uint64_t cancel_entry;
-    bool dns_pending,dns_ipv6;
+    bool dns_pending,dns_ipv6,dns_ptr;
     int dns_handle;
     uint64_t dns_result_address;
+    size_t dns_result_size;
     bool echo_pending,echo_ipv6;
     int echo_handle;
     uint64_t echo_result_address;
@@ -132,7 +140,14 @@ struct user_task {
 };
 static struct user_task **tasks;
 static unsigned task_count,task_capacity;
-static struct user_task *current_task;
+static struct user_task *cpu_tasks[SMP_MAX_CPUS];
+static bool shutting_down;
+#define current_task (cpu_tasks[smp_cpu_index()])
+static bool task_in_use_elsewhere(struct user_task *t) {
+    for(unsigned i=0;i<SMP_MAX_CPUS;i++)
+        if(cpu_tasks[i] && cpu_tasks[i]->memory==t->memory)return true;
+    return false;
+}
 static int mapped_sync_page(struct user_task *,unsigned);
 static int mapped_sync_range(struct user_task *,unsigned,unsigned);
 static void mapped_release_range(struct user_task *,unsigned,unsigned);
@@ -161,14 +176,20 @@ static bool thread_tls_allocate(struct task_memory *memory,uint64_t *base,
     if(align>PAGE || (align&(align-1)) || memory->tls_size>1024U*1024U)return false;
     uint64_t span=(memory->tls_size+align-1)&~(align-1);
     uint64_t tcb_align=align<16?16:align;
-    uint64_t offset=(span+tcb_align-1)&~(tcb_align-1);
+    uint64_t dtv_bytes=(memory->tls_count+1U)*sizeof(uint64_t);
+    uint64_t offset=(dtv_bytes+span+tcb_align-1)&~(tcb_align-1);
     unsigned count=(unsigned)((offset+4096+PAGE-1)/PAGE);
     uint64_t address=vm_space_anonymous(&memory->space,count);
     if(!address)return false;
     uint64_t self=address+offset;
+    uint64_t dtv[KILONS_TLS_MODULES+1]={0};
+    dtv[0]=memory->tls_count;
+    for(unsigned i=0;i<memory->tls_count;i++)dtv[i+1]=self-memory->tls_offsets[i];
     if((memory->tls_filesz && !vm_space_copyout(&memory->space,address+offset-span,memory->tls_image,
                                                (size_t)memory->tls_filesz)) ||
-       !vm_space_copyout(&memory->space,address+offset,&self,sizeof self)) {
+       !vm_space_copyout(&memory->space,address,dtv,(memory->tls_count+1U)*sizeof(uint64_t)) ||
+       !vm_space_copyout(&memory->space,self,&self,sizeof self) ||
+       !vm_space_copyout(&memory->space,self+8,&address,sizeof address)) {
         (void)vm_space_unmap_anonymous(&memory->space,address,count);
         return false;
     }
@@ -178,7 +199,7 @@ static bool thread_tls_allocate(struct task_memory *memory,uint64_t *base,
 static bool grow_task_table(void) {
     unsigned next=task_capacity?task_capacity*2U:8U;
     size_t bytes;
-    if(next<task_capacity || __builtin_mul_overflow((size_t)next,sizeof(*tasks),&bytes))return false;
+    if(next<task_capacity || kilons_mul_size((size_t)next,sizeof(*tasks),&bytes))return false;
     struct user_task **grown=kmalloc(bytes);
     if(!grown)return false;
     for(unsigned i=0;i<task_capacity;i++)grown[i]=tasks[i];
@@ -298,25 +319,53 @@ static bool load_elf(struct task_memory *memory,int fd,size_t len,uint64_t *entr
                 return false;
         }
     }
-    for(unsigned j=0;j<VM_IMAGE_PAGES;j++)if(used[j]) {
-        uint64_t pa=page_alloc();if(!pa)return false;
-        uint8_t *dst=memory_phys_ptr(pa);
-        if(!dst){(void)page_free(pa);return false;}
-        for(unsigned k=0;k<PAGE;k++)dst[k]=0;
-        if(!vm_space_map(space,j,pa,writable[j],executable_page[j])){(void)page_free(pa);return false;}
-    }
-    for(unsigned i=0;i<h->phnum;i++) {
+    if(KILONS_DIAGNOSTIC && len>8U*1024U*1024U)console_write("kilons: large ELF mapping\n");
+    if(!vm_space_load_image(space,used,writable,executable_page))return false;
+    if(KILONS_DIAGNOSTIC && len>8U*1024U*1024U)console_write("kilons: large ELF loading\n");
+    /* Reading a page at a time repeatedly validates the inode's indirect
+     * trees. Batch file I/O, then scatter into the already-owned frames.
+     * The buffer is private to this serialized ELF loader. */
+    const size_t batch_size=64U*1024U;
+    uint8_t *batch=kmalloc(batch_size);
+    if(!batch)return false;
+    bool copied=true;
+    for(unsigned i=0;i<h->phnum && copied;i++) {
         const struct phdr *seg=&ph[i];if(seg->type!=1)continue;
         uint64_t done=0;
         while(done<seg->filesz) {
-            uint64_t off=seg->vaddr+done-VM_USER_BASE;
-            unsigned page=(unsigned)(off/PAGE),within=(unsigned)(off%PAGE);
-            size_t count=PAGE-within;if(count>seg->filesz-done)count=(size_t)(seg->filesz-done);
-            uint8_t *dst=memory_phys_ptr(space->owned[page]);
-            if(!dst || vfs_exec_read_at(fd,seg->offset+done,dst+within,count)!=(int)count)return false;
-            done+=count;
+            size_t chunk=batch_size;
+            if(chunk>seg->filesz-done)chunk=(size_t)(seg->filesz-done);
+            if(vfs_exec_read_at(fd,seg->offset+done,batch,chunk)!=(int)chunk) {
+                copied=false;break;
+            }
+            size_t pos=0;
+            while(pos<chunk) {
+                uint64_t off=seg->vaddr+done+pos-VM_USER_BASE;
+                unsigned page=(unsigned)(off/PAGE),within=(unsigned)(off%PAGE);
+                size_t count=PAGE-within;if(count>chunk-pos)count=chunk-pos;
+                uint8_t *dst=memory_phys_ptr(space->owned[page]);
+                if(!dst){copied=false;break;}
+                for(size_t n=0;n<count;n++)dst[within+n]=batch[pos+n];
+                pos+=count;
+            }
+            done+=chunk;
         }
     }
+    kfree(batch);
+    if(KILONS_DIAGNOSTIC && len>8U*1024U*1024U)console_write("kilons: large ELF copied\n");
+    if(!copied)return false;
+    uint64_t phaddr=vm_space_anonymous(space,1);
+    uint64_t catalog=phaddr+((phbytes+7)&~(size_t)7);
+    struct kilons_elf_image image={.phdr=phaddr,.phnum=h->phnum,.tls_id=memory->tls_count?1:0};
+    const char name[]="/proc/self/exe";
+    for(unsigned i=0;i<sizeof name;i++)image.name[i]=name[i];
+    uint64_t count=1;
+    if(!phaddr || !vm_space_copyout(space,phaddr,ph,phbytes) ||
+       !vm_space_copyout(space,catalog,&count,sizeof count) ||
+       !vm_space_copyout(space,catalog+sizeof count,&image,sizeof image) ||
+       !vm_space_protect_anonymous(space,phaddr,1,false))return false;
+    memory->phdr=phaddr;memory->phnum=h->phnum;memory->entry=h->entry;
+    memory->elf_images=catalog;
     *entry=h->entry;return true;
 }
 static bool load_stack(struct vm_space *space) {
@@ -504,12 +553,38 @@ static uint32_t allocate_pid(void) {
 #include <kilons/exec_args.h>
 #define STACK_TOP (VM_USER_BASE+(VM_STACK_FIRST+VM_STACK_PAGES)*PAGE)
 static bool image_stack(const struct exec_args *args,struct task_memory *memory,uint64_t *rsp) {
-    struct exec_aux aux[7];
+    struct exec_aux aux[20];
     unsigned n=0;
+    /* Publish an immutable initial TLS template and module offsets to libc.
+     * The kernel copy is private and is released with task_memory. */
+    bool tls_modules=memory->tls_count>1 || (memory->tls_count && !memory->tls_vaddr);
+    if(tls_modules) {
+        uint64_t header=(memory->tls_count*8U+15U)&~15ULL;
+        uint64_t bytes=header+memory->tls_size;
+        unsigned pages=(unsigned)((bytes+PAGE-1)/PAGE);
+        uint64_t data=vm_space_anonymous(&memory->space,pages);
+        if(!data || !vm_space_copyout(&memory->space,data,memory->tls_offsets,memory->tls_count*8U) ||
+           !vm_space_copyout(&memory->space,data+header,memory->tls_image,memory->tls_size))return false;
+        aux[n++]=(struct exec_aux){0x6b07,data};
+        aux[n++]=(struct exec_aux){0x6b08,memory->tls_count};
+        aux[n++]=(struct exec_aux){0x6b05,data+header};
+    }
+    if(memory->phdr) {
+        aux[n++]=(struct exec_aux){3,memory->phdr}; /* AT_PHDR */
+        aux[n++]=(struct exec_aux){4,sizeof(struct phdr)}; /* AT_PHENT */
+        aux[n++]=(struct exec_aux){5,memory->phnum}; /* AT_PHNUM */
+        aux[n++]=(struct exec_aux){9,memory->entry}; /* AT_ENTRY */
+        if(memory->interp_base)aux[n++]=(struct exec_aux){7,memory->interp_base}; /* AT_BASE */
+    }
+    if(memory->unwind) {
+        aux[n++]=(struct exec_aux){0x6b09,memory->unwind};
+        aux[n++]=(struct exec_aux){0x6b0a,memory->unwind_count};
+    }
+    if(memory->elf_images)aux[n++]=(struct exec_aux){0x6b0b,memory->elf_images};
     aux[n++]=(struct exec_aux){6,PAGE}; /* AT_PAGESZ */
     aux[n++]=(struct exec_aux){0x6b03,memory->tls_size};
     aux[n++]=(struct exec_aux){0x6b04,memory->tls_align};
-    aux[n++]=(struct exec_aux){0x6b05,memory->tls_vaddr};
+    if(!tls_modules)aux[n++]=(struct exec_aux){0x6b05,memory->tls_vaddr};
     aux[n++]=(struct exec_aux){0x6b06,memory->tls_filesz};
     if(memory->init_list)aux[n++]=(struct exec_aux){KILONS_AT_INIT,memory->init_list};
     if(memory->fini_list)aux[n++]=(struct exec_aux){KILONS_AT_FINI,memory->fini_list};
@@ -586,6 +661,13 @@ int ring3_fork(const struct user_context *parent_context) {
     t->memory->tls_count=current_task->memory->tls_count;
     t->memory->init_list=current_task->memory->init_list;
     t->memory->fini_list=current_task->memory->fini_list;
+    t->memory->phdr=current_task->memory->phdr;
+    t->memory->phnum=current_task->memory->phnum;
+    t->memory->entry=current_task->memory->entry;
+    t->memory->interp_base=current_task->memory->interp_base;
+    t->memory->unwind=current_task->memory->unwind;
+    t->memory->unwind_count=current_task->memory->unwind_count;
+    t->memory->elf_images=current_task->memory->elf_images;
     for(unsigned i=0;i<t->memory->tls_count;i++)
         t->memory->tls_offsets[i]=current_task->memory->tls_offsets[i];
     if(t->memory->tls_filesz) {
@@ -648,13 +730,15 @@ static void discard_empty_memory(struct task_memory *memory) {
     if(memory->tls_image)(void)kfree(memory->tls_image);
     (void)kfree(memory);
 }
-static int replace_image(int backend,uint64_t argv,uint64_t envp) {
+static int replace_image(int backend,uint64_t argv,uint64_t envp,
+                         const char *interpreter,const char *option,const char *script) {
     /* ELF loading and argument staging run in the serialized dispatcher. */
     uint32_t group=process_thread_group(current_task->pid);
     if(!group)return -3;
     static struct exec_args args;
     int rc=exec_args_read(&args,&current_task->memory->space,argv,envp);
     if(rc<0)return rc;
+    if(interpreter && (rc=exec_args_script(&args,interpreter,option,script))<0)return rc;
     struct task_memory *replacement=memory_create();
     if(!replacement)return -12;
     if(!vm_space_create(&replacement->space)){discard_empty_memory(replacement);return -12;}
@@ -719,8 +803,37 @@ int ring3_execve(uint64_t path,uint64_t argv,uint64_t envp) {
     }
     int fd=posix_open_exec(name);
     if(fd<0)return fd;
-    int rc=replace_image(fd,argv,envp);
+    /* A script names one absolute ELF interpreter. Stage the new image before
+     * changing the process, just as for an ELF exec. */
+    char header[256],interpreter[256],*option=NULL;
+    int n=vfs_read(fd,header,sizeof header);
+    if(n<0){int err=vfs_errno();vfs_close(fd);return -(err?err:5);}
+    int execfd=fd,script= n>=2 && header[0]=='#' && header[1]=='!';
+    if(script) {
+        unsigned end=2;
+        while(end<(unsigned)n && header[end]!='\n')end++;
+        if(end==(unsigned)n){vfs_close(fd);return -8;}
+        while(end>2 && (header[end-1]==' ' || header[end-1]=='\t' || header[end-1]=='\r'))end--;
+        unsigned begin=2;
+        while(begin<end && (header[begin]==' ' || header[begin]=='\t'))begin++;
+        if(begin==end || header[begin]!='/'){vfs_close(fd);return -8;}
+        unsigned i=0;
+        while(begin<end && header[begin]!=' ' && header[begin]!='\t') {
+            if(!header[begin]){vfs_close(fd);return -8;}
+            interpreter[i++]=header[begin++];
+        }
+        interpreter[i]=0;
+        while(begin<end && (header[begin]==' ' || header[begin]=='\t'))begin++;
+        if(begin<end) {header[end]=0;option=header+begin;
+            for(unsigned j=begin;j<end;j++)if(!header[j]){vfs_close(fd);return -8;}}
+        execfd=posix_open_exec(interpreter);
+        if(execfd<0){vfs_close(fd);return execfd;}
+    } else if(vfs_seek(fd,0)<0) {
+        int err=vfs_errno();vfs_close(fd);return -(err?err:5);
+    }
+    int rc=replace_image(execfd,argv,envp,script?interpreter:NULL,option,script?name:NULL);
     if(rc==0)process_set_name(process_thread_group(current_task->pid),name);
+    if(execfd!=fd)(void)vfs_close(execfd);
     (void)vfs_close(fd);
     return rc;
 }
@@ -941,7 +1054,9 @@ long ring3_mmap(uint64_t addr,uint64_t length,uint64_t prot,uint64_t flags,uint6
             shared_ids[i]=(uint16_t)entry->id;
         }
     }
-    int64_t mapped=cached_shared?
+    int64_t mapped=(flags&ANONYMOUS) && mode==PRIVATE?
+        vm_space_map_zero(&current_task->memory->space,pages,addr,flags&FIXED,prot):
+        cached_shared?
         vm_space_map_shared_region(&current_task->memory->space,pages,addr,flags&FIXED,prot,
                                    shared_frames,shared_ids):
         vm_space_map_region(&current_task->memory->space,pages,addr,flags&FIXED,mode==SHARED,
@@ -1376,6 +1491,18 @@ static int dispatch(struct user_context *ctx) {
         print_uint(ctx->rax);
         console_write("\n");
     }
+    if(ctx->rax==KILONS_SYS_GETCPU) {ctx->rax=smp_cpu_index();return 0;}
+    if(ctx->rax==KILONS_SYS_MEMORY_INFO) {
+        struct memory_stats p;struct vm_fault_stats v;
+        memory_get_stats(&p);vm_get_fault_stats(&v);
+        struct kilons_memory_info info={
+            p.firmware_usable_pages,p.metadata_pages,p.managed_pages,
+            p.free_pages,p.allocated_pages,p.mapped_pages,p.highest_address,
+            p.regions,v.demand_pages,v.cow_faults,v.cow_copies
+        };
+        ctx->rax=vm_space_copyout(&current_task->memory->space,ctx->rdi,&info,sizeof info)?0:(uint64_t)-14;
+        return 0;
+    }
     if(ctx->rax==630) {
         ctx->rax=(uint64_t)(int64_t)create_external_thread(ctx);return 0;
     }
@@ -1423,8 +1550,16 @@ static int dispatch(struct user_context *ctx) {
         return dispatch_futex(ctx);
     if(ctx->rax==KILONS_SYS_NET_CONTROL) {
         struct vm_space *vm=&current_task->memory->space;
+        unsigned saved_iface=net_current_index();
+        unsigned iface=(unsigned)(ctx->rdi>>KILONS_NET_IFACE_SHIFT);
+        unsigned op=(unsigned)(ctx->rdi & 0xffffU);
+        if(iface && net_context_select(iface)<0) {ctx->rax=(uint64_t)-22;return 0;}
         long rc=0;
-        if(ctx->rdi==KILONS_NET_INFO) {
+        if(op==KILONS_NET_IFACE_COUNT) {
+            uint32_t n=net_interface_count();
+            if(ctx->rdx!=sizeof n)rc=-22;
+            else if(!vm_space_copyout(vm,ctx->rsi,&n,sizeof n))rc=-14;
+        } else if(op==KILONS_NET_INFO) {
             struct net_config c=net_config_get();
             struct net_counters n=net_counters_get();
             struct kilons_net_info info={
@@ -1434,13 +1569,17 @@ static int dispatch(struct user_context *ctx) {
                 .tx_bytes=n.tx_bytes,.invalid_ip=n.invalid_ip,.arp_timeouts=n.arp_timeouts};
             if(ctx->rdx!=sizeof info)rc=-22;
             else if(!vm_space_copyout(vm,ctx->rsi,&info,sizeof info))rc=-14;
-        } else if(ctx->rdi==KILONS_NET_INFO6) {
+        } else if(op==KILONS_NET_INFO6) {
             struct net6_info info;
             if(ctx->rdx!=sizeof info)rc=-22;
             else if((rc=net6_info_get(&info))==0 && !vm_space_copyout(vm,ctx->rsi,&info,sizeof info))rc=-14;
-        } else if(ctx->rdi==KILONS_NET_LINK || ctx->rdi==KILONS_NET_ADDR6_ADD || ctx->rdi==KILONS_NET_ADDR6_DEL) {
+        } else if(op==KILONS_NET_ROUTES6) {
+            struct net6_routes routes;
+            if(ctx->rdx!=sizeof routes)rc=-22;
+            else if((rc=net6_routes_get(&routes))==0 && !vm_space_copyout(vm,ctx->rsi,&routes,sizeof routes))rc=-14;
+        } else if(op==KILONS_NET_LINK || op==KILONS_NET_ADDR6_ADD || op==KILONS_NET_ADDR6_DEL) {
             if(posix_effective_uid()!=0)rc=-1;
-            else if(ctx->rdi==KILONS_NET_LINK) {
+            else if(op==KILONS_NET_LINK) {
                 uint32_t up;
                 if(ctx->rdx!=sizeof up)rc=-22;
                 else if(!vm_space_copyin(vm,&up,ctx->rsi,sizeof up))rc=-14;
@@ -1450,11 +1589,11 @@ static int dispatch(struct user_context *ctx) {
                 struct kilons_net_addr6 a;
                 if(ctx->rdx!=sizeof a)rc=-22;
                 else if(!vm_space_copyin(vm,&a,ctx->rsi,sizeof a))rc=-14;
-                else rc=ctx->rdi==KILONS_NET_ADDR6_ADD?net6_address_add(&a.address,a.prefix):net6_address_del(&a.address);
+                else rc=op==KILONS_NET_ADDR6_ADD?net6_address_add(&a.address,a.prefix):net6_address_del(&a.address);
             }
-        } else if(ctx->rdi==KILONS_NET_STATIC || ctx->rdi==KILONS_NET_DHCP) {
+        } else if(op==KILONS_NET_STATIC || op==KILONS_NET_DHCP) {
             if(posix_effective_uid()!=0)rc=-1;
-            else if(ctx->rdi==KILONS_NET_DHCP) {
+            else if(op==KILONS_NET_DHCP) {
                 if(!net_link_up())rc=-100;
                 else {net_dhcp_start();if(net_dhcp_phase()==NET_DHCP_OFF)rc=-105;}
             } else {
@@ -1467,6 +1606,7 @@ static int dispatch(struct user_context *ctx) {
                 }
             }
         } else rc=-22;
+        (void)net_context_select(saved_iface);
         ctx->rax=(uint64_t)(int64_t)rc;return 0;
     }
     if(ctx->rax==KILONS_SYS_NET_PING6) {
@@ -1496,7 +1636,8 @@ static int dispatch(struct user_context *ctx) {
         current_task->echo_result_address=ctx->rdx;
         current_task->regs=*ctx;current_task->reason=WAIT_ECHO;return 1;
     }
-    if(ctx->rax==KILONS_SYS_RESOLVE || ctx->rax==KILONS_SYS_RESOLVE6) {
+    if(ctx->rax==KILONS_SYS_RESOLVE || ctx->rax==KILONS_SYS_RESOLVE6 ||
+       ctx->rax==KILONS_SYS_RESOLVE_PTR) {
         char name[254];
         unsigned i=0;
         for(;i<sizeof name;i++) {
@@ -1508,13 +1649,19 @@ static int dispatch(struct user_context *ctx) {
         }
         if(i==sizeof name || !i){ctx->rax=(uint64_t)-22;return 0;}
         bool ipv6=ctx->rax==KILONS_SYS_RESOLVE6;
+        bool ptr=ctx->rax==KILONS_SYS_RESOLVE_PTR;
+        if(ptr && (!ctx->rdx || ctx->rdx>254 ||
+           !vm_space_check(&current_task->memory->space,ctx->rsi,ctx->rdx,true))) {
+            ctx->rax=(uint64_t)-14;return 0;
+        }
         if(ipv6 && !vm_space_check(&current_task->memory->space,ctx->rsi,16,true)) {
             ctx->rax=(uint64_t)-14;return 0;
         }
-        int h=ipv6?net_dns6_start(name):net_dns_start(name);
+        int h=ptr?net_dnsptr_start(name):ipv6?net_dns6_start(name):net_dns_start(name);
         if(h<0){ctx->rax=(uint64_t)(int64_t)h;return 0;}
-        current_task->dns_pending=true;current_task->dns_ipv6=ipv6;
+        current_task->dns_pending=true;current_task->dns_ipv6=ipv6;current_task->dns_ptr=ptr;
         current_task->dns_result_address=ctx->rsi;current_task->dns_handle=h;
+        current_task->dns_result_size=ptr?(size_t)ctx->rdx:0;
         current_task->regs=*ctx;current_task->reason=WAIT_DNS;
         return 1;
     }
@@ -1541,6 +1688,25 @@ static int dispatch(struct user_context *ctx) {
         current_task->reason=2;
         current_task->exit_status=(int)((ctx->rdi&255U)<<8);
         return 1;
+    }
+    if(ctx->rax==27 || ctx->rax==28) { /* mincore / madvise */
+        uint64_t address=ctx->rdi,length=ctx->rsi,arg=ctx->rdx;
+        long result=-22;
+        if(!(address&(PAGE-1)) && length<=VM_ANON_PAGES*PAGE) {
+            if(!length)result=0;
+            else {
+                unsigned pages=(unsigned)((length+PAGE-1)/PAGE);
+                struct vm_space *space=&current_task->memory->space;
+                if(ctx->rax==27) {
+                    static uint8_t residency[VM_ANON_PAGES];
+                    result=vm_space_mincore(space,address,pages,residency);
+                    if(!result && !vm_space_copyout(space,arg,residency,pages))result=-14;
+                } else if(arg==4)result=vm_space_discard(space,address,pages);
+                else if(arg==3)result=vm_space_willneed(space,address,pages);
+                else if(arg<=2)result=vm_space_anon_range_mapped(space,address,pages)?0:-12;
+            }
+        }
+        ctx->rax=(uint64_t)result;return 0;
     }
     if(ctx->rax==26) { /* msync */
         ctx->rax=(uint64_t)ring3_msync(ctx->rdi,ctx->rsi,ctx->rdx);
@@ -1830,7 +1996,7 @@ static int dispatch(struct user_context *ctx) {
     }
     if(ctx->rax==322) {
         int backend=posix_exec_backend((int)ctx->rdi);
-        int rc=backend<0?backend:replace_image(backend,ctx->rsi,ctx->rdx);
+        int rc=backend<0?backend:replace_image(backend,ctx->rsi,ctx->rdx,NULL,NULL,NULL);
         if(rc==0)return 1;
         ctx->rax=(uint64_t)(int64_t)rc;
         return 0;
@@ -1930,6 +2096,8 @@ static int dispatch(struct user_context *ctx) {
     return 0;
 }
 int ring3_trap_syscall(struct user_context *ctx) {
+    smp_kernel_lock();
+    if(current_task)posix_task_activate(current_task->pid);
     if(dispatch(ctx))return 1;
     if(signal_ready(&current_task->signals) ||
        (current_task->cancel_pending && !current_task->cancel_disabled &&
@@ -1938,12 +2106,19 @@ int ring3_trap_syscall(struct user_context *ctx) {
         current_task->reason=1;
         return 1;
     }
+    smp_kernel_unlock();
     return 0;
 }
-/* IRQ0 samples the current task. Time spent in interrupt-masked kernel
- * sections is not sampled by this single-CPU backend. */
+/* Timer interrupts sample the task on the current CPU. Time spent in
+ * interrupt-masked kernel sections is not sampled. */
 void ring3_account_tick(bool system) {
     if(current_task)process_account_tick(current_task->pid,system);
+}
+bool ring3_timer_slice(void) {
+    if(!current_task)return false;
+    /* The limit is sampled on dispatch. Every runnable task gets at
+     * least one tick even at the lowest priority. */
+    return ++current_task->slice_ticks>=current_task->slice_limit;
 }
 bool ring3_preempt(const uint64_t *regs,uint64_t rip,uint64_t cs,
                    uint64_t flags,uint64_t rsp,uint64_t ss) {
@@ -2037,6 +2212,11 @@ static void run_task(struct user_task *t) {
     }
     tss_set_rsp0((uint64_t)(uintptr_t)(t->supervisor_stack+sizeof(t->supervisor_stack)));
     current_task=t;
+    t->slice_ticks=0;
+    int encoded_priority=process_priority(t->pid,0,0,false,0,0,0);
+    int nice=encoded_priority>0?20-encoded_priority:0;
+    t->slice_limit=(unsigned)(5-nice/4);
+    if(t->slice_limit<1)t->slice_limit=1;
     bool finish_pipe=t->reason==WAIT_PIPE_WRITE;
     t->reason=0;
     if(t->thread_parked) {
@@ -2097,6 +2277,7 @@ static void run_task(struct user_task *t) {
     }
     if(!t->reason) {
         user_fs_set(t->fs_base);
+        smp_kernel_unlock();
         ring3_resume(&t->regs,&t->fpu);
     }
     uint32_t group=process_thread_group(t->pid);
@@ -2197,12 +2378,19 @@ static void wake_waiters(void) {
         if(t->reason==WAIT_DNS) {
             uint32_t address=0;
             struct net6_addr addr6={{0}};
-            int rc=t->dns_ipv6?net_dns6_result(t->dns_handle,&addr6):net_dns_result(t->dns_handle,&address);
+            char ptr_name[254];
+            int rc=t->dns_ptr?net_dnsptr_result(t->dns_handle,ptr_name,t->dns_result_size):
+                   t->dns_ipv6?net_dns6_result(t->dns_handle,&addr6):net_dns_result(t->dns_handle,&address);
             if(rc!=-11 || sig) {
                 net_dns_cancel(t->dns_handle);t->dns_pending=false;
                 if(!sig && !rc && t->dns_ipv6 &&
                    !vm_space_copyout(&t->memory->space,t->dns_result_address,addr6.bytes,16))rc=-14;
-                t->regs.rax=sig?(uint64_t)-4:rc<0?(uint64_t)(int64_t)rc:t->dns_ipv6?0:(uint64_t)address;
+                if(!sig && !rc && t->dns_ptr) {
+                    size_t n=0;while(ptr_name[n])n++;
+                    if(!vm_space_copyout(&t->memory->space,t->dns_result_address,ptr_name,n+1))rc=-14;
+                }
+                t->regs.rax=sig?(uint64_t)-4:rc<0?(uint64_t)(int64_t)rc:
+                            (t->dns_ipv6 || t->dns_ptr)?0:(uint64_t)address;
                 (void)process_wake(t->pid);
             }
             continue;
@@ -2349,38 +2537,37 @@ void ring3_boot(void) {
     console_write("kilons: started /sbin/init\n");
     console_boot_stage("Init process");
     console_boot_finish();
+    smp_kernel_lock();
+    smp_enable_users();
+    console_write("kilons: user SMP dispatcher enabled\n");
     unsigned cursor=0;
     for(;;) {
-        ac97_poll();
+        ac97_poll_all();
         virtio_gpu_poll();
         usb_host_poll(interrupt_ticks());
         net_poll(interrupt_ticks());
         bool ran=false;
-        for(unsigned step=0;step<task_count;step++) {
+        for(unsigned step=0;!shutting_down && step<task_count;step++) {
             unsigned id=(cursor+step)%task_count;
             struct user_task *t=tasks[id];
-            if(!t)continue;
-            if(t->used && process_state_of(t->pid)==PROCESS_READY && !process_is_stopped(t->pid)) {
+            if(t && t->used && !task_in_use_elsewhere(t) &&
+               process_state_of(t->pid)==PROCESS_READY && !process_is_stopped(t->pid)) {
                 run_task(t);wake_waiters();
-                cursor=task_count?(id+1)%task_count:0;
-                ran=true;
-                break;
+                cursor=task_count?(id+1)%task_count:0;ran=true;break;
             }
         }
-        /* A successful PID 1 exit is an explicit console shutdown.
-         * Sleeping or stopped background jobs must not delay ACPI S5. */
-        if(init_completed)break;
+        if(init_completed)shutting_down=true;
+        if(shutting_down) {
+            bool busy=false;
+            for(unsigned i=1;i<SMP_MAX_CPUS;i++)if(cpu_tasks[i])busy=true;
+            if(!busy)break;
+        }
         if(!ran) {
-            if(!process_live_count())break;
-            /* Guest boot fix: do not switch kernel worker contexts while
-             * the Ring 3 dispatcher owns the launcher's saved stack. */
-            /* Poll the controller while idle as well. Firmware interrupt
-             * routing may leave IRQ1 unavailable after bootloader handoff.
-             * HLT would prevent the dispatcher from seeing queued input. */
-            keyboard_service();
-            interrupt_poll_timer();
-            __asm__ volatile("sti;pause" ::: "memory");
-            wake_waiters();
+            if(!process_live_count() && !shutting_down)break;
+            keyboard_service();interrupt_poll_timer();wake_waiters();
+            smp_kernel_unlock();
+            __asm__ volatile("sti; pause; cli":::"memory");
+            smp_kernel_lock();
         }
     }
     if(init_completed){
@@ -2402,4 +2589,37 @@ void ring3_boot(void) {
 fail:
     console_boot_abort();
     for(;;)__asm__ volatile("cli;hlt");
+}
+
+/* Each CPU owns its launcher frame and TSS. Tasks sharing one address space
+ * are kept on one CPU until the VM and process-group cancellation paths
+ * support stopping a sibling in mid-instruction. Independent processes run
+ * concurrently. Kernel entry and dispatch are serialized by the kernel lock. */
+void ring3_secondary_loop(void) {
+    unsigned cursor=0;
+    smp_kernel_lock();
+    for(;;) {
+        bool ran=false;
+        if(!shutting_down) {
+            wake_waiters();
+            for(unsigned step=0;step<task_count;step++) {
+                unsigned id=(cursor+step)%task_count;
+                struct user_task *t=tasks[id];
+                if(t && t->used && !task_in_use_elsewhere(t) &&
+                   process_state_of(t->pid)==PROCESS_READY && !process_is_stopped(t->pid)) {
+                    run_task(t);wake_waiters();
+                    cursor=task_count?(id+1)%task_count:0;ran=true;break;
+                }
+            }
+        }
+        if(!ran) {
+            smp_kernel_unlock();
+            __asm__ volatile("sti; hlt; cli":::"memory");
+            smp_kernel_lock();
+        }
+    }
+}
+/* The interrupt entry path calls this while holding the kernel lock. */
+void ring3_enter_kernel(void) {
+    if(current_task)posix_task_activate(current_task->pid);
 }

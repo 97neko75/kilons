@@ -64,6 +64,7 @@ struct nvme_controller {
     size_t map_size, doorbell_stride;
     uint32_t ready_ticks, nsid;
     uint64_t sectors, data_phys;
+    unsigned sector_size;
     uint8_t *data;
     struct nvme_queue admin, io;
 };
@@ -245,7 +246,8 @@ static bool init_queues(struct nvme_controller *c, uint16_t depth) {
     if (!nsze || !ncap || ncap > nsze || nlbaf > 63 || format > nlbaf ||
         (flbas & 0x90u) || (c->data[29] & 7u) || (c->writable && (c->data[99] & 1u))) return false;
     const uint8_t *lbaf = c->data + 128 + 4u * format;
-    if (lbaf[0] || lbaf[1] || lbaf[2] != 9) return false;
+    if (lbaf[0] || lbaf[1] || (lbaf[2] != 9 && lbaf[2] != 12)) return false;
+    c->sector_size = 1u << lbaf[2];
     c->sectors = nsze;
     struct nvme_command cmd = { .opcode = 0x09, .cdw10 = 7 }; /* one SQ and CQ */
     if (!admin_command(c, cmd, NULL)) return false;
@@ -264,23 +266,23 @@ static bool transfer(struct nvme_controller *c, uint64_t lba, uint8_t *out,
     if (!c->live || (flush && !c->writable) ||
         (!flush && (lba >= c->sectors || (!out && !in) || (in && !c->writable))))
         goto done;
-    if (in) for (size_t i = 0; i < BLOCK_SECTOR_SIZE; ++i) c->data[i] = in[i];
+    if (in) for (size_t i = 0; i < c->sector_size; ++i) c->data[i] = in[i];
     struct nvme_command cmd = { .opcode = flush ? 0x00 : (in ? 0x01 : 0x02),
         .nsid = c->nsid, .prp1 = flush ? 0 : c->data_phys,
         .cdw10 = flush ? 0 : (uint32_t)lba, .cdw11 = flush ? 0 : (uint32_t)(lba >> 32) };
     enum command_result result = submit(c, &c->io, cmd, flush ? NVME_ADMIN_TIMEOUT : NVME_IO_TIMEOUT, NULL);
     if (result == COMMAND_FATAL) (void)retire(c);
     if (result != COMMAND_OK) goto done;
-    if (out) for (size_t i = 0; i < BLOCK_SECTOR_SIZE; ++i) out[i] = c->data[i];
+    if (out) for (size_t i = 0; i < c->sector_size; ++i) out[i] = c->data[i];
     ok = true;
 done:
     release(&c->busy);
     return ok;
 }
-static bool block_read_nvme(void *ctx, uint64_t lba, uint8_t out[BLOCK_SECTOR_SIZE]) {
+static bool block_read_nvme(void *ctx, uint64_t lba, void *out) {
     return out && transfer(ctx, lba, out, NULL, false);
 }
-static bool block_write_nvme(void *ctx, uint64_t lba, const uint8_t in[BLOCK_SECTOR_SIZE]) {
+static bool block_write_nvme(void *ctx, uint64_t lba, const void *in) {
     return in && transfer(ctx, lba, NULL, in, false);
 }
 static bool block_flush_nvme(void *ctx) { return transfer(ctx, 0, NULL, NULL, true); }
@@ -340,9 +342,9 @@ int nvme_register(const struct pci_device *device, uint32_t namespace_id, bool w
     c->touched = true;
     if (!pci_enable(device, PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER) || !init_queues(c, depth))
         goto fail;
-    struct block_device block = { .sectors = c->sectors, .read = block_read_nvme,
+    struct block_native_device block = { .sectors = c->sectors, .sector_size = c->sector_size, .read = block_read_nvme,
         .write = writable ? block_write_nvme : NULL, .ctx = c };
-    id = block_register(&block);
+    id = block_register_native(&block);
     if (id < 0) goto fail;
     if (writable && !block_set_flush(id, block_flush_nvme, c)) {
         (void)retire(c); /* The registered block retains this slot. */

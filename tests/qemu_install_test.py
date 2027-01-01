@@ -48,7 +48,9 @@ def exercise(build, kind, firmware):
     logdir.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kilons-install-guest-") as tmp:
         disk=Path(tmp)/"target.img"
-        with disk.open("wb") as f: f.truncate(128*1024*1024)
+        # The image contains a 64 MiB ESP and a 64 MiB root plus GPT.
+        # Leave room for the complete image and backup partition table.
+        with disk.open("wb") as f: f.truncate(256*1024*1024)
         def boot(mode, action):
             with tempfile.NamedTemporaryFile(prefix=f"install-{kind}-{mode}-",suffix=".log",
                                              dir=logdir,delete=False) as f:

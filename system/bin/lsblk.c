@@ -2,6 +2,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <errno.h>
 #include <bits/block_identity.h>
 #include "../../include/partition_uuid.h"
 
@@ -24,7 +26,20 @@ int main(int argc,char **argv) {
         if(strlcpy(path,"/dev/",sizeof path)>=sizeof path ||
            strlcat(path,entry->d_name,sizeof path)>=sizeof path){failed=1;continue;}
         int fd=open(path,O_RDONLY);
-        if(fd<0){failed|=complain(path);continue;}
+        if(fd<0) {
+            /* Raw disk access is privileged. Stat still exposes the size
+             * and type, so show the device without claiming its table or
+             * write capability is known. */
+            if(errno==EACCES || errno==EPERM) {
+                struct stat st;
+                if(stat(path,&st)==0 && S_ISBLK(st.st_mode) && st.st_size>=0) {
+                    printf("%-14s %lu ? - 0 - (details require root)\n",
+                           path,(unsigned long)st.st_size);
+                    continue;
+                }
+            }
+            failed|=complain(path);continue;
+        }
         struct block_identity id;
         if(ioctl(fd,KILONS_BLKGETIDENTITY,&id)<0){failed|=complain(path);close(fd);continue;}
         close(fd);

@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#define MAX_MODULE_BYTES (128U * 1024U * 1024U)
+#define MAX_MODULE_BYTES (256U * 1024U * 1024U)
 struct image { const uint8_t *data; uint64_t bytes; };
 static struct image rootfs;
 static struct ki_sparse install_sparse;
@@ -60,6 +60,13 @@ bool boot_module_large_console_requested(void) {
     if(!r || r->module_count>1024 || !r->modules)return false;
     for(uint64_t i=0;i<r->module_count;i++)
         if(r->modules[i] && exact(r->modules[i]->string,"rootfs-console-large"))return true;
+    return false;
+}
+bool boot_module_test_storage_requested(void) {
+    const struct limine_module_response *r=limine_modules();
+    if(!r || r->module_count>1024 || !r->modules)return false;
+    for(uint64_t i=0;i<r->module_count;i++)
+        if(r->modules[i] && exact(r->modules[i]->string,"test-storage-rw"))return true;
     return false;
 }
 int boot_module_register_rootfs(void) {

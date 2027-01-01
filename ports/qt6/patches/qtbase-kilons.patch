@@ -1,0 +1,33 @@
+--- a/src/corelib/global/qsystemdetection.h
++++ b/src/corelib/global/qsystemdetection.h
+@@ -96,6 +96,8 @@
+ #  define Q_OS_HPUX
+ #elif defined(__EMSCRIPTEN__)
+ #  define Q_OS_WASM
++#elif defined(__kilons__)
++#  define Q_OS_KILONS
+ #elif defined(__linux__) || defined(__linux)
+ #  define Q_OS_LINUX
+ #elif defined(__FreeBSD__) || defined(__DragonFly__) || defined(__FreeBSD_kernel__)
+--- a/cmake/FindGLESv2.cmake
++++ b/cmake/FindGLESv2.cmake
+@@ -11,7 +11,7 @@
+     find_library(GLESv2_LIBRARY NAMES GLESv2 OpenGLES)
+     find_path(GLESv2_INCLUDE_DIR NAMES "GLES2/gl2.h" "OpenGLES/ES2/gl.h" DOC "The OpenGLES 2 include path")
+     find_package(EGL)
+-    set(_libraries "${CMAKE_REQUIRED_LIBRARIES}")
++    set(_saved_required_libraries "${CMAKE_REQUIRED_LIBRARIES}")
+     if(GLESv2_LIBRARY)
+         list(APPEND CMAKE_REQUIRED_LIBRARIES "${GLESv2_LIBRARY}")
+     endif ()
+@@ -38,8 +38,8 @@
+     glClear(GL_COLOR_BUFFER_BIT);
+ }" HAVE_GLESv2)
+ 
+-    set(CMAKE_REQUIRED_LIBRARY "${_libraries}")
+-    unset(_libraries)
++    set(CMAKE_REQUIRED_LIBRARIES "${_saved_required_libraries}")
++    unset(_saved_required_libraries)
+     set(CMAKE_REQUIRED_INCLUDES "${_includes}")
+     unset(_includes)
+     set(package_args GLESv2_INCLUDE_DIR GLESv2_LIBRARY HAVE_GLESv2)

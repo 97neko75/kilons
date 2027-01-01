@@ -1,15 +1,8 @@
 #include "internal.h"
 /* Directory records are fixed 128-byte slots: ino(u32), kind(u8),
  * name_len(u8), name[122]. Deleted slots have ino=0. */
-static int read_slot(struct kilofs *fs,struct kfs_node *dir,uint32_t slot,struct kfs_dirent *out){
-    if(!fs||!dir||!out)return -K_EFAULT;
-    if(dir->kind!=KFS_KIND_DIR)return -K_ENOTDIR;
-    if((uint64_t)(slot+1)*KFS_DIRENT_BYTES>dir->size)return 0;
-    uint32_t index=slot/32,offset=(slot%32)*KFS_DIRENT_BYTES,block;
-    int rc=kfs_data_block_get(fs,dir,index,0,&block);if(rc<0)return rc;
-    if(!block)return -K_EIO;
-    rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
-    const uint8_t *p=fs->scratch+offset;
+/* Decode a slot from the currently loaded directory block. */
+static int decode_slot(struct kilofs *fs,const uint8_t *p,struct kfs_dirent *out){
     out->ino=kfs_u32(p);out->kind=p[4];
     unsigned len=p[5];if(len>KFS_NAME_MAX)return -K_EIO;
     if(out->ino>=fs->inode_count)return -K_EIO;
@@ -23,10 +16,27 @@ static int read_slot(struct kilofs *fs,struct kfs_node *dir,uint32_t slot,struct
     out->name[len]=0;
     return 1;
 }
+/* Directory scans read each block once, including on uncached devices. */
+static int read_slot(struct kilofs *fs,struct kfs_node *dir,uint32_t slot,
+                     uint32_t *loaded,struct kfs_dirent *out){
+    if(!fs||!dir||!out||!loaded)return -K_EFAULT;
+    if(dir->kind!=KFS_KIND_DIR)return -K_ENOTDIR;
+    if((uint64_t)(slot+1)*KFS_DIRENT_BYTES>dir->size)return 0;
+    uint32_t index=slot/32;
+    if(index!=*loaded){
+        uint32_t block;
+        int rc=kfs_data_block_get(fs,dir,index,0,&block);if(rc<0)return rc;
+        if(!block)return -K_EIO;
+        rc=kfs_cache_read(fs,block,fs->scratch);if(rc<0)return rc;
+        *loaded=index;
+    }
+    return decode_slot(fs,fs->scratch+(slot%32)*KFS_DIRENT_BYTES,out);
+}
 static int write_slot(struct kilofs *fs,uint32_t dir_ino,struct kfs_node *dir,
                       uint32_t slot,const struct kfs_dirent *entry){
     if(!fs||!dir||!entry)return -K_EFAULT;
     if(fs->readonly)return -K_EROFS;
+    for(unsigned i=0;i<KFS_NAME_CACHE_SLOTS;i++)fs->names[i].valid=0;
     if(slot>=kfs_file_block_limit(fs)*32U)return -K_ENOSPC;
     unsigned len=0;while(len<=KFS_NAME_MAX&&entry->name[len])len++;
     if(len>KFS_NAME_MAX)return -K_ENAMETOOLONG;
@@ -71,19 +81,35 @@ static int write_slot(struct kilofs *fs,uint32_t dir_ino,struct kfs_node *dir,
 }
 int kfs_dir_find(struct kilofs *fs,uint32_t parent,const char *name,
                  uint32_t *ino,uint8_t *kind){
-    if(!fs||!name)return -K_EINVAL;
-    struct kfs_node dir;int rc=kfs_inode_load(fs,parent,&dir);if(rc<0)return rc;
-    if(dir.kind!=KFS_KIND_DIR)return -K_ENOTDIR;
-    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES);
+    KFS_GUARD(fs);
+    if(!fs||!name)KFS_RETURN(-K_EINVAL);
+    uint32_t hash=2166136261U^parent;
+    unsigned length=0;
+    while(length<=KFS_NAME_MAX && name[length]){
+        hash^=(uint8_t)name[length++];hash*=16777619U;
+    }
+    if(length>KFS_NAME_MAX)KFS_RETURN(-K_ENAMETOOLONG);
+    struct kfs_name_cache *entry=&fs->names[hash&(KFS_NAME_CACHE_SLOTS-1)];
+    if(entry->valid && entry->parent==parent && kfs_equal(entry->name,name)){
+        if(ino)*ino=entry->ino;
+        if(kind)*kind=entry->kind;
+        KFS_RETURN(0);
+    }
+    struct kfs_node dir;int rc=kfs_inode_load(fs,parent,&dir);if(rc<0)KFS_RETURN(rc);
+    if(dir.kind!=KFS_KIND_DIR)KFS_RETURN(-K_ENOTDIR);
+    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES);uint32_t loaded=UINT32_MAX;
     for(unsigned i=0;i<slots;i++){
-        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&e);if(rc<0)return rc;
+        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&loaded,&e);if(rc<0)KFS_RETURN(rc);
         if(e.ino&&kfs_equal(e.name,name)){
+            entry->parent=parent;entry->ino=e.ino;entry->kind=e.kind;
+            for(unsigned j=0;j<=length;j++)entry->name[j]=name[j];
+            entry->valid=1;
             if(ino)*ino=e.ino;
             if(kind)*kind=e.kind;
-            return 0;
+            KFS_RETURN(0);
         }
     }
-    return -K_ENOENT;
+    KFS_RETURN(-K_ENOENT);
 }
 int kfs_dir_add(struct kilofs *fs,uint32_t parent,const char *name,uint32_t ino,uint8_t kind){
     if(!fs||!name||!ino||ino>=fs->inode_count)return -K_EINVAL;
@@ -99,9 +125,9 @@ int kfs_dir_add(struct kilofs *fs,uint32_t parent,const char *name,uint32_t ino,
     rc=kfs_dir_find(fs,parent,name,0,0);if(rc==0)return -K_EEXIST;
     if(rc!=-K_ENOENT)return rc;
     struct kfs_node dir;rc=kfs_inode_load(fs,parent,&dir);if(rc<0)return rc;
-    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES),target=slots;
+    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES),target=slots;uint32_t loaded=UINT32_MAX;
     for(unsigned i=0;i<slots;i++){
-        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&e);if(rc<0)return rc;
+        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&loaded,&e);if(rc<0)return rc;
         if(e.ino==0){target=i;break;}
     }
     struct kfs_dirent e={0};e.ino=ino;e.kind=kind;
@@ -112,9 +138,9 @@ int kfs_dir_add(struct kilofs *fs,uint32_t parent,const char *name,uint32_t ino,
 int kfs_dir_remove(struct kilofs *fs,uint32_t parent,const char *name){
     struct kfs_node dir;int rc=kfs_inode_load(fs,parent,&dir);if(rc<0)return rc;
     if(dir.kind!=KFS_KIND_DIR)return -K_ENOTDIR;
-    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES);
+    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES);uint32_t loaded=UINT32_MAX;
     for(unsigned i=0;i<slots;i++){
-        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&e);if(rc<0)return rc;
+        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&loaded,&e);if(rc<0)return rc;
         if(e.ino&&kfs_equal(e.name,name)){
             e.ino=0;e.kind=0;e.name[0]=0;
             return write_slot(fs,parent,&dir,i,&e);
@@ -126,9 +152,9 @@ int kfs_dir_index(struct kilofs *fs,uint32_t parent,unsigned index,struct kfs_di
     if(!out)return -K_EFAULT;
     struct kfs_node dir;int rc=kfs_inode_load(fs,parent,&dir);if(rc<0)return rc;
     if(dir.kind!=KFS_KIND_DIR)return -K_ENOTDIR;
-    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES),seen=0;
+    unsigned slots=(unsigned)(dir.size/KFS_DIRENT_BYTES),seen=0;uint32_t loaded=UINT32_MAX;
     for(unsigned i=0;i<slots;i++){
-        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&e);if(rc<0)return rc;
+        struct kfs_dirent e;rc=read_slot(fs,&dir,i,&loaded,&e);if(rc<0)return rc;
         if(e.ino&&seen++==index){*out=e;return 1;}
     }
     return 0;

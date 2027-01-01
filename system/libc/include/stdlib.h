@@ -110,9 +110,10 @@ int rand_r (unsigned *);
 #endif
 
 
-#if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) \
- || defined(_BSD_SOURCE)
+#if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE) || defined(__KILONS_POSIX_2024)
 char *realpath (const char *__restrict, char *__restrict);
+#endif
+#if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
 long int random (void);
 void srandom (unsigned int);
 char *initstate (unsigned int, char *, size_t);
@@ -147,6 +148,8 @@ int getloadavg(double *, int);
 int clearenv(void);
 #define WCOREDUMP(s) ((s) & 0x80)
 #define WIFCONTINUED(s) ((s) == 0xffff)
+#endif
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE) || defined(__KILONS_POSIX_2024)
 void qsort_r (void *, size_t, size_t, int (*)(const void *, const void *, void *), void *);
 #endif
 
@@ -154,12 +157,17 @@ void qsort_r (void *, size_t, size_t, int (*)(const void *, const void *, void *
 void *reallocarray (void *, size_t, size_t);
 #endif
 
-#ifdef _GNU_SOURCE
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE) || defined(__KILONS_POSIX_2024)
+char *secure_getenv(const char *);
+#endif
+#if defined(_GNU_SOURCE) || (defined(_XOPEN_SOURCE) && _XOPEN_SOURCE >= 800)
 int ptsname_r(int, char *, size_t);
+#endif
+#ifdef _GNU_SOURCE
 char *ecvt(double, int, int *, int *);
 char *fcvt(double, int, int *, int *);
 char *gcvt(double, int, char *);
-char *secure_getenv(const char *);
+
 struct __locale_struct;
 float strtof_l(const char *__restrict, char **__restrict, struct __locale_struct *);
 double strtod_l(const char *__restrict, char **__restrict, struct __locale_struct *);

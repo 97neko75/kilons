@@ -130,7 +130,7 @@ struct str_list {
 };
 
 int isastream(int);
-int ioctl(int, int, ...);
+#include <sys/ioctl.h>
 
 #ifdef __cplusplus
 }

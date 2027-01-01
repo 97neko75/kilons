@@ -700,6 +700,7 @@ struct TCCState {
 #endif
 #ifdef TCC_TARGET_X86_64
     int nosse; /* For -mno-sse support. */
+    int kernel_model; /* AMD64 high-half, non-PIC kernel image */
 #endif
 
     /* array of all loaded dlls (including those referenced by loaded dlls) */

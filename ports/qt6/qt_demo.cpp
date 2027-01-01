@@ -13,6 +13,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 #include <cstdio>
+#include <memory>
 
 class ColorMarker final : public QWidget {
     QColor color_{QStringLiteral("#13579b")};
@@ -83,6 +84,7 @@ public:
         label_ = new QLabel(QStringLiteral("Clicks: 0"), this);
         button_ = new QPushButton(QStringLiteral("Click"), this);
         text_ = new QLineEdit(selfTest_ ? QString() : QStringLiteral("kilons Qt clipboard"), this);
+        text_->setObjectName(QStringLiteral("demo-text"));
         if (selfTest_) {
             QPalette palette = text_->palette();
             palette.setColor(QPalette::Base, Qt::white);
@@ -157,8 +159,45 @@ protected:
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     const bool selfTest = app.arguments().contains(QStringLiteral("--self-test"));
+    const bool guestSmoke = app.arguments().contains(QStringLiteral("--guest-smoke"));
     DemoWindow window(selfTest);
     window.show();
+    if (guestSmoke) {
+        auto *edit = window.findChild<QLineEdit *>(QStringLiteral("demo-text"));
+        auto stage = std::make_shared<int>(0);
+        QTimer::singleShot(2000, &app, [&app, &window, edit] {
+            const bool ok = QGuiApplication::platformName() == QStringLiteral("kilons")
+                && window.isVisible() && edit && !QFontDatabase::families().isEmpty();
+            std::printf("QT_KILONS_GUEST platform=%s visible=%d fonts=%lld\n",
+                        QGuiApplication::platformName().toUtf8().constData(), int(window.isVisible()),
+                        static_cast<long long>(QFontDatabase::families().size()));
+            if (!ok) {
+                std::puts("QT_KILONS_GUEST FAIL"); std::fflush(stdout); app.exit(1); return;
+            }
+            edit->clear();
+            edit->setFocus(Qt::OtherFocusReason);
+            std::puts("QT_KILONS_INPUT_READY"); std::fflush(stdout);
+        });
+        if (edit) {
+            QObject::connect(edit, &QLineEdit::textChanged, &app, [&app, stage](const QString &value) {
+                if (*stage == 0 && value == QStringLiteral("kilons")) {
+                    *stage = 1;
+                    std::puts("QT_KILONS_INPUT_TYPED"); std::fflush(stdout);
+                } else if (*stage == 1 && value.isEmpty()) {
+                    *stage = 2;
+                    std::puts("QT_KILONS_INPUT_CLEARED"); std::fflush(stdout);
+                } else if (*stage == 2 && value == QStringLiteral("kilons")) {
+                    const bool ok = QApplication::clipboard()->text() == value;
+                    std::puts(ok ? "QT_KILONS_GUEST PASS" : "QT_KILONS_GUEST FAIL");
+                    std::fflush(stdout);
+                    QTimer::singleShot(0, &app, [&app, ok] { app.exit(ok ? 0 : 1); });
+                }
+            });
+        }
+        QTimer::singleShot(120000, &app, [&app] {
+            std::puts("QT_KILONS_GUEST FAIL"); std::fflush(stdout); app.exit(1);
+        });
+    }
     int status = app.exec();
     return selfTest && !window.passed() ? 1 : status;
 }

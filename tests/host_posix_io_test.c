@@ -30,6 +30,23 @@ uint32_t memory_free_pages(void) {return 1000;}
 static long call(long nr,long a,long b,long c) {
     return posix_dispatch((uint64_t)nr,(uint64_t)a,(uint64_t)b,(uint64_t)c);
 }
+static void null_and_descriptor_alias_test(void) {
+    struct stat st;
+    assert(posix_fstatat(-100,(long)"/dev/null",(long)&st,0,sizeof st)==0);
+    assert((st.st_mode&0170000)==0020000 && st.st_rdev!=0);
+    int nullfd=(int)call(2,(long)"/dev/null",O_RDWR|O_TRUNC,0);
+    assert(nullfd>=0);
+    char buf[4]={1,2,3,4};
+    assert(call(0,nullfd,(long)buf,4)==0);
+    assert(call(1,nullfd,(long)buf,4)==4);
+    int zero=(int)call(2,(long)"/dev/zero",O_RDONLY,0);
+    assert(zero>=0 && call(0,zero,(long)buf,4)==4);
+    assert(!buf[0] && !buf[1] && !buf[2] && !buf[3]);
+    int duplicate=(int)call(2,(long)"/dev/fd/0",O_RDONLY,0);
+    assert(duplicate>=0 && call(3,duplicate,0,0)==0);
+    assert(call(3,zero,0,0)==0 && call(3,nullfd,0,0)==0);
+}
+
 static void search_descriptor_test(void) {
     assert(call(83,(long)"/tmp/ancestor",0700,0)==0);
     assert(call(83,(long)"/tmp/ancestor/dir",0700,0)==0);
@@ -306,6 +323,7 @@ int main(void) {
     assert(call(117,1000,0,0)==0 && call(117,0,0,0)==0);
     assert(call(105,1000,0,0)==0 && call(117,0,0,0)==-1);
     clofork_test();
+    null_and_descriptor_alias_test();
     search_descriptor_test();
     relative_io_test();
     symlink_test();

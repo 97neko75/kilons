@@ -24,13 +24,14 @@ char  *dlerror(void);
 void  *dlopen(const char *, int);
 void  *dlsym(void *__restrict, const char *__restrict);
 
-#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
+#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE) || defined(__KILONS_POSIX_2024)
 typedef struct {
 	const char *dli_fname;
 	void *dli_fbase;
 	const char *dli_sname;
 	void *dli_saddr;
-} Dl_info;
+} Dl_info_t;
+typedef Dl_info_t Dl_info;
 int dladdr(const void *, Dl_info *);
 int dlinfo(void *, int, void *);
 #endif

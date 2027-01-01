@@ -8,7 +8,6 @@
 #include <KNotification>
 #include <KService>
 #include <KSharedConfig>
-#include <KStandardAction>
 #include <KXmlGuiWindow>
 #include <QApplication>
 #include <QCheckBox>
@@ -187,7 +186,7 @@ int main(int argc,char **argv) {
 #endif
     QApplication app(argc,argv);
     KAboutData about(QStringLiteral("kilons-kde-session"),QStringLiteral("kilons KDE Session"),
-                     QStringLiteral("0.6.13"));
+                     QStringLiteral("0.6.48"));
     KAboutData::setApplicationData(about);
     bool verify=app.arguments().contains(QStringLiteral("--verify"));
     SessionWindow window(verify);window.show();

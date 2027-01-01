@@ -40,9 +40,9 @@ struct hardware {
     unsigned stride, map_calls, maps, allocations, freed, writes, reads, flushes, admin;
     unsigned fail_map_call, fail_alloc_after, alloc_attempts, tick_step;
     size_t map_size;
-    bool mapped, fail_alloc, stuck_disable, stall_enable, bad_format, bad_metadata, bad_protection, readonly;
+    bool mapped, fail_alloc, stuck_disable, stall_enable, bad_format, bad_metadata, bad_protection, readonly, native4k;
     enum fault next_fault;
-    uint8_t disk[2][BLOCK_SECTOR_SIZE];
+    uint8_t disk[2][PAGE];
 };
 static struct hardware hw;
 _Alignas(PAGE) static uint8_t pages[32][PAGE];
@@ -129,7 +129,7 @@ static void admin_command(struct command *cmd) {
         } else {
             assert(cmd->cdw10 == 0 && cmd->nsid == NSID);
             put64(data, SECTORS); put64(data + 8, SECTORS);
-            data[128 + 2] = hw.bad_format ? 12 : 9;
+            data[128 + 2] = hw.bad_format ? 11 : hw.native4k ? 12 : 9;
             if (hw.bad_metadata) data[128] = 8;
             if (hw.bad_protection) data[29] = 1;
             if (hw.readonly) data[99] = 1;
@@ -157,8 +157,9 @@ static void io_command(struct command *cmd) {
     assert(lba == 3 || lba == (UINT64_C(1) << 32) + 3);
     uint8_t *data = memory_phys_ptr(cmd->prp1); assert(data);
     unsigned index = lba == 3 ? 0 : 1;
-    if (cmd->opcode == 1) { memcpy(hw.disk[index], data, BLOCK_SECTOR_SIZE); ++hw.writes; }
-    else { assert(cmd->opcode == 2); memcpy(data, hw.disk[index], BLOCK_SECTOR_SIZE); ++hw.reads; }
+    unsigned bytes=hw.native4k?PAGE:BLOCK_SECTOR_SIZE;
+    if (cmd->opcode == 1) { memcpy(hw.disk[index], data, bytes); ++hw.writes; }
+    else { assert(cmd->opcode == 2); memcpy(data, hw.disk[index], bytes); ++hw.reads; }
 }
 static void ring(unsigned qid, unsigned tail) {
     struct queue *q = &hw.q[qid];
@@ -227,6 +228,18 @@ static void test_readonly(void) {
     assert(block_info(id, &n, &writable) && !writable);
     assert(block_read(id, 3, buf) && !block_write(id, 3, buf) && !block_flush(id));
     assert(!hw.writes && !hw.flushes);
+}
+static void test_native4k(void) {
+    init();hw.native4k=true;
+    int id=nvme_register(&device,NSID,true);assert(id>=0);
+    uint64_t n;bool writable;
+    assert(block_info(id,&n,&writable) && n==SECTORS*8 && writable);
+    assert(block_native_sector_size(id)==4096);
+    memset(hw.disk[0],0x7b,PAGE);
+    uint8_t in[512],out[512];memset(in,0x32,sizeof in);
+    assert(block_write(id,3*8+2,in) && block_read(id,3*8+2,out));
+    assert(!memcmp(in,out,sizeof in) && block_flush(id));
+    for(unsigned i=0;i<PAGE;i++)assert(hw.disk[0][i]==(i>=1024 && i<1536?0x32:0x7b));
 }
 static void test_bad_formats(void) {
     for (unsigned i = 0; i < 4; ++i) {
@@ -302,7 +315,7 @@ static void run(const char *name, void (*test)(void)) {
     }
 }
 int main(void) {
-    run("read/write/flush", test_rw); run("read-only", test_readonly);
+    run("read/write/flush", test_rw); run("read-only", test_readonly); run("native 4Kn",test_native4k);
     run("namespace formats", test_bad_formats); run("initialization failures", test_init_failures);
     run("queue limits", test_queue_limits); run("full block table", test_block_table_full);
     run("timeout", test_timeout); run("DMA quarantine", test_quarantine); run("spin bound", test_spin_bound);

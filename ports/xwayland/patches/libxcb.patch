@@ -1,0 +1,12 @@
+--- a/src/xcb_util.c
++++ b/src/xcb_util.c
+@@ -55,6 +55,9 @@
+ #include "xcb.h"
+ #include "xcbext.h"
+ #include "xcbint.h"
++#ifdef __kilons__
++#undef HAVE_ABSTRACT_SOCKETS
++#endif
+ 
+ #if defined(HAVE_TSOL_LABEL_H) && defined(HAVE_IS_SYSTEM_LABELED)
+ # include <tsol/label.h>

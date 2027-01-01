@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.21)
+project(kilons_qt_dbus_check LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core DBus)
+add_executable(qt-dbus-check qt-dbus-check.cpp)
+target_link_libraries(qt-dbus-check PRIVATE Qt6::Core Qt6::DBus)

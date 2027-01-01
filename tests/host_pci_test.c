@@ -39,6 +39,12 @@ int main(void) {
     assert(pci_get_bar(d,1).kind==PCI_BAR_NONE);
     assert(pci_enable(d,PCI_COMMAND_MEMORY|PCI_COMMAND_BUS_MASTER));
     assert(pci_read16(d->address,4)==6 && pci_read16(d->address,6)==0x10 && !status);
+    assert(!pci_update_command(d->address,4,4));
+    assert(!pci_update_command(d->address,0,0x8000));
+    assert(pci_update_command(d->address,PCI_COMMAND_BUS_MASTER,0));
+    assert(pci_read16(d->address,4)==PCI_COMMAND_MEMORY && !status);
+    assert(pci_update_command(d->address,0,PCI_COMMAND_BUS_MASTER|0x400));
+    assert(pci_read16(d->address,4)==0x406 && pci_read16(d->address,6)==0x10 && !status);
     assert(pci_read32(d->address,3)==UINT32_MAX);
     d=pci_find_class(1,8,2,0);
     assert(d && pci_get_bar(d,0).kind==PCI_BAR_IO);

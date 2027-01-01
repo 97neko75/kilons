@@ -19,6 +19,8 @@
 #include <fcntl.h>
 #include <devctl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <libintl.h>
 
 static int order;
 static void prepare1(void){order=order*10+1;}
@@ -50,7 +52,8 @@ static struct timespec after(clockid_t clock,long ns) {
     struct timespec t={0,0};
     (void)clock_gettime(clock,&t);
     t.tv_nsec+=ns;
-    if(t.tv_nsec>=1000000000L){t.tv_nsec-=1000000000L;t.tv_sec++;}
+    t.tv_sec+=t.tv_nsec/1000000000L;
+    t.tv_nsec%=1000000000L;
     return t;
 }
 static void *timed_mutex(void *unused) {
@@ -218,6 +221,46 @@ int main(void)
     int sem_value=0;
     CHECK(!sem_getvalue(&test_sem,&sem_value) && sem_value==1);
     CHECK(!sem_trywait(&test_sem) && !sem_destroy(&test_sem));
+    /* A shared semaphore must use the backing object as its futex key.
+     * The child inherits the mapping at a potentially different address. */
+    sem_t *shared=mmap(NULL,sizeof *shared,PROT_READ|PROT_WRITE,
+                       MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    CHECK(shared!=MAP_FAILED);
+    CHECK(!sem_init(shared,1,0));
+    pid_t shared_child=fork();
+    CHECK(shared_child>=0);
+    if(!shared_child)_exit(sem_post(shared) ? 1 : 0);
+    deadline=after(CLOCK_REALTIME,2000000000L);
+    CHECK(!sem_timedwait(shared,&deadline));
+    int shared_status=0;
+    CHECK(waitpid(shared_child,&shared_status,0)==shared_child &&
+          WIFEXITED(shared_status) && !WEXITSTATUS(shared_status));
+    CHECK(!sem_destroy(shared) && !munmap(shared,sizeof *shared));
+    /* Named objects survive unlink until the final open handle is closed. */
+    const char *semname="/kilons-posix24-check";
+    (void)sem_unlink(semname);
+    sem_t *named=sem_open(semname,O_CREAT|O_EXCL,0600,0);
+    CHECK(named!=SEM_FAILED);
+    errno=0;
+    CHECK(sem_open(semname,O_CREAT|O_EXCL,0600,0)==SEM_FAILED && errno==EEXIST);
+    sem_t *again=sem_open(semname,0);
+    CHECK(again!=SEM_FAILED);
+    CHECK(!sem_unlink(semname));
+    errno=0;
+    CHECK(sem_open(semname,0)==SEM_FAILED && errno==ENOENT);
+    CHECK(!sem_post(named));
+    deadline=after(CLOCK_REALTIME,2000000000L);
+    CHECK(!sem_timedwait(again,&deadline));
+    CHECK(!sem_close(named) && !sem_close(again));
+    /* Explicit gettext locales must preserve the calling thread's locale. */
+    locale_t c_locale=newlocale(LC_ALL_MASK,"C",(locale_t)0);
+    CHECK(c_locale);
+    locale_t current=uselocale((locale_t)0);
+    CHECK(!strcmp(dgettext_l("kilons-missing-domain","one",c_locale),"one"));
+    CHECK(!strcmp(dngettext_l("kilons-missing-domain","one","many",2,c_locale),"many"));
+    CHECK(!strcmp(ngettext_l("one","many",1,c_locale),"one"));
+    CHECK(uselocale((locale_t)0)==current);
+    freelocale(c_locale);
     tss_t key;
     thrd_t thread;
     int result=0;

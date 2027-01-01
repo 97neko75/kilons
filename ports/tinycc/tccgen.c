@@ -3287,6 +3287,23 @@ static int exact_log2p1(int i)
   return ret;
 }
 
+/* C11 declarations, including assertions inside a struct definition. */
+static void static_assert_decl(void)
+{
+    int64_t value;
+    CString message;
+    next();
+    skip('(');
+    value = expr_const64();
+    skip(',');
+    parse_mult_str(&message, "static assertion message");
+    skip(')');
+    skip(';');
+    if (!value)
+        tcc_error("static assertion failed: %s", (char *)message.data);
+    cstr_free(&message);
+}
+
 /* Parse __attribute__((...)) GNUC extension. */
 static void parse_attribute(AttributeDef *ad)
 {
@@ -3867,6 +3884,10 @@ do_decl:
             c = 0;
             flexible = 0;
             while (tok != '}') {
+                if (tok == TOK_STATIC_ASSERT) {
+                    static_assert_decl();
+                    continue;
+                }
                 if (!parse_btype(&btype, &ad1)) {
 		    skip(';');
 		    continue;
@@ -4120,6 +4141,8 @@ static int parse_btype(CType *type, AttributeDef *ad)
             break;
         case TOK_REGISTER:
         case TOK_AUTO:
+        /* _Noreturn is a function specifier. No optimization depends on it. */
+        case TOK_NORETURN_C11:
         case TOK_RESTRICT1:
         case TOK_RESTRICT2:
         case TOK_RESTRICT3:
@@ -4148,6 +4171,20 @@ static int parse_btype(CType *type, AttributeDef *ad)
                 tcc_error("multiple storage classes");
             t |= g;
             next();
+            break;
+        case TOK_ALIGNAS:
+            next();
+            skip('(');
+            {
+                int alignment = expr_const();
+                if (alignment < 1 || (alignment & (alignment - 1)) ||
+                    (alignment & (alignment - 1)) != 0)
+                    tcc_error("invalid alignment");
+                ad->a.aligned = exact_log2p1(alignment);
+                if (alignment != (1 << (ad->a.aligned - 1)))
+                    tcc_error("alignment too large");
+            }
+            skip(')');
             break;
         case TOK_INLINE1:
         case TOK_INLINE2:
@@ -4335,7 +4372,12 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 	int saved_nocode_wanted = nocode_wanted;
         /* array definition */
         next();
-        if (tok == TOK_RESTRICT1)
+        /* C99 permits static and type qualifiers in parameter array bounds.
+         * They qualify the adjusted pointer and do not affect its ABI. */
+        while (tok == TOK_RESTRICT1 || tok == TOK_RESTRICT2 || tok == TOK_RESTRICT3 ||
+               tok == TOK_STATIC || tok == TOK_CONST1 || tok == TOK_CONST2 ||
+               tok == TOK_CONST3 || tok == TOK_VOLATILE1 || tok == TOK_VOLATILE2 ||
+               tok == TOK_VOLATILE3)
             next();
         n = -1;
         t1 = 0;
@@ -4786,6 +4828,7 @@ ST_FUNC void unary(void)
 	}
         break;
     case TOK_SIZEOF:
+    case TOK_ALIGNOF_C11:
     case TOK_ALIGNOF1:
     case TOK_ALIGNOF2:
         t = tok;
@@ -7149,6 +7192,10 @@ static int decl0(int l, int is_for_loop_init, Sym *func_sym)
     AttributeDef ad;
 
     while (1) {
+        if (tok == TOK_STATIC_ASSERT) {
+            static_assert_decl();
+            continue;
+        }
         if (!parse_btype(&btype, &ad)) {
             if (is_for_loop_init)
                 return 0;

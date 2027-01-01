@@ -1,0 +1,4 @@
+KILONS_PLUGIN_1 {
+    global: plugin_tls_get; plugin_tls_set; plugin_tls_value; plugin_relr_pointer;
+    local: *;
+};

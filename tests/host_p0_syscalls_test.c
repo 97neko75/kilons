@@ -59,6 +59,9 @@ static void terminal_test(void) {
     region(&saved,sizeof saved,true);
     region(&raw,sizeof raw,true);
     region(buf,sizeof buf,true);
+    int available=-1;
+    region(&available,sizeof available,true);
+    assert(call(KILONS_SYS_TTY,0,KILONS_FIONREAD,PTR(&available))==0 && available==0);
     assert(call(KILONS_SYS_TTY,0,KILONS_TCGET,PTR(&saved))==0);
     assert((saved.c_lflag&(ICANON|ECHO))==(ICANON|ECHO));
     keys="ab";

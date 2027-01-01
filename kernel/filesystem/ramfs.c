@@ -10,7 +10,7 @@
 /* Sparse RAM files allocate zeroed pages on demand. File metadata and the
  * namespace are bounded independently of the resident data budget. */
 #define NAME_CAP 127
-#define DIR_CAP 64
+#define DIR_CAP 1024
 struct ram_page { struct ram_page *next; size_t index; uint8_t data[RAMFS_PAGE_SIZE]; };
 struct file { struct ram_page *pages; size_t size; unsigned page_count; int used; unsigned links; unsigned opens; unsigned mode; uint32_t uid,gid; uint64_t ino; struct file_times times; };
 static unsigned resident_pages;
@@ -67,6 +67,8 @@ struct handle { int file; size_t offset; unsigned flags; int used; };
 #define ENTRY_CAP (RAMFS_MAX_FILES * 2)
 struct file_entry { char name[NAME_CAP+1]; int file; int used; };
 static struct file_entry entries[ENTRY_CAP];
+/* Upper bounds avoid scanning unused capacity on every lookup. */
+static int dir_high, entry_high, file_high;
 static struct file files[RAMFS_MAX_FILES];
 static struct handle handles[RAMFS_MAX_OPEN];
 static int equal(const char *,const char *);
@@ -78,7 +80,7 @@ static int prefix_path(const char *path,const char *prefix) {
 }
 static int dir_exists(const char *name) {
     if (!*name) return 1;
-    for (int i=0;i<DIR_CAP;i++) if (dirs[i].used && equal(dirs[i].name,name)) return 1;
+    for (int i=0;i<dir_high;i++) if (dirs[i].used && equal(dirs[i].name,name)) return 1;
     return 0;
 }
 static int parent_exists(const char *name) {
@@ -94,7 +96,7 @@ static void touch_parent(const char *name) {
     struct file_times *times=&root_times;
     if(last) {
         size_t length=(size_t)(last-name);
-        for(int i=0;i<DIR_CAP;i++) {
+        for(int i=0;i<dir_high;i++) {
             if(!dirs[i].used)continue;
             size_t n=0;
             while(n<length && dirs[i].name[n]==name[n])n++;
@@ -105,11 +107,11 @@ static void touch_parent(const char *name) {
 }
 static int dir_nonempty(const char *name) {
     size_t n=0; while(name[n]) n++;
-    for(int i=0;i<DIR_CAP;i++) if(dirs[i].used && !equal(dirs[i].name,name)) {
+    for(int i=0;i<dir_high;i++) if(dirs[i].used && !equal(dirs[i].name,name)) {
         size_t j=0; while(j<n && dirs[i].name[j]==name[j]) j++;
         if(j==n && dirs[i].name[j]=='/') return 1;
     }
-    for(int i=0;i<ENTRY_CAP;i++) if(entries[i].used) {
+    for(int i=0;i<entry_high;i++) if(entries[i].used) {
         size_t j=0; while(j<n && entries[i].name[j]==name[j]) j++;
         if(j==n && entries[i].name[j]=='/') return 1;
     }
@@ -120,7 +122,8 @@ int ramfs_mkdir(const char *name) {
 }
 int ramfs_mkdir_mode(const char *name,unsigned mode) {
     if(!valid_name(name) || dir_exists(name) || lookup(name)>=0 || !parent_exists(name)) return -1;
-    for(int i=0;i<DIR_CAP;i++) if(!dirs[i].used) {
+    for(int i=0;i<=dir_high && i<DIR_CAP;i++) if(!dirs[i].used) {
+        if(i==dir_high)dir_high++;
         size_t j=0; while(name[j]) { dirs[i].name[j]=name[j]; j++; }
         dirs[i].name[j]=0; dirs[i].used=1; dirs[i].mode=mode&07777U; dirs[i].uid=current_uid; dirs[i].gid=current_gid; dirs[i].ino=next_ino++; dirs[i].times=file_created(); touch_parent(name); return 0;
     }
@@ -128,7 +131,7 @@ int ramfs_mkdir_mode(const char *name,unsigned mode) {
 }
 int ramfs_rmdir(const char *name) {
     if(!valid_name(name) || dir_nonempty(name)) return -1;
-    for(int i=0;i<DIR_CAP;i++) if(dirs[i].used && equal(dirs[i].name,name)) { dirs[i].used=0; touch_parent(name); return 0; }
+    for(int i=0;i<dir_high;i++) if(dirs[i].used && equal(dirs[i].name,name)) { dirs[i].used=0; touch_parent(name); return 0; }
     return -1;
 }
 
@@ -144,7 +147,7 @@ static int valid_name(const char *name) {
     return 1;
 }
 static int find_entry(const char *name) {
-    for(int i=0;i<ENTRY_CAP;i++)
+    for(int i=0;i<entry_high;i++)
         if(entries[i].used && equal(entries[i].name,name))return i;
     return -1;
 }
@@ -153,8 +156,9 @@ static int lookup(const char *name) {
     return i<0?-1:entries[i].file;
 }
 static int add_entry(const char *name,int file) {
-    for(int i=0;i<ENTRY_CAP;i++) {
+    for(int i=0;i<=entry_high && i<ENTRY_CAP;i++) {
         if(entries[i].used)continue;
+        if(i==entry_high)entry_high++;
         size_t j=0;
         do { entries[i].name[j]=name[j]; } while(name[j++]);
         entries[i].file=file;
@@ -176,15 +180,16 @@ int ramfs_link(const char *old,const char *name) {
     return add_entry(name,file);
 }
 void ramfs_init(void) {
-    for(int i=0;i<ENTRY_CAP;i++)entries[i].used=0;
+    for(int i=0;i<entry_high;i++)entries[i].used=0;
     root_times=file_created();root_uid=root_gid=0;root_mode=0755;
     current_uid=0;current_gid=0;next_ino=2;
-    for(int i=0;i<RAMFS_MAX_FILES;i++) {
+    for(int i=0;i<file_high;i++) {
         release_file_pages(&files[i]);
         files[i].used=0;files[i].size=0;files[i].links=0;files[i].opens=0;
     }
     for(int i=0;i<RAMFS_MAX_OPEN;i++) handles[i].used=0;
-    for(int i=0;i<DIR_CAP;i++) dirs[i].used=0;
+    for(int i=0;i<dir_high;i++) dirs[i].used=0;
+    dir_high=entry_high=file_high=0;
     (void)ramfs_mkdir("tmp");
     (void)ramfs_mkdir("dev");
     (void)ramfs_mkdir("mnt");
@@ -199,7 +204,7 @@ int ramfs_open_mode(const char *name,unsigned flags,int create,unsigned mode) {
     if(idx<0 && create) {
         int available=0; for(int fd=0;fd<RAMFS_MAX_OPEN;fd++) if(!handles[fd].used) {available=1;break;}
         if(!available) return -1;
-        for(int i=0;i<RAMFS_MAX_FILES;i++) if(!files[i].used) { idx=i; break; }
+        for(int i=0;i<=file_high && i<RAMFS_MAX_FILES;i++) if(!files[i].used) { idx=i; if(i==file_high)file_high++; break; }
         if(idx>=0) {
             struct file *file=&files[idx];
             file->size=0; file->used=1; file->links=0; file->opens=0;
@@ -392,11 +397,11 @@ int ramfs_rename(const char *oldname, const char *newname) {
     while(newname[newlen]) newlen++;
     /* Preflight every descendant before mutating anything. */
     if(directory) {
-        for(int i=0;i<DIR_CAP;i++) if(dirs[i].used && prefix_path(dirs[i].name,oldname)) {
+        for(int i=0;i<dir_high;i++) if(dirs[i].used && prefix_path(dirs[i].name,oldname)) {
             size_t tail=0;while(dirs[i].name[oldlen+tail])tail++;
             if(newlen+tail>NAME_CAP) return -K_ENAMETOOLONG;
         }
-        for(int i=0;i<ENTRY_CAP;i++) if(entries[i].used && prefix_path(entries[i].name,oldname)) {
+        for(int i=0;i<entry_high;i++) if(entries[i].used && prefix_path(entries[i].name,oldname)) {
             size_t tail=0;while(entries[i].name[oldlen+tail])tail++;
             if(newlen+tail>NAME_CAP) return -K_ENAMETOOLONG;
         }
@@ -412,14 +417,14 @@ int ramfs_rename(const char *oldname, const char *newname) {
         for(size_t i=0;i<=newlen;i++) entries[entry].name[i]=newname[i];
         return 0;
     }
-    for(int i=0;i<DIR_CAP;i++) if(dirs[i].used && prefix_path(dirs[i].name,oldname)) {
+    for(int i=0;i<dir_high;i++) if(dirs[i].used && prefix_path(dirs[i].name,oldname)) {
         if(equal(dirs[i].name,oldname))dirs[i].times.change=file_now();
         char next[NAME_CAP+1];size_t j=0;
         for(;j<newlen;j++) next[j]=newname[j];
         size_t k=oldlen;while(dirs[i].name[k]) next[j++]=dirs[i].name[k++];next[j]=0;
         for(k=0;k<=j;k++) dirs[i].name[k]=next[k];
     }
-    for(int i=0;i<ENTRY_CAP;i++) if(entries[i].used && prefix_path(entries[i].name,oldname)) {
+    for(int i=0;i<entry_high;i++) if(entries[i].used && prefix_path(entries[i].name,oldname)) {
         char next[NAME_CAP+1];size_t j=0;
         for(;j<newlen;j++) next[j]=newname[j];
         size_t k=oldlen;while(entries[i].name[k]) next[j++]=entries[i].name[k++];next[j]=0;
@@ -433,7 +438,7 @@ int ramfs_stat(const char *name, struct ramfs_info *info) {
     if (!*name || dir_exists(name)) {
         *info=(struct ramfs_info){0};
         info->times=root_times;info->is_dir=1; info->links=1;info->size=0; info->mode=root_mode;info->uid=root_uid;info->gid=root_gid;info->ino=1;
-        for(int i=0;i<DIR_CAP;i++)if(dirs[i].used && equal(dirs[i].name,name)) {info->mode=dirs[i].mode;info->uid=dirs[i].uid;info->gid=dirs[i].gid;info->ino=dirs[i].ino;info->times=dirs[i].times;break;}
+        for(int i=0;i<dir_high;i++)if(dirs[i].used && equal(dirs[i].name,name)) {info->mode=dirs[i].mode;info->uid=dirs[i].uid;info->gid=dirs[i].gid;info->ino=dirs[i].ino;info->times=dirs[i].times;break;}
         return 0;
     }
     int idx=lookup(name);
@@ -456,12 +461,12 @@ static int child_name(const char *parent, const char *candidate, char *out, size
 int ramfs_readdir(const char *name, unsigned index, struct ramfs_dirent *entry) {
     if(!name || !entry || !dir_exists(name)) return -1;
     unsigned seen=0;
-    for(int i=0;i<DIR_CAP;i++) if(dirs[i].used) {
+    for(int i=0;i<dir_high;i++) if(dirs[i].used) {
         if(child_name(name,dirs[i].name,entry->name,sizeof(entry->name))) {
             if(seen++==index) { entry->is_dir=1; return 1; }
         }
     }
-    for(int i=0;i<ENTRY_CAP;i++) if(entries[i].used) {
+    for(int i=0;i<entry_high;i++) if(entries[i].used) {
         if(child_name(name,entries[i].name,entry->name,sizeof(entry->name))) {
             if(seen++==index) { entry->is_dir=0; return 1; }
         }
@@ -469,7 +474,7 @@ int ramfs_readdir(const char *name, unsigned index, struct ramfs_dirent *entry) 
     return 0;
 }
 size_t ramfs_size(const char *name) { int idx=valid_name(name)?lookup(name):-1; return idx<0 ? (size_t)-1 : files[idx].size; }
-unsigned ramfs_file_count(void) { unsigned n=0; for(int i=0;i<ENTRY_CAP;i++) if(entries[i].used) n++; return n; }
+unsigned ramfs_file_count(void) { unsigned n=0; for(int i=0;i<entry_high;i++) if(entries[i].used) n++; return n; }
 int ramfs_selftest(void) {
     static const char data[]="kilons RAMFS test";
     char out[sizeof(data)]={0};
@@ -504,7 +509,7 @@ int ramfs_update_metadata(const char *path,int fd,const struct inode_update *upd
         int idx=lookup(path);
         if(idx>=0)file=&files[idx];
         else if(*path) {
-            for(int i=0;i<DIR_CAP;i++)
+            for(int i=0;i<dir_high;i++)
                 if(dirs[i].used && equal(dirs[i].name,path)){dir=&dirs[i];break;}
             if(!dir)return -K_ENOENT;
         }
@@ -526,15 +531,17 @@ int ramfs_chmod(const char *name,unsigned mode) {
     if(!*name){root_mode=mode;root_times.change=file_now();return 0;}
     int idx=lookup(name);
     if(idx>=0) { files[idx].mode=(files[idx].mode&0170000U)|mode;files[idx].times.change=file_now();return 0; }
-    for(int i=0;i<DIR_CAP;i++) if(dirs[i].used && equal(dirs[i].name,name)) {dirs[i].mode=mode;dirs[i].times.change=file_now();return 0;}
+    for(int i=0;i<dir_high;i++) if(dirs[i].used && equal(dirs[i].name,name)) {dirs[i].mode=mode;dirs[i].times.change=file_now();return 0;}
     return -1;
 }
 
 /* Report the resident page budget separately from available inodes. */
 void ramfs_space(struct kilons_statvfs *out) {
     unsigned free_files=0,free_dirs=0;
-    for(unsigned i=0;i<RAMFS_MAX_FILES;i++)if(!files[i].used)free_files++;
-    for(unsigned i=0;i<DIR_CAP;i++)if(!dirs[i].used)free_dirs++;
+    for(unsigned i=0;i<(unsigned)file_high;i++)if(!files[i].used)free_files++;
+    free_files+=RAMFS_MAX_FILES-(unsigned)file_high;
+    for(unsigned i=0;i<(unsigned)dir_high;i++)if(!dirs[i].used)free_dirs++;
+    free_dirs+=DIR_CAP-(unsigned)dir_high;
     *out=(struct kilons_statvfs){
         .bsize=4096,.frsize=4096,
         .blocks=RAMFS_PAGE_LIMIT,

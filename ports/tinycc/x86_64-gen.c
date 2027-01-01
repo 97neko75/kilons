@@ -24,7 +24,7 @@
 
 /* number of available registers */
 #define NB_REGS         25
-#define NB_ASM_REGS     16
+#define NB_ASM_REGS     26 /* GPR, XMM, and two x87 stack positions */
 #define CONFIG_TCC_ASM
 
 /* a register can belong to several classes. The classes must be
@@ -77,6 +77,7 @@ enum {
     TREG_XMM7 = 23,
 
     TREG_ST0 = 24,
+    TREG_ST1 = 25,
 
     TREG_MEM = 0x20
 };
@@ -333,7 +334,7 @@ static void gen_modrm(int op_reg, int r, Sym *sym, int c)
 static void gen_modrm64(int opcode, int op_reg, int r, Sym *sym, int c)
 {
     int is_got;
-    is_got = (op_reg & TREG_MEM) && !(sym->type.t & VT_STATIC);
+    is_got = !tcc_state->kernel_model && (op_reg & TREG_MEM) && !(sym->type.t & VT_STATIC);
     orex(1, r, op_reg, opcode);
     gen_modrm_impl(op_reg, r, sym, c, is_got);
 }
@@ -361,7 +362,7 @@ void load(int r, SValue *sv)
 #ifndef TCC_TARGET_PE
     /* we use indirect access via got */
     if ((fr & VT_VALMASK) == VT_CONST && (fr & VT_SYM) &&
-        (fr & VT_LVAL) && !(sv->sym->type.t & VT_STATIC)) {
+        (fr & VT_LVAL) && !tcc_state->kernel_model && !(sv->sym->type.t & VT_STATIC)) {
         /* use the result register as a temporal register */
         int tr = r | TREG_MEM;
         if (is_float(ft)) {
@@ -456,7 +457,7 @@ void load(int r, SValue *sv)
                 o(0x05 + REG_VALUE(r) * 8); /* lea xx(%rip), r */
                 gen_addrpc32(fr, sv->sym, fc);
 #else
-                if (sv->sym->type.t & VT_STATIC) {
+                if (tcc_state->kernel_model || (sv->sym->type.t & VT_STATIC)) {
                     orex(1,0,r,0x8d);
                     o(0x05 + REG_VALUE(r) * 8); /* lea xx(%rip), r */
                     gen_addrpc32(fr, sv->sym, fc);
@@ -559,7 +560,7 @@ void store(int r, SValue *v)
 
 #ifndef TCC_TARGET_PE
     /* we need to access the variable via got */
-    if (fr == VT_CONST && (v->r & VT_SYM)) {
+    if (fr == VT_CONST && (v->r & VT_SYM) && !tcc_state->kernel_model) {
         /* mov xx(%rip), %r11 */
         o(0x1d8b4c);
         gen_gotpcrel(TREG_R11, v->sym, v->c.i);

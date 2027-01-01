@@ -1,7 +1,7 @@
 #ifndef KILONS_TLS_ABI_H
 #define KILONS_TLS_ABI_H
 #include <stdint.h>
-#define KILONS_TLS_MODULES 16
+#define KILONS_TLS_MODULES 64
 /* AMD64 variant II TLS places the static TLS block immediately before
  * the thread pointer. The first word is available at %fs:0. */
 struct kilons_tcb {

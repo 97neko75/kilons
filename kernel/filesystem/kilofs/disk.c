@@ -67,28 +67,42 @@ static int slot_for(struct kilofs *fs,uint32_t block,unsigned *out){
 }
 int kfs_cache_read(struct kilofs *fs,uint32_t block,uint8_t *dst){
     KFS_GUARD(fs);
-    if(!fs||!dst||!fs->dev.read)return -K_EINVAL;
-    unsigned i;int rc=slot_for(fs,block,&i);if(rc<0)return rc;
-    kfs_copy(dst,fs->cache[i].data,KFS_BLOCK);return 0;
+    if(!fs||!dst||!fs->dev.read)KFS_RETURN(-K_EINVAL);
+    unsigned i;int rc=slot_for(fs,block,&i);if(rc<0)KFS_RETURN(rc);
+    kfs_copy(dst,fs->cache[i].data,KFS_BLOCK);KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
+}
+int kfs_cache_slice(struct kilofs *fs,uint32_t block,unsigned offset,void *dst,size_t count){
+    KFS_GUARD(fs);
+    if(!fs || !dst || !fs->dev.read || offset>KFS_BLOCK || count>KFS_BLOCK-offset)
+        KFS_RETURN(-K_EINVAL);
+    unsigned slot;int rc=slot_for(fs,block,&slot);if(rc<0)KFS_RETURN(rc);
+    kfs_copy(dst,fs->cache[slot].data+offset,count);
+    KFS_RETURN(0);
 }
 int kfs_cache_write_rank(struct kilofs *fs,uint32_t block,const uint8_t *src,unsigned rank){
     KFS_GUARD(fs);
-    if(!fs||!src||!fs->dev.write||fs->readonly)return -K_EROFS;
-    unsigned i;int rc=slot_for(fs,block,&i);if(rc<0)return rc;
+    if(!fs||!src||!fs->dev.write||fs->readonly)KFS_RETURN(-K_EROFS);
+    unsigned i;int rc=slot_for(fs,block,&i);if(rc<0)KFS_RETURN(rc);
     kfs_copy(fs->cache[i].data,src,KFS_BLOCK);
     if(!fs->cache[i].dirty||rank>fs->cache[i].rank)fs->cache[i].rank=rank;
-    fs->cache[i].dirty=1;return 0;
+    fs->cache[i].dirty=1;KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 int kfs_cache_write(struct kilofs *fs,uint32_t block,const uint8_t *src){
     return kfs_cache_write_rank(fs,block,src,0);
 }
 int kfs_sync(struct kilofs *fs){
     KFS_GUARD(fs);
-    if(!fs||!fs->mounted)return -K_EINVAL;
-    if(fs->readonly)return 0;
-    int rc=kfs_cache_flush(fs);if(rc<0)return rc;
-    rc=kfs_release_pending(fs);if(rc<0)return rc;
-    return flush_device(fs);
+    if(!fs||!fs->mounted)KFS_RETURN(-K_EINVAL);
+    if(fs->readonly)KFS_RETURN(0);
+    int rc=kfs_cache_flush(fs);if(rc<0)KFS_RETURN(rc);
+    rc=kfs_release_pending(fs);if(rc<0)KFS_RETURN(rc);
+    KFS_RETURN(flush_device(fs));
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 static int super_write(struct kilofs *fs,unsigned state){
     kfs_zero(fs->scratch,KFS_BLOCK);
@@ -141,6 +155,7 @@ static void reset(struct kilofs *fs,struct kfs_device dev){
         fs->cache[i].valid=0;fs->cache[i].dirty=0;fs->cache[i].rank=0;
     }
     for(unsigned i=0;i<KFS_HANDLES;i++)fs->handles[i].used=0;
+    for(unsigned i=0;i<KFS_NAME_CACHE_SLOTS;i++)fs->names[i].valid=0;
     kfs_zero(fs->pending_blocks,sizeof fs->pending_blocks);
     kfs_zero(fs->pending_inodes,sizeof fs->pending_inodes);
 }
@@ -163,89 +178,95 @@ static int valid_device(struct kfs_device d,int write){
 }
 int kfs_unmount(struct kilofs *fs){
     KFS_GUARD(fs);
-    if(!fs||!fs->mounted)return -K_EINVAL;
-    for(unsigned i=0;i<KFS_HANDLES;i++)if(fs->handles[i].used)return -K_EBUSY;
+    if(!fs||!fs->mounted)KFS_RETURN(-K_EINVAL);
+    for(unsigned i=0;i<KFS_HANDLES;i++)if(fs->handles[i].used)KFS_RETURN(-K_EBUSY);
     if(!fs->readonly){
-        int rc=kfs_sync(fs);if(rc<0)return rc;
+        int rc=kfs_sync(fs);if(rc<0)KFS_RETURN(rc);
         unsigned errors=0;
-        rc=kfs_fsck(fs,&errors);if(rc<0)return rc;
-        if(errors)return -K_EIO;
-        rc=super_write(fs,KFS_STATE_CLEAN);if(rc<0)return rc;
+        rc=kfs_fsck(fs,&errors);if(rc<0)KFS_RETURN(rc);
+        if(errors)KFS_RETURN(-K_EIO);
+        rc=super_write(fs,KFS_STATE_CLEAN);if(rc<0)KFS_RETURN(rc);
     }
-    fs->mounted=0;return 0;
+    fs->mounted=0;KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 int kfs_format(struct kilofs *fs,struct kfs_device dev){
     KFS_GUARD(fs);
-    if(!fs)return -K_EINVAL;
-    int rc=valid_device(dev,1);if(rc<0)return rc;
-    rc=reset_busy(fs);if(rc<0)return rc;
-    if(fs->mounted){rc=kfs_unmount(fs);if(rc<0)return rc;}
+    if(!fs)KFS_RETURN(-K_EINVAL);
+    int rc=valid_device(dev,1);if(rc<0)KFS_RETURN(rc);
+    rc=reset_busy(fs);if(rc<0)KFS_RETURN(rc);
+    if(fs->mounted){rc=kfs_unmount(fs);if(rc<0)KFS_RETURN(rc);}
     reset(fs,dev);
-    rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)return rc;
-    rc=group_table_write(fs);if(rc<0)return rc;
+    rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)KFS_RETURN(rc);
+    rc=group_table_write(fs);if(rc<0)KFS_RETURN(rc);
     for(unsigned g=0;g<fs->groups;g++){
         uint32_t base=kfs_group_base(g),length=dev.total_blocks-base;
         if(length>KFS_GROUP_BLOCKS)length=KFS_GROUP_BLOCKS;
         kfs_zero(fs->scratch,KFS_BLOCK);
         for(unsigned i=0;i<KFS_GROUP_META;i++)kfs_setbit(fs->scratch,i);
         for(unsigned i=length;i<KFS_GROUP_BLOCKS;i++)kfs_setbit(fs->scratch,i);
-        rc=kfs_write_home(fs,base+2,fs->scratch);if(rc<0)return rc;
+        rc=kfs_write_home(fs,base+2,fs->scratch);if(rc<0)KFS_RETURN(rc);
         kfs_zero(fs->scratch,KFS_BLOCK);
         if(!g){kfs_setbit(fs->scratch,0);kfs_setbit(fs->scratch,KFS_ROOT);}
-        rc=kfs_write_home(fs,base+3,fs->scratch);if(rc<0)return rc;
+        rc=kfs_write_home(fs,base+3,fs->scratch);if(rc<0)KFS_RETURN(rc);
         kfs_zero(fs->scratch,KFS_BLOCK);
         for(unsigned i=4;i<KFS_GROUP_META;i++){
-            rc=kfs_write_home(fs,base+i,fs->scratch);if(rc<0)return rc;
+            rc=kfs_write_home(fs,base+i,fs->scratch);if(rc<0)KFS_RETURN(rc);
         }
     }
-    rc=flush_device(fs);if(rc<0)return rc;
+    rc=flush_device(fs);if(rc<0)KFS_RETURN(rc);
     struct kfs_node root={0};root.kind=KFS_KIND_DIR;root.mode=0755;
     root.times=file_created();root.links=1;root.parent=KFS_ROOT;
-    rc=kfs_inode_save(fs,KFS_ROOT,&root);if(rc<0)return rc;
-    rc=kfs_cache_flush(fs);if(rc<0)return rc;
-    fs->mounted=1;return 0;
+    rc=kfs_inode_save(fs,KFS_ROOT,&root);if(rc<0)KFS_RETURN(rc);
+    rc=kfs_cache_flush(fs);if(rc<0)KFS_RETURN(rc);
+    fs->mounted=1;KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 static int mount_volume(struct kilofs *fs,struct kfs_device dev,int readonly,int checking){
     KFS_GUARD(fs);
-    if(!fs)return -K_EINVAL;
-    int rc=valid_device(dev,!readonly);if(rc<0)return rc;
-    rc=reset_busy(fs);if(rc<0)return rc;
-    if(fs->mounted){rc=kfs_unmount(fs);if(rc<0)return rc;}
+    if(!fs)KFS_RETURN(-K_EINVAL);
+    int rc=valid_device(dev,!readonly);if(rc<0)KFS_RETURN(rc);
+    rc=reset_busy(fs);if(rc<0)KFS_RETURN(rc);
+    if(fs->mounted){rc=kfs_unmount(fs);if(rc<0)KFS_RETURN(rc);}
     reset(fs,dev);fs->readonly=!!readonly;
-    rc=dev.read(dev.context,0,fs->scratch);if(rc<0)return rc;
+    rc=dev.read(dev.context,0,fs->scratch);if(rc<0)KFS_RETURN(rc);
     unsigned state=kfs_u32(fs->scratch+32);
     if(kfs_u32(fs->scratch)!=KFS_MAGIC||kfs_u32(fs->scratch+4)!=KFS_FORMAT_VERSION||
        kfs_u32(fs->scratch+8)!=KFS_BLOCK||kfs_u32(fs->scratch+12)!=dev.total_blocks||
        kfs_u32(fs->scratch+16)!=fs->groups||kfs_u32(fs->scratch+20)!=KFS_GROUP_BLOCKS||
        kfs_u32(fs->scratch+24)!=KFS_GROUP_INODES||kfs_u32(fs->scratch+28)!=KFS_ROOT||
        kfs_u32(fs->scratch+36)!=KFS_FEATURE_GROUPS||
-       (state!=KFS_STATE_CLEAN&&state!=KFS_STATE_DIRTY))return -K_EINVAL;
-    if(state!=KFS_STATE_CLEAN&&!checking)return -K_EBUSY;
+       (state!=KFS_STATE_CLEAN&&state!=KFS_STATE_DIRTY))KFS_RETURN(-K_EINVAL);
+    if(state!=KFS_STATE_CLEAN&&!checking)KFS_RETURN(-K_EBUSY);
     fs->disk_state=state;
     for(unsigned g=0;g<fs->groups;g++){
-        rc=dev.read(dev.context,kfs_group_base(g),fs->scratch);if(rc<0)return rc;
+        rc=dev.read(dev.context,kfs_group_base(g),fs->scratch);if(rc<0)KFS_RETURN(rc);
         if(kfs_u32(fs->scratch)!=KFS_MAGIC||kfs_u32(fs->scratch+4)!=KFS_FORMAT_VERSION||
            kfs_u32(fs->scratch+8)!=KFS_BLOCK||kfs_u32(fs->scratch+12)!=dev.total_blocks||
            kfs_u32(fs->scratch+16)!=fs->groups||kfs_u32(fs->scratch+20)!=KFS_GROUP_BLOCKS||
            kfs_u32(fs->scratch+24)!=KFS_GROUP_INODES||kfs_u32(fs->scratch+28)!=KFS_ROOT||
-           kfs_u32(fs->scratch+36)!=KFS_FEATURE_GROUPS)return -K_EIO;
+           kfs_u32(fs->scratch+36)!=KFS_FEATURE_GROUPS)KFS_RETURN(-K_EIO);
         unsigned copy_state=kfs_u32(fs->scratch+32);
-        if(copy_state!=KFS_STATE_CLEAN&&copy_state!=KFS_STATE_DIRTY)return -K_EIO;
-        if(copy_state!=state){if(!checking)return -K_EBUSY;fs->disk_state=KFS_STATE_DIRTY;}
-        rc=dev.read(dev.context,kfs_group_base(g)+1,fs->scratch);if(rc<0)return rc;
+        if(copy_state!=KFS_STATE_CLEAN&&copy_state!=KFS_STATE_DIRTY)KFS_RETURN(-K_EIO);
+        if(copy_state!=state){if(!checking)KFS_RETURN(-K_EBUSY);fs->disk_state=KFS_STATE_DIRTY;}
+        rc=dev.read(dev.context,kfs_group_base(g)+1,fs->scratch);if(rc<0)KFS_RETURN(rc);
         for(unsigned j=0;j<fs->groups;j++){
             const uint8_t *p=fs->scratch+j*KFS_GROUP_DESC_BYTES;
             uint32_t base=kfs_group_base(j),length=dev.total_blocks-base;
             if(length>KFS_GROUP_BLOCKS)length=KFS_GROUP_BLOCKS;
             if(kfs_u32(p)!=base||kfs_u32(p+4)!=length||
-               kfs_u32(p+8)!=j*KFS_GROUP_INODES||kfs_u32(p+12)!=KFS_GROUP_INODES)return -K_EIO;
+               kfs_u32(p+8)!=j*KFS_GROUP_INODES||kfs_u32(p+12)!=KFS_GROUP_INODES)KFS_RETURN(-K_EIO);
         }
     }
     struct kfs_node root;
     rc=kfs_inode_load(fs,KFS_ROOT,&root);
-    if(rc<0||root.kind!=KFS_KIND_DIR)return -K_EIO;
-    if(!readonly){rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)return rc;}
-    fs->mounted=1;return 0;
+    if(rc<0||root.kind!=KFS_KIND_DIR)KFS_RETURN(-K_EIO);
+    if(!readonly){rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)KFS_RETURN(rc);}
+    fs->mounted=1;KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 int kfs_mount(struct kilofs *fs,struct kfs_device dev,int readonly){
     return mount_volume(fs,dev,readonly,0);
@@ -258,41 +279,43 @@ int kfs_mount_recover(struct kilofs *fs,struct kfs_device dev,int *recovered){
     KFS_GUARD(fs);
     if(recovered)*recovered=0;
     int rc=kfs_mount(fs,dev,0);
-    if(rc!=-K_EBUSY)return rc;
+    if(rc!=-K_EBUSY)KFS_RETURN(rc);
     /* Inspect without writes. This also validates every superblock and group
      * descriptor. Never guess at duplicate blocks or broken directory trees. */
-    rc=kfs_mount_check(fs,dev,1);if(rc<0)return rc;
+    rc=kfs_mount_check(fs,dev,1);if(rc<0)KFS_RETURN(rc);
     unsigned errors=0;int structural=0;
     rc=kfs_fsck_assess(fs,&errors,&structural);
     int close_rc=kfs_unmount(fs);
-    if(rc<0)return rc;
-    if(close_rc<0)return close_rc;
-    if(structural)return -K_EIO;
+    if(rc<0)KFS_RETURN(rc);
+    if(close_rc<0)KFS_RETURN(close_rc);
+    if(structural)KFS_RETURN(-K_EIO);
     /* The caller owns the device exclusively. Mark dirty before repairs,
      * then publish CLEAN only after a successful check and durable flush. */
-    rc=kfs_mount_check(fs,dev,0);if(rc<0)return rc;
+    rc=kfs_mount_check(fs,dev,0);if(rc<0)KFS_RETURN(rc);
     if(errors)rc=kfs_fsck_repair(fs,&errors);
     if(rc<0 || errors){
         fs->mounted=0; /* Leave the on-disk volume dirty on failure. */
-        return rc<0?rc:-K_EIO;
+        KFS_RETURN(rc<0?rc:-K_EIO);
     }
-    rc=kfs_unmount(fs);if(rc<0){fs->mounted=0;return rc;}
+    rc=kfs_unmount(fs);if(rc<0){fs->mounted=0;KFS_RETURN(rc);}
     rc=kfs_mount(fs,dev,0);
     if(!rc && recovered)*recovered=1;
-    return rc;
+    KFS_RETURN(rc);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
 
 int kfs_grow(struct kilofs *fs,uint32_t blocks) {
     KFS_GUARD(fs);
     if(!fs || !fs->mounted || fs->readonly || blocks<=fs->dev.total_blocks)
-        return -K_EINVAL;
+        KFS_RETURN(-K_EINVAL);
     /* Growth changes allocation geometry and is restricted to offline use. */
-    for(unsigned i=0;i<KFS_HANDLES;i++)if(fs->handles[i].used)return -K_EBUSY;
+    for(unsigned i=0;i<KFS_HANDLES;i++)if(fs->handles[i].used)KFS_RETURN(-K_EBUSY);
     struct kfs_device enlarged=fs->dev;enlarged.total_blocks=blocks;
-    int rc=valid_device(enlarged,1);if(rc<0)return rc;
+    int rc=valid_device(enlarged,1);if(rc<0)KFS_RETURN(rc);
     unsigned errors=0;
-    rc=kfs_fsck(fs,&errors);if(rc<0 || errors)return rc<0?rc:-K_EIO;
-    rc=kfs_sync(fs);if(rc<0)return rc;
+    rc=kfs_fsck(fs,&errors);if(rc<0 || errors)KFS_RETURN(rc<0?rc:-K_EIO);
+    rc=kfs_sync(fs);if(rc<0)KFS_RETURN(rc);
     uint32_t old=fs->dev.total_blocks;
     unsigned old_groups=fs->groups,new_groups=(blocks+KFS_GROUP_BLOCKS-1)/KFS_GROUP_BLOCKS;
     /* New group metadata is written before it is published in the table. */
@@ -302,28 +325,30 @@ int kfs_grow(struct kilofs *fs,uint32_t blocks) {
         kfs_zero(fs->scratch,KFS_BLOCK);
         for(unsigned i=0;i<KFS_GROUP_META;i++)kfs_setbit(fs->scratch,i);
         for(unsigned i=len;i<KFS_GROUP_BLOCKS;i++)kfs_setbit(fs->scratch,i);
-        rc=kfs_write_home(fs,base+2,fs->scratch);if(rc<0)return rc;
+        rc=kfs_write_home(fs,base+2,fs->scratch);if(rc<0)KFS_RETURN(rc);
         kfs_zero(fs->scratch,KFS_BLOCK);
         for(unsigned i=3;i<KFS_GROUP_META;i++) {
-            rc=kfs_write_home(fs,base+i,fs->scratch);if(rc<0)return rc;
+            rc=kfs_write_home(fs,base+i,fs->scratch);if(rc<0)KFS_RETURN(rc);
         }
     }
-    rc=flush_device(fs);if(rc<0)return rc;
+    rc=flush_device(fs);if(rc<0)KFS_RETURN(rc);
     if(old%KFS_GROUP_BLOCKS) {
         unsigned group=old/KFS_GROUP_BLOCKS,from=old%KFS_GROUP_BLOCKS;
         unsigned end=blocks-kfs_group_base(group);
         if(end>KFS_GROUP_BLOCKS)end=KFS_GROUP_BLOCKS;
-        rc=kfs_cache_read(fs,kfs_bitmap_block(group,0),fs->scratch);if(rc<0)return rc;
+        rc=kfs_cache_read(fs,kfs_bitmap_block(group,0),fs->scratch);if(rc<0)KFS_RETURN(rc);
         for(unsigned i=from;i<end;i++) {
-            if(!kfs_bit(fs->scratch,i))return -K_EIO;
+            if(!kfs_bit(fs->scratch,i))KFS_RETURN(-K_EIO);
             kfs_clearbit(fs->scratch,i);
         }
-        rc=kfs_cache_write(fs,kfs_bitmap_block(group,0),fs->scratch);if(rc<0)return rc;
-        rc=kfs_cache_flush(fs);if(rc<0)return rc;
+        rc=kfs_cache_write(fs,kfs_bitmap_block(group,0),fs->scratch);if(rc<0)KFS_RETURN(rc);
+        rc=kfs_cache_flush(fs);if(rc<0)KFS_RETURN(rc);
     }
     fs->dev.total_blocks=blocks;fs->groups=new_groups;
     fs->inode_count=new_groups*KFS_GROUP_INODES;
-    rc=group_table_write(fs);if(rc<0)return rc;
-    rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)return rc;
-    return 0;
+    rc=group_table_write(fs);if(rc<0)KFS_RETURN(rc);
+    rc=super_write(fs,KFS_STATE_DIRTY);if(rc<0)KFS_RETURN(rc);
+    KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }

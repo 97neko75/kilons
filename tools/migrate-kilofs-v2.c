@@ -13,10 +13,12 @@
 #define OLD_INODES 128U
 #define OLD_DATA 39U
 #define OLD_JOURNAL 7U
+/* v2 stores its allocation bitmap in a single 4096-byte block. */
+#define OLD_MAX_BLOCKS (KFS_BLOCK * 8U)
 static struct kilofs dst;
 static const uint8_t *image;
 static uint32_t total;
-static uint8_t claimed[KFS_MAX_BLOCKS/8];
+static uint8_t claimed[OLD_MAX_BLOCKS/8];
 static struct kfs_node nodes[OLD_INODES];
 static unsigned allocated[OLD_INODES],refs[OLD_INODES],seen[OLD_INODES];
 static char *paths[OLD_INODES];
@@ -122,7 +124,7 @@ static int validate(void) {
         if(claim_node(n))return -1;
     }
     if(nodes[1].kind!=KFS_KIND_DIR || nodes[1].parent!=1 || nodes[1].links!=1)return -1;
-    for(unsigned i=0;i<KFS_MAX_BLOCKS;i++)
+    for(unsigned i=0;i<OLD_MAX_BLOCKS;i++)
         if(kfs_bit(bb,i)!=(i<total && kfs_bit(claimed,i)))return -1;
     unsigned queue[OLD_INODES],head=0,tail=0;
     seen[1]=1;queue[tail++]=1;
@@ -201,7 +203,7 @@ int main(int argc,char **argv) {
     int in=open(argv[1],O_RDONLY|O_NOFOLLOW);struct stat st;
     if(in<0){perror("open source");return 2;}
     if(fstat(in,&st)<0 || !S_ISREG(st.st_mode) || st.st_size<(off_t)(OLD_DATA+1)*KFS_BLOCK ||
-       st.st_size%(off_t)KFS_BLOCK || st.st_size/(off_t)KFS_BLOCK>KFS_MAX_BLOCKS){
+       st.st_size%(off_t)KFS_BLOCK || st.st_size/(off_t)KFS_BLOCK>OLD_MAX_BLOCKS){
         fprintf(stderr,"source must be a regular KILOFS image of valid size\n");close(in);return 2;
     }
     total=(uint32_t)(st.st_size/KFS_BLOCK);

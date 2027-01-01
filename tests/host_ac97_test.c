@@ -23,8 +23,22 @@ const struct pci_device *pci_device_at(size_t i){return i?NULL:&dev;}
 struct pci_bar pci_get_bar(const struct pci_device *d,unsigned i){
     (void)d;return (struct pci_bar){PCI_BAR_IO,i==0?0x1000:0x2000,false};
 }
-bool pci_enable(const struct pci_device *d,uint16_t bits){(void)d;return bits==5;}
+static uint16_t pci_command;
+static bool reject_master, codec_missing;
+uint16_t pci_read16(struct pci_address a,uint16_t off){(void)a;assert(off==4);return pci_command;}
+void pci_write16(struct pci_address a,uint16_t off,uint16_t value){(void)a;assert(off==4);pci_command=value;}
+bool pci_update_command(struct pci_address a,uint16_t clear,uint16_t set) {
+    (void)a;
+    if(reject_master && (set&PCI_COMMAND_BUS_MASTER))return false;
+    pci_command=(uint16_t)((pci_command&~clear)|set);return true;
+}
+bool pci_enable(const struct pci_device *d,uint16_t bits){return pci_update_command(d->address,0,bits);}
 uint64_t page_alloc(void){return allocated>=fail_after?0:(uint64_t)(++allocated)*4096;}
+uint64_t page_alloc_below(uint64_t ceiling) {
+    uint64_t p=page_alloc();
+    if(p && p>=ceiling){(void)page_free(p);return 0;}
+    return p;
+}
 bool page_free(uint64_t p){assert(p && p%4096==0);freed++;return true;}
 void *memory_phys_ptr(uint64_t p){return p && p/4096<=128?pages[p/4096-1]:NULL;}
 uint8_t ac97_test_in8(uint16_t p){
@@ -35,7 +49,7 @@ uint8_t ac97_test_in8(uint16_t p){
     assert(0);return 0;
 }
 uint16_t ac97_test_in16(uint16_t p){if(p==0x2006)return input_sr;assert(p==0x2016);return sr;}
-uint32_t ac97_test_in32(uint16_t p){if(p==0x202c)return global;assert(p==0x2030);return 0x100;}
+uint32_t ac97_test_in32(uint16_t p){if(p==0x202c)return global;assert(p==0x2030);return codec_missing?UINT32_MAX:0x100;}
 void ac97_test_out8(uint16_t p,uint8_t v){
     if(p==0x200b){input_cr=0;if(v==2){input_civ=0;input_sr=1;}if(v==1){input_cr=1;input_sr=0;}return;}
     if(p==0x2005){input_lvi=v;if(input_cr==1 && (input_sr&1)){input_civ=(input_civ+1)%32;input_sr=0;}return;}
@@ -63,9 +77,14 @@ static void complete_capture(void) {
     else {input_civ=(input_civ+1)%32;input_sr=8;}
 }
 int main(void){
-    fail_after=3;assert(!ac97_init() && allocated==3 && freed==3);
+    pci_command=PCI_COMMAND_BUS_MASTER;codec_missing=true;
+    assert(!ac97_init() && !allocated && !(pci_command&PCI_COMMAND_BUS_MASTER));
+    codec_missing=false;reject_master=true;
+    assert(!ac97_init() && allocated==9 && freed==9 && !(pci_command&PCI_COMMAND_BUS_MASTER));
+    allocated=freed=mixer_writes=0;reject_master=false;
+    fail_after=3;assert(!ac97_init() && allocated==3 && freed==3 && !(pci_command&4));
     allocated=freed=0;fail_after=99;
-    assert(ac97_init() && allocated==9 && mixer_writes==10);
+    assert(ac97_init() && allocated==9 && mixer_writes==10 && (pci_command&5)==5);
     int value=0;
     assert(ac97_control(SOUND_MIXER_READ_DEVMASK,&value)==0 &&
            value==(SOUND_MASK_VOLUME|SOUND_MASK_PCM|SOUND_MASK_RECLEV));

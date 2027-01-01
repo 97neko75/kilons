@@ -31,19 +31,25 @@ def check(row):
         return "EXCLUDED"
     name = row["name"]
     headers = "".join("#include <" + h + ">\n" for h in row["headers"].split())
-    pre = subprocess.run(flags + ["-dM", "-E", "-"], input=headers, text=True, capture_output=True)
+    # XSI entries must be checked in the XSI namespace. Testing them with
+    # _POSIX_C_SOURCE alone incorrectly reports conforming declarations absent.
+    row_flags = flags if "XSI" not in row["codes"].split() else [
+        "-D_XOPEN_SOURCE=800" if f == "-D_POSIX_C_SOURCE=202405L" else f
+        for f in flags
+    ]
+    pre = subprocess.run(row_flags + ["-dM", "-E", "-"], input=headers, text=True, capture_output=True)
     if pre.returncode:
         return "HEADER_ERROR"
     if re.search(r"^#define " + re.escape(name) + r"\(", pre.stdout, re.M):
         test = headers + "#ifndef " + name + "\n#error missing\n#endif\n"
-        result = subprocess.run(flags + ["-fsyntax-only", "-"], input=test, text=True, capture_output=True)
+        result = subprocess.run(row_flags + ["-fsyntax-only", "-"], input=test, text=True, capture_output=True)
         return "MACRO_PRESENT" if result.returncode == 0 else "MACRO_ERROR"
     source = headers + ("int main(void){ __typeof__(&" + name +
                         ") volatile p = &" + name + "; return p == 0; }\n")
     with tempfile.TemporaryDirectory(prefix="kilons-posix-") as td:
         obj = str(Path(td) / "probe.o")
         exe = str(Path(td) / "probe")
-        c = subprocess.run(flags + ["-c", "-o", obj, "-"], input=source, text=True, capture_output=True)
+        c = subprocess.run(row_flags + ["-c", "-o", obj, "-"], input=source, text=True, capture_output=True)
         if c.returncode:
             return "NO_DECLARATION"
         l = subprocess.run(link + [obj, str(root / "lib/libc.a"), "-lgcc", "-o", exe],

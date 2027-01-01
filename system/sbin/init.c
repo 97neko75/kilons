@@ -70,22 +70,28 @@ static void desktop_session(void) {
 /* A saved configuration is optional. DHCP remains the default when the
  * file is absent or invalid. Start before the interactive session. */
 static void configure_network(void) {
-    if(access("/etc/network.conf",F_OK)<0)return;
-    int child=fork();
-    if(child==0) {
-        char *args[]={"ip","load",0};
-        execve("/bin/ip",args,environ);
-        _exit(127);
-    }
-    int status=0;
-    if(child<0) {
-        static const char error[]="init: cannot load network configuration\n";
-        write(2,error,sizeof error-1);return;
-    }
-    while(waitpid(child,&status,0)<0 && errno==EINTR){}
-    if(!WIFEXITED(status) || WEXITSTATUS(status)) {
-        static const char error[]="init: network configuration failed; check /etc/network.conf\n";
-        write(2,error,sizeof error-1);
+    static const char *const files[]={"/etc/network.conf","/etc/network-eth1.conf",
+        "/etc/network-eth2.conf","/etc/network-eth3.conf"};
+    static char *const interfaces[]={"eth0","eth1","eth2","eth3"};
+    for(unsigned i=0;i<sizeof files/sizeof *files;i++) {
+        if(access(files[i],F_OK)<0)continue;
+        int child=fork();
+        if(child==0) {
+            char *args[]={"ip","-n",interfaces[i],"load",0};
+            execve("/bin/ip",args,environ);
+            _exit(127);
+        }
+        int status=0;
+        if(child<0) {
+            static const char error[]="init: cannot load network configuration\n";
+            write(2,error,sizeof error-1);continue;
+        }
+        int result;
+        do {result=waitpid(child,&status,0);} while(result<0 && errno==EINTR);
+        if(result<0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+            static const char error[]="init: network configuration failed\n";
+            write(2,error,sizeof error-1);
+        }
     }
 }
 int main(int argc,char **argv){

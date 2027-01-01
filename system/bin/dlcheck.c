@@ -1,13 +1,46 @@
 /* Exercise the target dynamic loader using independently linked ELF DSOs. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
+#include <link.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+static int (*tls_get)(void);
+static void (*tls_set)(int);
+static int image_count(struct dl_phdr_info *info,size_t size,void *data) {
+    if(size<sizeof *info || !info->dlpi_phdr || !info->dlpi_phnum)return 1;
+    ++*(unsigned *)data;
+    return 0;
+}
+static void *tls_worker(void *unused) {
+    (void)unused;
+    if(tls_get()!=17)return (void *)1;
+    tls_set(31);
+    return (void *)(long)(tls_get()!=31);
+}
 int main(void) {
     int rc=1;
+    void *self=dlopen(NULL,RTLD_NOW);
+    Dl_info info;
+    unsigned count=0;
+    if(!self || !dladdr((void *)main,&info) || !info.dli_fname ||
+       dl_iterate_phdr(image_count,&count) || !count || dlclose(self))goto done;
     void *a=dlopen("/lib/libplugin.so",RTLD_NOW|RTLD_GLOBAL);
     if(!a)goto done;
     int (*value)(int)=(int (*)(int))dlsym(a,"plugin_value");
-    if(!value || value(14)!=42)goto close_a;
+    count=0;
+    if(!value || value(14)!=42 || !dladdr((void *)value,&info) ||
+       !info.dli_sname || strcmp(info.dli_sname,"plugin_value") ||
+       dl_iterate_phdr(image_count,&count) || count<2)goto close_a;
+    tls_get=(int (*)(void))dlsym(a,"plugin_tls_get");
+    tls_set=(void (*)(int))dlsym(a,"plugin_tls_set");
+    if(!tls_get || !tls_set || tls_get()!=17)goto close_a;
+    tls_set(23);
+    pthread_t thread;void *result=NULL;
+    if(pthread_create(&thread,NULL,tls_worker,NULL) || pthread_join(thread,&result) ||
+       result || tls_get()!=23)goto close_a;
     int unloaded=0;
     void (*watch)(int *)=(void (*)(int *))dlsym(a,"plugin_watch");
     if(!watch)goto close_a;

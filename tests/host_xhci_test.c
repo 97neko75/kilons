@@ -39,6 +39,11 @@ uint64_t page_alloc(void) {
     }
     return 0;
 }
+uint64_t page_alloc_below(uint64_t ceiling) {
+    uint64_t p=page_alloc();
+    if(p && p>=ceiling){(void)page_free(p);return 0;}
+    return p;
+}
 bool page_free(uint64_t p) {
     assert(p>=0x100000 && !(p&4095));
     unsigned i=(unsigned)((p-0x100000)/4096);
@@ -143,6 +148,14 @@ static void execute_transfer(unsigned slot,unsigned dci) {
     transfer_count++;
     if(dci!=1) {
         assert(TYPE(t[3])==1 && (t[3]&B(5)));
+        unsigned type=(epctx(slot,dci)[1]>>3)&7U;
+        if(type==2 || type==6) {
+            unsigned n=t[2]&0x1ffffU;
+            unsigned char *data=memory_phys_ptr(t[0]|((uint64_t)t[1]<<32));assert(data);
+            if(type==6)memset(data,0x5a,n);
+            else {memcpy(out_data,data,n);out_length=n;}
+            transfer_evt(ptr,slot,dci,1,0);return;
+        }
         irq[slot][dci]=(struct irq_td){ptr,t[0]|((uint64_t)t[1]<<32),t[2]&0x1ffffU};
         return;
     }
@@ -266,6 +279,14 @@ static void exercise(unsigned size) {
     struct usb_hcd_endpoint ep={.address=0x81,.attributes=3,.interval=10,.max_packet_size=8};
     assert(usb_hcd_configure_endpoint(d,&ep)==0);
     assert(usb_hcd_configure_endpoint(d,&ep)<0);
+    struct usb_hcd_endpoint bin={.address=0x82,.attributes=2,.max_packet_size=64};
+    struct usb_hcd_endpoint bout={.address=2,.attributes=2,.max_packet_size=64};
+    assert(!usb_hcd_configure_endpoint(d,&bin) && !usb_hcd_configure_endpoint(d,&bout));
+    assert(!usb_hcd_bulk(d,0x82,buf,32,&actual,100) && actual==32 && buf[0]==0x5a);
+    buf[0]=0x11;
+    assert(!usb_hcd_bulk(d,2,buf,32,&actual,100) && out_length==32 && out_data[0]==0x11);
+    assert(usb_hcd_bulk(d,0x81,buf,8,&actual,100)<0);
+    assert(usb_hcd_bulk(d,0x82,buf,4097,&actual,100)<0);
     struct usb_hcd_device *ss=NULL;
     MMIO(0x450)|=6U<<5; /* Force the SuperSpeed warm-reset path. */
     assert(usb_hcd_port_reset(h,2)==0);

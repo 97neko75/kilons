@@ -5,12 +5,13 @@
 #include <kilons/pci.h>
 
 struct ahci_identify {
-    uint64_t sectors;             /* 512-byte logical sectors */
+    uint64_t sectors;             /* native logical sectors */
+    unsigned sector_size;
     bool lba48,flush,flush_ext;
     char model[41];
 };
 
-/* Decode an ATA IDENTIFY DEVICE page. Reject non-DMA and non-512-byte disks. */
+/* Decode an ATA IDENTIFY DEVICE page. Accept 512-byte and 4096-byte logical sectors. */
 bool ahci_decode_identify(const uint8_t data[512],struct ahci_identify *info);
 
 /* Explicitly claim one AHCI PCI port and register it with the block layer.

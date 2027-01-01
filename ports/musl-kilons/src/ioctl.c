@@ -33,7 +33,7 @@ int ioctl(int fd,unsigned long request,...) {
        request!=FBIOGET_VSCREENINFO && request!=FBIOGET_FSCREENINFO &&
        request!=TIOCGPTN && request!=TIOCSPTLCK && request!=TIOCGPTLCK &&
        !kilons_sound_ioctl_kind(request) && !kgpu_ioctl_size(request) &&
-       request!=TIOCGWINSZ && request!=TIOCSWINSZ && request!=TIOCSCTTY){errno=ENOTTY;return -1;}
+       request!=TIOCGWINSZ && request!=TIOCSWINSZ && request!=TIOCSCTTY && request!=FIONREAD && request!=TIOCNOTTY){errno=ENOTTY;return -1;}
     if(request==SNDCTL_DSP_SYNC) {
         for(;;) {
             int rc=(int)k_posix_result(k_syscall3(16,fd,(long)request,0));
@@ -42,7 +42,7 @@ int ioctl(int fd,unsigned long request,...) {
             if(nanosleep(&delay,NULL)<0)return -1;
         }
     }
-    if(request==KILONS_BLKINSTALLCLAIM || request==KILONS_BLKINSTALLRECOVER || request==KILONS_BLKINSTALLOVERWRITE || request==TIOCSCTTY || kilons_sound_ioctl_kind(request)==1)
+    if(request==KILONS_BLKINSTALLCLAIM || request==KILONS_BLKINSTALLRECOVER || request==KILONS_BLKINSTALLOVERWRITE || request==TIOCSCTTY || request==TIOCNOTTY || kilons_sound_ioctl_kind(request)==1)
         return (int)k_posix_result(k_syscall3(16,fd,(long)request,0));
     va_list ap;va_start(ap,request);void *arg=va_arg(ap,void *);va_end(ap);
     return (int)k_posix_result(k_syscall3(16,fd,(long)request,(long)arg));

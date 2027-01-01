@@ -6,6 +6,7 @@ extern "C" {
 
 #include <features.h>
 
+#define __NEED_clockid_t
 #define __NEED_time_t
 #define __NEED_struct_timespec
 #include <bits/alltypes.h>

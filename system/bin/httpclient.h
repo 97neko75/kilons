@@ -150,7 +150,7 @@ static int http_get(const char *url,int out,int headers_only,int show_headers,in
         if(stream.fd<0)return -1;
         if(u.tls && tls_start(&stream,u.host)<0){int e=errno;transport_close(&stream);errno=e;return -1;}
         char request[2600];
-        int n=snprintf(request,sizeof request," %s %s HTTP/1.1\r\nHost: %s%s%s:%s\r\nConnection: close\r\nUser-Agent: kilons/0.6.25\r\nAccept: */*\r\n\r\n",
+        int n=snprintf(request,sizeof request," %s %s HTTP/1.1\r\nHost: %s%s%s:%s\r\nConnection: close\r\nUser-Agent: kilons/0.6.34\r\nAccept: */*\r\n\r\n",
                        headers_only?"HEAD":"GET",u.path,strchr(u.host,':')?"[":"",u.host,strchr(u.host,':')?"]":"",u.port);
         if(n<1 || (size_t)n>=sizeof request || transport_write(&stream,request+1,(size_t)n-1)<0){transport_close(&stream);return -1;
         }

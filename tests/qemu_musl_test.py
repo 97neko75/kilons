@@ -45,7 +45,10 @@ with subprocess.Popen(["qemu-system-x86_64","-cpu","max","-m","512M","-cdrom",st
                 "p0check":b"p0check: streams, robust mutex, cancellation, queued signals PASS",
                 "v06check":b"v06check: PASS",
                 "nativecccheck":b"nativecccheck: compile, link, execute PASS",
+                "tccselfcheck":b"tccselfcheck: native compiler bootstrap and execution PASS",
                 "dlcheck":b"dlcheck: ELF dependencies, constructors, symbols and unload PASS",
+                "dynruntimecheck":b"dynruntimecheck: PASS",
+                "tccdyncheck":b"tccdyncheck: PASS",
             }
             if (b"FAIL" in data or b"failed" in data or b"isolated user exception" in data
                     or (command in markers and markers[command] not in data)):

@@ -183,15 +183,15 @@
       "kind": "partial",
       "priority": "P1",
       "milestone": "0.6.25",
-      "title": "单 IPv6 前缀和默认路由器",
+      "title": "IPv6 路由容量与源地址选择",
       "evidence": [
         {
-          "path": "RELEASE-0.6.22.md",
-          "text": "路由表保留一个通告前缀和一个默认路由器"
+          "path": "kernel/net/ipv6.c",
+          "text": "static void router_update("
         }
       ],
-      "action": "管理多个前缀、路由器优先级及有效期，完善源地址选择。",
-      "acceptance": "多个 RA、前缀过期与路由器切换测试通过。"
+      "action": "已支持最多 4 个默认路由器和 8 个通告前缀，按路由器偏好、邻居状态和有效期选择。继续验证路由切换和源地址选择的完整标准行为。",
+      "acceptance": "多个 RA、前缀过期、路由撤回和优先级切换测试通过，并在真实客机网络验证。"
     },
     {
       "id": "NET-03",
@@ -251,10 +251,10 @@
       "evidence": [
         {
           "path": "kernel/net/dns.c",
-          "text": "q->address6=a;return 0;"
+          "text": "static struct dns_cache_entry {"
         }
       ],
-      "action": "保留多条 A/AAAA 记录、TTL 与负缓存，补充搜索域策略。",
+      "action": "已加入正答案及带 SOA 的负答案 TTL 缓存。继续支持每次返回多条 A/AAAA 记录和搜索域策略。",
       "acceptance": "多记录、CNAME、TTL 到期及截断回退测试通过。"
     },
     {
@@ -266,11 +266,11 @@
       "title": "反向名称解析",
       "evidence": [
         {
-          "path": "vendor/musl/src/network/getnameinfo.c",
-          "text": "if (flags & NI_NAMEREQD) return EAI_NONAME;"
+          "path": "ports/musl-kilons/src/resolver.c",
+          "text": "int kilons_resolve_ptr("
         }
       ],
-      "action": "加入 PTR 查询及反向地址构造，区分数字输出和要求主机名。",
+      "action": "已接入 IPv4/IPv6 PTR 和 getnameinfo，继续验证客机反向解析、超时与无记录行为。",
       "acceptance": "IPv4、IPv6 PTR、无记录和超时路径通过。"
     },
     {
@@ -347,7 +347,7 @@
       "evidence": [
         {
           "path": "kernel/memory/physical.c",
-          "text": "#define LIMIT (1ULL << 30)"
+          "text": "#define PHYS_END (UINT64_C(1) << 52)"
         }
       ],
       "action": "按固件内存图管理更大物理地址范围，测试保留区和高地址分配。",
@@ -363,10 +363,10 @@
       "evidence": [
         {
           "path": "kernel/include/kilons/vm.h",
-          "text": "#define VM_ANON_PAGES 8192U"
+          "text": "#define VM_ANON_PAGES 16384U"
         }
       ],
-      "action": "引入可扩展虚拟地址区域管理，完善按需映射、拆分和失败回滚。",
+      "action": "已增加匿名映射范围和按需零页。继续引入可扩展虚拟地址区域管理，完善拆分和失败回滚。",
       "acceptance": "超过现有限额的映射、拆分、保护和回收压力测试通过。"
     },
     {
@@ -407,14 +407,14 @@
       "kind": "partial",
       "priority": "P1",
       "milestone": "0.6.27",
-      "title": "动态链接器的 TLS 和符号版本",
+      "title": "动态链接器剩余兼容边界",
       "evidence": [
         {
           "path": "ports/musl-kilons/src/dlfcn.c",
-          "text": "TLS, symbol versions and lazy PLT binding are not supported."
+          "text": "#define DYNAMIC_TLS_BIT"
         }
       ],
-      "action": "扩展动态 ELF 的 TLS、版本符号和绑定策略，保持 W^X 与失败回滚。",
+      "action": "已实现运行时动态 TLS 和版本符号解析。继续验证复杂依赖和卸载行为，评估延迟绑定及其他 ELF 扩展。",
       "acceptance": "多线程 DSO、符号版本冲突、循环依赖与卸载行为测试通过。"
     },
     {
@@ -423,14 +423,14 @@
       "kind": "partial",
       "priority": "P1",
       "milestone": "0.6.27",
-      "title": "动态加载器固定容量",
+      "title": "动态加载器资源限制",
       "evidence": [
         {
           "path": "ports/musl-kilons/src/dlfcn.c",
-          "text": "#define MAX_OBJECTS 32"
+          "text": "#define MAX_DEPS 1024"
         }
       ],
-      "action": "动态管理对象、依赖和映射，设置可报告的资源限制。",
+      "action": "独立库对象和依赖表按需分配。继续扩展每库映射范围并验证资源耗尽回滚。",
       "acceptance": "加载超过旧上限的独立库、依赖释放及故障回滚测试通过。"
     },
     {

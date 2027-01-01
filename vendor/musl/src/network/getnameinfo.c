@@ -13,7 +13,7 @@
 #include "stdio_impl.h"
 
 #define PTR_MAX (64 + sizeof ".in-addr.arpa")
-#define RR_PTR 12
+extern int kilons_resolve_ptr(const char *, char *, size_t);
 
 static char *itoa(char *p, unsigned x) {
 	p += 3*sizeof(int);
@@ -109,16 +109,6 @@ static void reverse_services(char *buf, int port, int dgram)
 	__fclose_ca(f);
 }
 
-static int dns_parse_callback(void *c, int rr, const void *data, int len, const void *packet, int plen)
-{
-	if (rr != RR_PTR) return 0;
-	if (__dn_expand(packet, (const unsigned char *)packet + plen,
-	    data, c, 256) <= 0)
-		*(char *)c = 0;
-	return 0;
-	
-}
-
 int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl,
 	char *restrict node, socklen_t nodelen,
 	char *restrict serv, socklen_t servlen,
@@ -156,16 +146,7 @@ int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl,
 			reverse_hosts(buf, a, scopeid, af);
 		}
 		if (!*buf && !(flags & NI_NUMERICHOST)) {
-			unsigned char query[18+PTR_MAX], reply[512];
-			int qlen = __res_mkquery(0, ptr, 1, RR_PTR,
-				0, 0, 0, query, sizeof query);
-			query[3] = 0; /* don't need AD flag */
-			int rlen = __res_send(query, qlen, reply, sizeof reply);
-			buf[0] = 0;
-			if (rlen > 0) {
-				if (rlen > sizeof reply) rlen = sizeof reply;
-				__dns_parse(reply, rlen, dns_parse_callback, buf);
-			}
+			if (kilons_resolve_ptr(ptr, buf, sizeof buf) < 0) buf[0] = 0;
 		}
 		if (!*buf) {
 			if (flags & NI_NAMEREQD) return EAI_NONAME;

@@ -1,11 +1,11 @@
-/* Launch an externally installed Xwayland without exposing a TCP listener.
- * The caller owns the secure cookie and must provide it before startup. */
+/* Launch Xwayland without exposing a TCP listener. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "xwayland_session.h"
 #include "wayland_server.h"
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -102,9 +102,19 @@ struct kxwl_session *kxwl_start(struct kwl_server *server,const char *exe,
     unsigned char cookie[16]={0};
     int way[2]={-1,-1},wm[2]={-1,-1},listener=-1,owns_socket=0,owns_auth=0;
     char number[4],display_name[6],way_fd[24],wm_fd[24],listen_fd[24];
-    if(!server || !exe || !cookie_file || !runtime || display>99 ||
+    if(!server || !exe || !runtime || display>99 ||
        !private_directory(runtime)){errno=EINVAL;return NULL;}
-    if(read_cookie(cookie_file,cookie)<0)return NULL;
+    if(cookie_file) {
+        if(read_cookie(cookie_file,cookie)<0)return NULL;
+    } else {
+        size_t off=0;
+        while(off<sizeof cookie) {
+            ssize_t n=getrandom(cookie+off,sizeof cookie-off,0);
+            if(n<0 && errno==EINTR)continue;
+            if(n<=0){memset(cookie,0,sizeof cookie);return NULL;}
+            off+=(size_t)n;
+        }
+    }
     struct kxwl_session *s=calloc(1,sizeof *s);
     if(!s)return NULL;
     s->pid=-1;s->server=server;
@@ -133,7 +143,9 @@ struct kxwl_session *kxwl_start(struct kwl_server *server,const char *exe,
            setenv("XAUTHORITY",s->authority,1)<0)_exit(127);
         char *args[]={(char *)exe,display_name,"-rootless","-shm","-noreset",
             "-nolisten","tcp","-auth",s->authority,"-wm",wm_fd,"-listenfd",listen_fd,NULL};
-        execv(exe,args);_exit(127);
+        execv(exe,args);
+        fprintf(stderr,"kdesktop: cannot execute Xwayland (errno %d)\n",errno);
+        _exit(127);
     }
     close(way[1]);way[1]=-1;close(wm[1]);wm[1]=-1;
     close(listener);listener=-1;

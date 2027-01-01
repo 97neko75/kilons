@@ -1,11 +1,23 @@
+#include <kilons/smp.h>
+#include <kilons/smp_topology.h>
+#pragma weak smp_parallel_for
+#pragma weak smp_online_cpus
+#pragma weak smp_tlb_broadcast
+#pragma weak smp_cpu_index
+#pragma weak smp_set_active_cr3
 #include <kilons/vm.h>
 #include <kilons/memory.h>
 #include <kilons/irq_guard.h>
+#ifdef KILONS_HOST_TEST
+#pragma weak page_tables_valid
+#endif
 #include <stddef.h>
+/* Freestanding compiler support is provided by kernel/core/memory_ops.c. */
+extern void *memset(void *,int,size_t);
 /* CR3 still points at bootstrap tables; first GiB is identity-mapped with 2 MiB pages.
  * Replace the test slot and the multi-page kernel-heap range with leaf PTs.
  * User spaces share the supervisor mappings. Runtime page-table changes
- * currently execute on the bootstrap CPU. */
+ * invalidate local and remote translations through the SMP shootdown path. */
 #define P 1ULL
 #define W 2ULL
 #define HUGE (1ULL << 7)
@@ -170,12 +182,16 @@ bool vm_map(uint64_t va,uint64_t pa,uint64_t flags) {
             if((heap_pt[table][i]&P) && (heap_pt[table][i]&ADDR)==pa)return false;
     /* Supervisor-only; NX requires EFER.NXE, so not enabled here. */
     if(!page_claim_mapping(pa))return false;
-    *e=pa|P|flags; flush(va); return true;
+    *e=pa|P|flags; flush(va);
+    if(smp_tlb_broadcast)smp_tlb_broadcast(0,va);
+    return true;
 }
 bool vm_unmap(uint64_t va) {
     uint64_t *e=entry(va);
     if(!e || !(*e&P) || !page_release_mapping(*e&ADDR))return false;
-    *e=0;flush(va);return true;
+    *e=0;flush(va);
+    if(smp_tlb_broadcast)smp_tlb_broadcast(0,va);
+    return true;
 }
 uint64_t vm_translate(uint64_t va) {
     uint64_t *e=entry(va&~4095ULL);
@@ -215,6 +231,7 @@ void *vm_ioremap(uint64_t physical,size_t length) {
         io_used[slot]=1;
         io_pt[slot/512U][slot%512U]=(base+(uint64_t)i*PAGE_SIZE)|P|W|IO_UNCACHED;
         flush(IO_BASE+(uint64_t)slot*PAGE_SIZE);
+        if(smp_tlb_broadcast)smp_tlb_broadcast(0,IO_BASE+(uint64_t)slot*PAGE_SIZE);
     }
     io_maps[record].phys=physical;io_maps[record].length=length;
     io_maps[record].first=first;io_maps[record].pages=pages;io_maps[record].used=true;
@@ -232,6 +249,7 @@ bool vm_iounmap(void *address,size_t length) {
             io_pt[slot/512U][slot%512U]=0;
             io_used[slot]=0;
             flush(IO_BASE+(uint64_t)slot*PAGE_SIZE);
+        if(smp_tlb_broadcast)smp_tlb_broadcast(0,IO_BASE+(uint64_t)slot*PAGE_SIZE);
         }
         io_maps[i].used=false;
         kilons_irq_restore(flags);
@@ -259,10 +277,30 @@ static uint64_t *user_leaf(const struct vm_space *s,unsigned i) {
 /* Used after chain validation, when all leaf table aliases are available. */
 #define LEAF(s,i) (*user_leaf((s),(i)))
 
+static bool prepare_read(struct vm_space *,uint64_t,uint64_t);
+static bool prepare_read_valid(struct vm_space *,uint64_t,uint64_t);
+static bool prepare_write_valid(struct vm_space *,uint64_t,uint64_t);
 static uint64_t kernel_cr3;
-static struct vm_space *active_space;
+static struct vm_space *active_spaces[SMP_MAX_CPUS];
+static unsigned vm_cpu(void){return smp_cpu_index?smp_cpu_index():0;}
+#define active_space (active_spaces[vm_cpu()])
+static void invalidate_space(struct vm_space *space,uint64_t address) {
+    if(active_space==space)flush(address);
+    if(smp_tlb_broadcast)smp_tlb_broadcast(space->pml4,address);
+}
 static bool nx_available;
 static bool user_ready;
+static struct vm_fault_stats fault_stats;
+void vm_get_fault_stats(struct vm_fault_stats *out) {
+    if(!out)return;
+    uint64_t flags=kilons_irq_save();*out=fault_stats;kilons_irq_restore(flags);
+}
+static bool deferred_index(unsigned i) {
+    return i>=ANON_FIRST && i<ANON_FIRST+ANON_COUNT;
+}
+static unsigned deferred_prot(const struct vm_space *s,unsigned i) {
+    return deferred_index(i)?s->deferred[i-ANON_FIRST]:0;
+}
 #ifndef KILONS_HOST_TEST
 static bool cpu_has_nx(void) {
     uint32_t max, d;
@@ -309,9 +347,27 @@ bool vm_user_init(void) {
 static bool anon_used(const struct vm_space *s,unsigned index) {
     return (s->anon_pages[index/64U] & (UINT64_C(1)<<(index%64U)))!=0;
 }
+static bool zero_used(const struct vm_space *s,unsigned index) {
+    return (s->zero_pages[index/64U] & (UINT64_C(1)<<(index%64U)))!=0;
+}
+static void zero_mark(struct vm_space *s,unsigned index,bool used) {
+    uint64_t bit=UINT64_C(1)<<(index%64U);
+    if(used)s->zero_pages[index/64U]|=bit;
+    else s->zero_pages[index/64U]&=~bit;
+}
 static bool anon_range_is(const struct vm_space *s,unsigned first,unsigned pages,bool used) {
     for(unsigned i=0;i<pages;i++)if(anon_used(s,first+i)!=used)return false;
     return true;
+}
+/* Find a free run in one pass, including when the arena is heavily
+ * fragmented. The old repeated range checks could scan quadratically. */
+static bool anon_find_free(const struct vm_space *s,unsigned pages,unsigned *first) {
+    unsigned run=0;
+    for(unsigned i=0;i<ANON_COUNT;i++) {
+        if(anon_used(s,i))run=0;
+        else if(++run==pages){*first=i+1-pages;return true;}
+    }
+    return false;
 }
 static void anon_mark(struct vm_space *s,unsigned first,unsigned pages,bool used) {
     for(unsigned i=0;i<pages;i++) {
@@ -323,7 +379,7 @@ static void anon_mark(struct vm_space *s,unsigned first,unsigned pages,bool used
 }
 /* Shared pages have one physical ownership claim. Each inherited mapping
  * holds a reference, while permissions remain local to each address space.
- * Operations run serialized on the single CPU, like page table updates. */
+ * The kernel dispatcher serializes reference and page-table updates. */
 #define SHARED_SLOTS 65535U
 struct shared_frame { uint64_t pa; unsigned refs; };
 static struct shared_frame shared_frames[SHARED_SLOTS+1];
@@ -421,7 +477,10 @@ void vm_space_destroy(struct vm_space *space) {
         for(unsigned j=0;j<i;j++)if(tables[j]==pa)duplicate=true;
         if(!duplicate)(void)page_free(pa);
     }
-    *space=(struct vm_space){0};
+    /* A vm_space is hundreds of KiB. A compound literal may materialize
+     * a temporary of that size on the kernel stack with an unoptimized
+     * compiler. Clear the destination directly. */
+    (void)memset(space,0,sizeof(*space));
 }
 /* Page-table pages are ordinary recycled physical pages, never implicitly
  * zero. Initialize each table immediately after allocation: on failure,
@@ -438,7 +497,7 @@ static bool vm_new_table(uint64_t *out) {
 bool vm_space_create(struct vm_space *space) {
     if(!space || !user_ready) return false;
     if(space->pml4 || space->pdpt || space->pd || space->pt)return false;
-    *space=(struct vm_space){0};
+    (void)memset(space,0,sizeof(*space));
     if(!vm_new_table(&space->pml4) || !vm_new_table(&space->pdpt) ||
        !vm_new_table(&space->pd))goto fail;
     for(unsigned i=0;i<VM_PT_COUNT;i++)if(!vm_new_table(&space->pts[i]))goto fail;
@@ -482,6 +541,7 @@ void vm_space_activate(struct vm_space *space) {
     __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory");
 #endif
     active_space=space;
+    if(smp_set_active_cr3)smp_set_active_cr3(value);
 }
 uint64_t vm_space_cr3(const struct vm_space *space) { return space?space->pml4:0; }
 /* Validate a private address space before a destructive operation or fork.
@@ -490,19 +550,34 @@ uint64_t vm_space_cr3(const struct vm_space *space) { return space?space->pml4:0
  * every byte copied through a user pointer. */
 static bool vm_space_chain_ok(const struct vm_space *s) {
     if(!s || !s->pml4 || !s->pdpt || !s->pd ||
-       s->pml4==s->pdpt || s->pml4==s->pd || s->pdpt==s->pd ||
-       !page_is_allocated(s->pml4) || !page_is_allocated(s->pdpt) ||
-       !page_is_allocated(s->pd) || page_is_mapped(s->pml4) ||
-       page_is_mapped(s->pdpt) || page_is_mapped(s->pd))return false;
+       s->pml4==s->pdpt || s->pml4==s->pd || s->pdpt==s->pd)return false;
+    uint64_t frames[VM_PT_COUNT+3];
+    frames[0]=s->pml4;frames[1]=s->pdpt;frames[2]=s->pd;
+    for(unsigned i=0;i<VM_PT_COUNT;i++)frames[i+3]=s->pts[i];
+#ifdef KILONS_HOST_TEST
+    if(!page_tables_valid) {
+        for(unsigned i=0;i<VM_PT_COUNT+3;i++)
+            if(!page_is_allocated(frames[i]) || page_is_mapped(frames[i]))return false;
+    } else
+#endif
+    if(!page_tables_valid(frames,VM_PT_COUNT+3))return false;
     const uint64_t *pml4=pt_phys(s->pml4),*pdpt=pt_phys(s->pdpt);
     const uint64_t *pd=pt_phys(s->pd),*kernel=pt_phys(kernel_cr3);
     if(!pml4 || !pdpt || !pd || !kernel)return false;
+    /* A small open-addressed set detects duplicated table frames in linear
+     * expected time, including aliases of the upper-level tables. */
+    uint64_t unique[256]={0};
+    _Static_assert(VM_PT_COUNT+3<128,"table set must remain below half full");
+    for(unsigned i=0;i<VM_PT_COUNT+3;i++) {
+        uint64_t pa=frames[i];
+        unsigned slot=(unsigned)(((pa>>12)*UINT64_C(11400714819323198485))>>56);
+        while(unique[slot] && unique[slot]!=pa)slot=(slot+1U)&255U;
+        if(unique[slot])return false;
+        unique[slot]=pa;
+    }
     for(unsigned i=0;i<VM_PT_COUNT;i++) {
         uint64_t pa=s->pts[i];
-        if(!pa || pa==s->pml4 || pa==s->pdpt || pa==s->pd ||
-           !page_is_allocated(pa) || page_is_mapped(pa) || !pt_phys(pa) ||
-           (pd[(USER_BASE>>21)+i]&~ACCESSED)!=(pa|P|W|U))return false;
-        for(unsigned j=0;j<i;j++)if(s->pts[j]==pa)return false;
+        if(!pt_phys(pa) || (pd[(USER_BASE>>21)+i]&~ACCESSED)!=(pa|P|W|U))return false;
     }
     for(unsigned i=1;i<512;i++)
         if((pml4[i]&~(ACCESSED|U))!=(kernel[i]&~(ACCESSED|U)) || (pml4[i]&U))return false;
@@ -542,7 +617,14 @@ static bool vm_space_validate_inner(const struct vm_space *s) {
         uint64_t e=*ptr;
         if(i>=USER_PAGES) {if(e)return false;continue;}
         if(i==VM_STACK_FIRST-1 && e)return false;
-        if(!(e&P)) {if(e || s->owned[i] || s->cow[i] || cow_writable(s,i))return false;continue;}
+        if(!(e&P)) {
+            unsigned deferred=deferred_prot(s,i);
+            if(e || s->owned[i] || s->cow[i] || cow_writable(s,i) ||
+               (deferred && (deferred>8 || !anon_used(s,i-ANON_FIRST) ||
+                s->shared[i-ANON_FIRST] || ((deferred-1)&6U)==6U)))return false;
+            continue;
+        }
+        if(deferred_prot(s,i))return false;
         bool anonymous=i>=ANON_FIRST && i<ANON_FIRST+ANON_COUNT;
         /* A PROT_NONE anonymous frame is present for ownership, with no
          * user access, no write permission and execute disabled. */
@@ -563,7 +645,10 @@ static bool vm_space_validate_inner(const struct vm_space *s) {
     }
     for(unsigned j=0;j<ANON_COUNT;j++) {
         uint64_t entry=LEAF(s,ANON_FIRST+j);
-        if(anon_used(s,j) && !(entry&P))return false;
+        if(anon_used(s,j) && !(entry&P) && !s->deferred[j])return false;
+        if(!anon_used(s,j) && (s->deferred[j] || zero_used(s,j)))return false;
+        if(s->deferred[j] && !zero_used(s,j))return false;
+        if(zero_used(s,j) && s->shared[j])return false;
         if(s->shared[j] && (!(entry&VM_NX) || !share_valid(s->shared[j],entry&ADDR)))return false;
     }
     return true;
@@ -572,18 +657,39 @@ bool vm_space_validate(const struct vm_space *s) {
     /* Page-table operations and the shared audit set run on one CPU. */
     return vm_space_validate_inner(s);
 }
+/* The ELF loader owns this new address space exclusively until publication.
+ * Validate the page-table chain once. Per-page validation would recheck
+ * every table and issue redundant TLB shootdowns for an inactive CR3. */
+bool vm_space_load_image(struct vm_space *space,const uint8_t *used,
+                         const uint8_t *writable,const uint8_t *executable) {
+    if(!used || !writable || !executable || !vm_space_chain_ok(space) ||
+       active_space==space)return false;
+    for(unsigned i=0;i<VM_IMAGE_PAGES;i++)
+        if(used[i] && ((writable[i] && executable[i]) || LEAF(space,i) ||
+                       space->owned[i]))return false;
+    for(unsigned i=0;i<VM_IMAGE_PAGES;i++)if(used[i]) {
+        uint64_t pa=page_alloc();
+        if(!pa)return false;
+        uint8_t *ptr=phys_ptr(pa);
+        if(!ptr || !page_claim_mapping(pa)){(void)page_free(pa);return false;}
+        for(unsigned k=0;k<4096;k++)ptr[k]=0;
+        space->owned[i]=pa;
+        LEAF(space,i)=pa|P|U|(writable[i]?W:0)|(executable[i]?0:VM_NX);
+    }
+    return true;
+}
 bool vm_space_map(struct vm_space *space,unsigned index,uint64_t pa,bool writable,bool executable) {
     if(!vm_space_chain_ok(space) || index>=USER_PAGES || index==VM_STACK_FIRST-1 || !pa || (pa&4095) ||
        (writable&&executable) || !page_is_allocated(pa) ||
        pa==space->pml4 || pa==space->pdpt || pa==space->pd)return false;
     for(unsigned i=0;i<VM_PT_COUNT;i++)if(pa==space->pts[i])return false;
-    if(LEAF(space,index) || space->owned[index])return false; /* Reject stale non-present PTE metadata. */
+    if(LEAF(space,index) || space->owned[index] || deferred_prot(space,index))return false; /* Reject stale non-present PTE metadata. */
     /* The physical allocator rejects a second mapping claim, including
      * claims held by other address spaces. */
     if(!page_claim_mapping(pa))return false;
     space->owned[index]=pa;
     LEAF(space,index)=pa|P|U|(writable?W:0)|((nx_available&&!executable)?(1ULL<<63):0);
-    if(active_space==space)flush(USER_BASE+(uint64_t)index*4096);
+    invalidate_space(space,USER_BASE+(uint64_t)index*4096);
     return true;
 }
 bool vm_space_check(const struct vm_space *space,uint64_t address,uint64_t length,bool writable) {
@@ -595,6 +701,12 @@ bool vm_space_check(const struct vm_space *space,uint64_t address,uint64_t lengt
     const uint64_t allowed=P|W|U|ACCESSED|DIRTY|(1ULL<<63);
     for(unsigned i=first;i<=last;i++) {
         uint64_t e=LEAF(space,i);
+        unsigned deferred=deferred_prot(space,i);
+        if(!e && deferred) {
+            unsigned prot=deferred-1;
+            if(!prot || (writable && !(prot&2U)))return false;
+            continue;
+        }
         if(!(e&P) || !(e&U) || (e&~(ADDR|allowed)) ||
            space->owned[i]!=(e&ADDR) ||
            !page_is_mapped(e&ADDR) ||
@@ -609,12 +721,16 @@ bool vm_space_check_execute(const struct vm_space *space,uint64_t address,uint64
     if(!length)return true;
     unsigned first=(unsigned)((address-USER_BASE)>>12);
     unsigned last=(unsigned)((address+length-1-USER_BASE)>>12);
-    for(unsigned i=first;i<=last;i++)if(LEAF(space,i)&(1ULL<<63))return false;
+    for(unsigned i=first;i<=last;i++) {
+        unsigned deferred=deferred_prot(space,i);
+        if(deferred ? !((deferred-1)&4U) : !!(LEAF(space,i)&VM_NX))return false;
+    }
     return true;
 }
 bool vm_user_check(uint64_t address,uint64_t length,bool writable) {
     if(!vm_space_check(active_space,address,length,writable))return false;
-    return !writable || vm_space_prepare_write(active_space,address,length);
+    if(writable)return prepare_write_valid(active_space,address,length);
+    return prepare_read_valid(active_space,address,length);
 }
 /* Inspect the same active address space as vm_user_check(). This is only
  * diagnostic reporting: the actual read/write path still uses vm_user_check.
@@ -629,7 +745,11 @@ int vm_user_check_reason(uint64_t address,uint64_t length,bool writable) {
     unsigned last=(unsigned)((address+length-1-USER_BASE)>>12);
     for(unsigned i=first;i<=last;i++) {
         uint64_t e=LEAF(s,i);
-        if(!(e&P))return 3;
+        if(!(e&P)) {
+            unsigned deferred=deferred_prot(s,i);
+            if(!e && deferred && (deferred-1) && (!writable || ((deferred-1)&2U)))continue;
+            return 3;
+        }
         if(e&~(ADDR|P|W|U|ACCESSED|DIRTY|(1ULL<<63)))return 2;
         if(!(e&U))return 4;
         if(!page_is_mapped(e&ADDR))return 5;
@@ -701,6 +821,20 @@ out:
     return ok && before==memory_free_pages();
 }
 
+/* Copy jobs only touch their assigned destination pages and immutable
+ * source pages. Allocation, ownership and PTE publication stay on the
+ * dispatcher. Clone is serialized by the current user dispatcher. */
+struct clone_copy {uint64_t *dst;const uint64_t *src;};
+static struct clone_copy clone_copies[USER_PAGES];
+static void copy_clone_range(void *arg,unsigned first,unsigned count) {
+    (void)arg;
+    for(unsigned i=first;i<first+count;i++)
+        for(unsigned j=0;j<512;j++)clone_copies[i].dst[j]=clone_copies[i].src[j];
+}
+static void copy_clone_pages(unsigned count) {
+    if(smp_parallel_for && count>=8)smp_parallel_for(count,4,copy_clone_range,0);
+    else copy_clone_range(0,0,count);
+}
 /* Fork shares writable private frames read-only. Parent PTEs are changed
  * only after the child has been completely constructed. Read-only private
  * pages are copied, so a later permission change cannot affect another task.
@@ -710,6 +844,7 @@ bool vm_space_clone(struct vm_space *dst,struct vm_space *src) {
        !vm_space_create(dst))return false;
     /* Clone is serialized in the kernel dispatcher. */
     static uint16_t created[USER_PAGES];
+    unsigned copy_count=0;
     for(unsigned i=0;i<USER_PAGES;i++)created[i]=0;
     for(unsigned i=0;i<USER_PAGES;i++)if(LEAF(src,i)&P) {
         uint64_t pa=LEAF(src,i)&ADDR;
@@ -739,14 +874,18 @@ bool vm_space_clone(struct vm_space *dst,struct vm_space *src) {
             if(!a || !b || !page_claim_mapping(copy)) {
                 (void)page_free(copy);goto fail;
             }
-            for(unsigned j=0;j<512;j++)b[j]=a[j];
+            clone_copies[copy_count++]=(struct clone_copy){b,a};
             dst->owned[i]=copy;LEAF(dst,i)=copy|(LEAF(src,i)&~ADDR);
         }
     }
-    for(unsigned i=0;i<VM_ANON_BITMAP_WORDS;i++)dst->anon_pages[i]=src->anon_pages[i];
+    copy_clone_pages(copy_count);
+    for(unsigned i=0;i<VM_ANON_BITMAP_WORDS;i++) {
+        dst->anon_pages[i]=src->anon_pages[i];dst->zero_pages[i]=src->zero_pages[i];
+    }
+    for(unsigned i=0;i<ANON_COUNT;i++)dst->deferred[i]=src->deferred[i];
     for(unsigned i=0;i<USER_PAGES;i++)if(created[i]) {
         src->cow[i]=created[i];cow_set_write(src,i,true);LEAF(src,i)&=~W;
-        if(active_space==src)flush(USER_BASE+(uint64_t)i*4096);
+        invalidate_space(src,USER_BASE+(uint64_t)i*4096);
     }
     return true;
 fail:
@@ -771,11 +910,12 @@ static bool cow_resolve(struct vm_space *space,unsigned i) {
             (void)page_free(replacement);return false;
         }
         for(unsigned j=0;j<512;j++)dst[j]=src[j];
+        fault_stats.cow_copies++;
     }
     space->owned[i]=replacement;
     LEAF(space,i)=(LEAF(space,i)&~ADDR)|replacement|W;
     space->cow[i]=0;cow_set_write(space,i,false);
-    if(active_space==space)flush(USER_BASE+(uint64_t)i*4096);
+    invalidate_space(space,USER_BASE+(uint64_t)i*4096);
     /* Keep the original physical claim when this was the last reference. */
     bool last=last_reference(id,old);
     if(last && replacement!=old) {
@@ -783,21 +923,72 @@ static bool cow_resolve(struct vm_space *space,unsigned i) {
     }
     return true;
 }
-bool vm_space_prepare_write(struct vm_space *space,uint64_t address,uint64_t length) {
-    if(!vm_space_check(space,address,length,true))return false;
+/* Install a zero-filled private page only after all allocations and
+ * ownership checks succeed. The deferred reservation survives failure. */
+static bool materialize(struct vm_space *space,unsigned i) {
+    unsigned deferred=deferred_prot(space,i);
+    if(!deferred || LEAF(space,i) || space->owned[i])return false;
+    uint64_t pa=page_alloc();
+    if(!pa)return false;
+    uint64_t *data=pt_phys(pa);
+    if(!data || !page_claim_mapping(pa)) {(void)page_free(pa);return false;}
+    for(unsigned j=0;j<512;j++)data[j]=0;
+    unsigned prot=deferred-1;
+    space->owned[i]=pa;
+    LEAF(space,i)=pa|P|(prot?U:0)|(prot&2U?W:0)|(prot&4U?0:VM_NX);
+    space->deferred[i-ANON_FIRST]=0;
+    fault_stats.demand_pages++;
+    invalidate_space(space,USER_BASE+(uint64_t)i*4096);
+    return true;
+}
+static bool prepare_read_valid(struct vm_space *space,uint64_t address,uint64_t length) {
     if(!length)return true;
     unsigned first=(unsigned)((address-USER_BASE)>>12);
     unsigned last=(unsigned)((address+length-1-USER_BASE)>>12);
     for(unsigned i=first;i<=last;i++)
-        if(space->cow[i] && !cow_resolve(space,i))return false;
+        if(deferred_prot(space,i) && !materialize(space,i))return false;
     return true;
+}
+static bool prepare_read(struct vm_space *space,uint64_t address,uint64_t length) {
+    return vm_space_check(space,address,length,false) &&
+           prepare_read_valid(space,address,length);
+}
+static bool prepare_write_valid(struct vm_space *space,uint64_t address,uint64_t length) {
+    if(!length)return true;
+    unsigned first=(unsigned)((address-USER_BASE)>>12);
+    unsigned last=(unsigned)((address+length-1-USER_BASE)>>12);
+    for(unsigned i=first;i<=last;i++) {
+        if(deferred_prot(space,i) && !materialize(space,i))return false;
+        if(space->cow[i] && !cow_resolve(space,i))return false;
+    }
+    return true;
+}
+bool vm_space_prepare_write(struct vm_space *space,uint64_t address,uint64_t length) {
+    return vm_space_check(space,address,length,true) &&
+           prepare_write_valid(space,address,length);
 }
 bool vm_handle_cow_fault(uint64_t address,uint64_t error) {
     if((error&0x1fU)!=7U || !active_space || address<USER_BASE ||
        address>=USER_BASE+USER_PAGES*4096ULL)return false;
     unsigned i=(unsigned)((address-USER_BASE)>>12);
     if(!vm_space_chain_ok(active_space) || !active_space->cow[i] || !(LEAF(active_space,i)&P))return false;
-    return cow_resolve(active_space,i);
+    bool ok=cow_resolve(active_space,i);
+    if(ok)fault_stats.cow_faults++;
+    return ok;
+}
+bool vm_handle_page_fault(uint64_t address,uint64_t error) {
+    if(error&1U)return vm_handle_cow_fault(address,error);
+    /* Only user-mode non-present faults are eligible. Reject reserved-bit
+     * faults and unknown error bits rather than treating them as demand. */
+    if(!active_space || (error&~UINT64_C(0x16)) || !(error&4U) ||
+       address<USER_BASE || address>=USER_BASE+USER_PAGES*4096ULL ||
+       !vm_space_chain_ok(active_space))return false;
+    unsigned i=(unsigned)((address-USER_BASE)>>12);
+    unsigned deferred=deferred_prot(active_space,i);
+    if(!deferred)return false;
+    unsigned prot=deferred-1;
+    if(!prot || ((error&2U) && !(prot&2U)) || ((error&16U) && !(prot&4U)))return false;
+    return materialize(active_space,i);
 }
 static bool anon_address(uint64_t addr,unsigned pages,unsigned *first) {
     uint64_t base=USER_BASE+ANON_FIRST*4096ULL;
@@ -807,6 +998,49 @@ static bool anon_address(uint64_t addr,unsigned pages,unsigned *first) {
     if(pages>ANON_COUNT-index)return false;
     *first=index;
     return true;
+}
+static void anon_release(struct vm_space *,unsigned);
+static unsigned leaf_protection(const struct vm_space *space,unsigned i) {
+    uint64_t e=LEAF(space,i);
+    if(!(e&U))return 0;
+    return 1U | (((e&W) || (space->cow[i] && cow_writable(space,i)))?2U:0U) |
+           ((e&VM_NX)?0U:4U);
+}
+/* Snapshot residency without faulting in any data pages. The caller supplies
+ * a byte per page. A reserved PROT_NONE page is still a valid mapping. */
+int vm_space_mincore(const struct vm_space *space,uint64_t addr,unsigned pages,uint8_t *out) {
+    unsigned first;
+    if(!out || !anon_address(addr,pages,&first) || !vm_space_validate(space) ||
+       !anon_range_is(space,first,pages,true))return -12;
+    for(unsigned i=0;i<pages;i++)out[i]=(uint8_t)!!(LEAF(space,ANON_FIRST+first+i)&P);
+    return 0;
+}
+/* Discard only private anonymous contents. File mappings cannot be reloaded
+ * by this path, so reject the whole request before changing any page. */
+int vm_space_discard(struct vm_space *space,uint64_t addr,unsigned pages) {
+    unsigned first;
+    if(!anon_address(addr,pages,&first) || !vm_space_validate(space) ||
+       !anon_range_is(space,first,pages,true))return -12;
+    for(unsigned j=0;j<pages;j++)if(!zero_used(space,first+j))return -95;
+    for(unsigned j=0;j<pages;j++) {
+        unsigned slot=first+j,index=ANON_FIRST+slot;
+        if(space->deferred[slot])continue;
+        unsigned prot=leaf_protection(space,index);
+        anon_release(space,index);
+        zero_mark(space,slot,true);
+        space->deferred[slot]=(uint8_t)(prot+1);
+    }
+    return 0;
+}
+int vm_space_willneed(struct vm_space *space,uint64_t addr,unsigned pages) {
+    unsigned first;
+    if(!anon_address(addr,pages,&first) || !vm_space_validate(space) ||
+       !anon_range_is(space,first,pages,true))return -12;
+    for(unsigned j=0;j<pages;j++) {
+        unsigned slot=first+j,index=ANON_FIRST+slot;
+        if(space->deferred[slot]>1 && !materialize(space,index))return -12;
+    }
+    return 0;
 }
 bool vm_space_anon_range_mapped(struct vm_space *space,uint64_t addr,unsigned pages) {
     unsigned first;
@@ -857,10 +1091,12 @@ static void anon_release(struct vm_space *space,unsigned index) {
     unsigned id=space->cow[index]?space->cow[index]:space->shared[index-ANON_FIRST];
     space->cow[index]=0;cow_set_write(space,index,false);
     space->shared[index-ANON_FIRST]=0;
+    space->deferred[index-ANON_FIRST]=0;
+    zero_mark(space,index-ANON_FIRST,false);
     space->owned[index]=0;
     LEAF(space,index)=0;
-    if(active_space==space)flush(USER_BASE+index*4096ULL);
-    release_region_page(pa,id);
+    invalidate_space(space,USER_BASE+index*4096ULL);
+    if(pa)release_region_page(pa,id);
 }
 static uint64_t region_flags(unsigned prot) {
     return (prot?U:0)|(prot&2U?W:0)|(prot&4U?0:VM_NX);
@@ -875,9 +1111,7 @@ int64_t vm_space_map_region(struct vm_space *space,unsigned pages,uint64_t hint,
     if(fixed) {
         if(!anon_address(hint,pages,&start))return -22;
     } else if(!anon_address(hint&~4095ULL,pages,&start) || !anon_range_is(space,start,pages,false)) {
-        for(start=0;start+pages<=ANON_COUNT;start++)
-            if(anon_range_is(space,start,pages,false))break;
-        if(start+pages>ANON_COUNT)return -12;
+        if(!anon_find_free(space,pages,&start))return -12;
     }
     /* Serialized dispatcher scratch space, kept off the 32 KiB kernel stack. */
     static uint64_t staged[ANON_COUNT];
@@ -904,11 +1138,11 @@ int64_t vm_space_map_region(struct vm_space *space,unsigned pages,uint64_t hint,
     }
     for(unsigned i=0;i<pages;i++) {
         unsigned index=ANON_FIRST+start+i;
-        if(space->owned[index])anon_release(space,index);
+        if(space->owned[index] || space->deferred[start+i])anon_release(space,index);
         space->owned[index]=staged[i];
         space->shared[start+i]=ids[i];
         LEAF(space,index)=staged[i]|P|region_flags(prot);
-        if(active_space==space)flush(USER_BASE+index*4096ULL);
+        invalidate_space(space,USER_BASE+index*4096ULL);
     }
     anon_mark(space,start,pages,true);
     return USER_BASE+(ANON_FIRST+start)*4096ULL;
@@ -926,9 +1160,7 @@ int64_t vm_space_map_shared_region(struct vm_space *space,unsigned pages,uint64_
         if(!anon_address(hint,pages,&start))return -22;
     } else if(!anon_address(hint&~4095ULL,pages,&start) ||
               !anon_range_is(space,start,pages,false)) {
-        for(start=0;start+pages<=ANON_COUNT;start++)
-            if(anon_range_is(space,start,pages,false))break;
-        if(start+pages>ANON_COUNT)return -12;
+        if(!anon_find_free(space,pages,&start))return -12;
     }
     for(unsigned i=0;i<pages;i++) {
         uint64_t pa=frames[i]&ADDR;
@@ -941,11 +1173,32 @@ int64_t vm_space_map_shared_region(struct vm_space *space,unsigned pages,uint64_
         unsigned index=ANON_FIRST+start+i;
         unsigned id=ids[i];
         shared_frames[id].refs++;
-        if(space->owned[index])anon_release(space,index);
+        if(space->owned[index] || space->deferred[start+i])anon_release(space,index);
         space->owned[index]=frames[i]&ADDR;
         space->shared[start+i]=(uint16_t)id;
         LEAF(space,index)=(frames[i]&ADDR)|P|region_flags(prot);
-        if(active_space==space)flush(USER_BASE+index*4096ULL);
+        invalidate_space(space,USER_BASE+index*4096ULL);
+    }
+    anon_mark(space,start,pages,true);
+    return USER_BASE+(ANON_FIRST+start)*4096ULL;
+}
+/* Reserve virtual space without allocating data frames. MAP_SHARED and
+ * file-backed mappings use their existing eager paths so their identity and
+ * writeback rules remain unchanged. */
+int64_t vm_space_map_zero(struct vm_space *space,unsigned pages,uint64_t hint,bool fixed,unsigned prot) {
+    if(!space || !pages || pages>ANON_COUNT || (prot&~7U) || !vm_space_validate(space))return -22;
+    if((prot&6U)==6U)return -13;
+    unsigned start=0;
+    if(fixed) {
+        if(!anon_address(hint,pages,&start))return -22;
+    } else if(!anon_address(hint&~4095ULL,pages,&start) || !anon_range_is(space,start,pages,false)) {
+        if(!anon_find_free(space,pages,&start))return -12;
+    }
+    for(unsigned i=0;i<pages;i++) {
+        unsigned index=ANON_FIRST+start+i;
+        if(space->owned[index] || space->deferred[start+i])anon_release(space,index);
+        space->deferred[start+i]=(uint8_t)(prot+1);
+        zero_mark(space,start+i,true);
     }
     anon_mark(space,start,pages,true);
     return USER_BASE+(ANON_FIRST+start)*4096ULL;
@@ -976,11 +1229,15 @@ int vm_space_anon_protection(struct vm_space *space,uint64_t addr,unsigned pages
     uint64_t flags=region_flags(protection);
     for(unsigned i=0;i<pages;i++) {
         unsigned index=ANON_FIRST+first+i;
+        if(space->deferred[first+i]) {
+            space->deferred[first+i]=(uint8_t)(protection+1);
+            continue;
+        }
         if(space->cow[index]) {
             cow_set_write(space,index,(protection&2U)!=0);
             LEAF(space,index)=(LEAF(space,index)&~(W|U|VM_NX))|(flags&~W);
         } else LEAF(space,index)=(LEAF(space,index)&~(W|U|VM_NX))|flags;
-        if(active_space==space)flush(USER_BASE+index*4096ULL);
+        invalidate_space(space,USER_BASE+index*4096ULL);
     }
     return 0;
 }
@@ -990,7 +1247,8 @@ bool vm_space_protect_anonymous(struct vm_space *space,uint64_t addr,unsigned pa
 
 static bool vm_space_transfer(const struct vm_space *space,uint64_t user,void *buffer,
                               size_t length,bool to_user) {
-    if(!vm_space_check(space,user,length,to_user))return false;
+    if(to_user ? !vm_space_prepare_write((struct vm_space *)space,user,length) :
+                 !prepare_read((struct vm_space *)space,user,length))return false;
     /* Resolve every physical alias before copying. An inaccessible frame
      * must not turn a valid cross-page request into a partial transfer. */
     if(length) {
@@ -1019,6 +1277,6 @@ bool vm_space_copyin(const struct vm_space *space,void *dst,uint64_t src,size_t 
     return dst && vm_space_transfer(space,src,dst,n,false);
 }
 bool vm_space_copyout(const struct vm_space *space,uint64_t dst,const void *src,size_t n) {
-    if(!src || !vm_space_prepare_write((struct vm_space *)space,dst,n))return false;
+    if(!src)return false;
     return vm_space_transfer(space,dst,(void *)src,n,true);
 }

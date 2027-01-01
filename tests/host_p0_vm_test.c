@@ -79,8 +79,97 @@ static bool anon_empty(const struct vm_space *s) {
     for(unsigned i=0;i<VM_ANON_BITMAP_WORDS;i++)if(s->anon_pages[i])return false;
     return true;
 }
+static void check_demand_memory(void) {
+    static struct vm_space parent,child;
+    const uint64_t base=VM_USER_BASE+VM_ANON_FIRST*PAGE;
+    unsigned before=remaining;
+    uint8_t resident[4]={9,9,9,9},value=0x5a,readback=0xff;
+    struct vm_fault_stats old,now;
+    vm_get_fault_stats(&old);
+    assert(vm_space_create(&parent));
+    unsigned tables=remaining;
+    assert(vm_space_map_zero(&parent,4,base,true,3)==(int64_t)base);
+    assert(remaining==tables && vm_space_validate(&parent));
+    assert(vm_space_mincore(&parent,base,4,resident)==0);
+    for(unsigned i=0;i<4;i++)assert(!resident[i]);
+    assert(vm_space_anon_protection(&parent,base+PAGE,1,0)==0);
+    vm_space_activate(&parent);
+    assert(!vm_handle_page_fault(base+PAGE,6)); /* PROT_NONE */
+    assert(!vm_handle_page_fault(base,4|8)); /* reserved bit */
+    fail_after(1);
+    assert(!vm_handle_page_fault(base,6) && remaining==tables);
+    fail_after(0);
+    assert(vm_handle_page_fault(base,6));
+    assert(vm_space_copyout(&parent,base,&value,1));
+    assert(vm_space_mincore(&parent,base,4,resident)==0 && resident[0] && !resident[1]);
+    assert(vm_space_clone(&child,&parent));
+    vm_space_activate(&child);
+    assert(vm_handle_page_fault(base,7)); /* private write after fork */
+    value=0xa5;
+    assert(vm_space_copyout(&child,base,&value,1));
+    assert(vm_space_copyin(&parent,&readback,base,1) && readback==0x5a);
+    assert(vm_space_discard(&child,base,1)==0);
+    assert(vm_space_mincore(&child,base,4,resident)==0 && !resident[0]);
+    assert(vm_space_copyin(&child,&readback,base,1) && readback==0);
+    assert(vm_space_anon_protection(&child,base+PAGE,1,1)==0);
+    assert(vm_handle_page_fault(base+PAGE,4));
+    assert(vm_space_willneed(&child,base+2*PAGE,2)==0);
+    assert(vm_space_mincore(&child,base,4,resident)==0);
+    for(unsigned i=0;i<4;i++)assert(resident[i]);
+    assert(vm_space_map_zero(&child,1,base,true,7)==-13);
+    /* Reserve beyond the old 32 MiB limit without consuming data frames. */
+    uint64_t large=base+4*PAGE;
+    assert(vm_space_map_zero(&child,8193,large,true,3)==(int64_t)large);
+    assert(vm_space_mincore(&child,large+8192*PAGE,1,resident)==0 && !resident[0]);
+    assert(vm_space_copyout(&child,large+8192*PAGE,&value,1));
+    assert(vm_space_mincore(&child,large+8192*PAGE,1,resident)==0 && resident[0]);
+    assert(vm_space_unmap_anonymous(&child,large,8193));
+    assert(vm_space_validate(&child) && vm_space_validate(&parent));
+    assert(vm_space_unmap_anonymous(&child,base,4));
+    vm_space_activate(NULL);
+    vm_space_destroy(&child);vm_space_destroy(&parent);
+    assert(remaining==before);
+    vm_get_fault_stats(&now);
+    assert(now.demand_pages>old.demand_pages && now.cow_faults>old.cow_faults &&
+           now.cow_copies>old.cow_copies);
+}
+static void check_image_mapping(void) {
+    static struct vm_space space;
+    static uint8_t used[VM_IMAGE_PAGES],writable[VM_IMAGE_PAGES],executable[VM_IMAGE_PAGES];
+    unsigned before=remaining;
+    used[0]=used[1]=1;
+    executable[0]=1;writable[1]=1;
+    assert(vm_space_create(&space));
+    writable[0]=1;
+    unsigned tables=remaining;
+    assert(!vm_space_load_image(&space,used,writable,executable) && remaining==tables);
+    writable[0]=0;
+    vm_space_activate(&space);
+    assert(!vm_space_load_image(&space,used,writable,executable));
+    vm_space_activate(NULL);
+    fail_after(2);
+    assert(!vm_space_load_image(&space,used,writable,executable));
+    assert(space.owned[0] && !space.owned[1] && remaining==tables-1);
+    fail_after(0);
+    vm_space_destroy(&space);
+    assert(remaining==before);
+    assert(vm_space_create(&space));
+    assert(vm_space_load_image(&space,used,writable,executable));
+    assert(vm_space_validate(&space));
+    assert(vm_space_check_execute(&space,VM_USER_BASE,1));
+    assert(!vm_space_check_execute(&space,VM_USER_BASE+PAGE,1));
+    assert(!vm_space_check(&space,VM_USER_BASE,1,true));
+    assert(vm_space_check(&space,VM_USER_BASE+PAGE,1,true));
+    uint8_t byte=0xff;
+    assert(vm_space_copyin(&space,&byte,VM_USER_BASE,1) && byte==0);
+    assert(!vm_space_load_image(&space,used,writable,executable));
+    vm_space_destroy(&space);
+    assert(remaining==before);
+    puts("ELF batch mapping permissions / allocation failure / release PASS");
+}
 static void check_signal_frames(void) {
-    struct vm_space vm={0};
+    static struct vm_space vm;
+    memset(&vm,0,sizeof vm);
     assert(vm_space_create(&vm));
     uint64_t code=page_alloc();
     assert(code);
@@ -155,6 +244,8 @@ int main(void){
     if(pool==MAP_FAILED){puts("low-address test memory unavailable");return 77;}
     boot_tables();
     assert(vm_init() && vm_user_init());
+    check_demand_memory();
+    check_image_mapping();
     /* Device mappings may be unaligned, must not alias, and must be unmapped
      * with the exact original span. They never claim allocator-owned pages. */
     assert(!vm_ioremap(0x1000,4096) && !vm_ioremap(UINT64_MAX,2));
@@ -168,7 +259,8 @@ int main(void){
     assert(vm_space_selftest()); /* Includes clone/private copy and anonymous mapping */
     /* Every step of address-space creation must unwind partial allocations. */
     for(unsigned failure=1;failure<=4;failure++) {
-        struct vm_space s={0};unsigned before=remaining;
+        static struct vm_space s;
+        memset(&s,0,sizeof s);unsigned before=remaining;
         fail_after(failure);
         assert(!vm_space_create(&s));
         assert(!s.pml4 && !s.pdpt && !s.pd && !s.pt);
@@ -178,13 +270,15 @@ int main(void){
     /* Inaccessible physical aliases at every page-table allocation point
      * must free the failed frame and all earlier table pages. */
     for(unsigned failure=1;failure<=4;failure++) {
-        struct vm_space s={0};unsigned before=remaining;
+        static struct vm_space s;
+        memset(&s,0,sizeof s);unsigned before=remaining;
         vm_host_fail_phys_access_for(free_frame_at(failure));
         assert(!vm_space_create(&s));
         assert(!s.pml4 && !s.pdpt && !s.pd && !s.pt);
         assert(remaining==before);
     }
-    struct vm_space source={0};
+    static struct vm_space source;
+    memset(&source,0,sizeof source);
     assert(vm_space_create(&source));
     for(unsigned i=0;i<2;i++) {
         uint64_t pa=page_alloc();assert(pa && vm_space_map(&source,i,pa,true,false));
@@ -243,11 +337,13 @@ int main(void){
         user_pml4[1]=0;
         assert(vm_space_validate(&source));
     }
-    struct vm_space post_access_clone={0};
+    static struct vm_space post_access_clone;
+    memset(&post_access_clone,0,sizeof post_access_clone);
     assert(vm_space_clone(&post_access_clone,&source));
     assert(vm_space_validate(&post_access_clone));
     vm_space_destroy(&post_access_clone);
-    struct vm_space alias={0};
+    static struct vm_space alias;
+    memset(&alias,0,sizeof alias);
     assert(vm_space_create(&alias));
     uint64_t owned_alias=words(source.pt)[0]&0x000ffffffffff000ULL;
     assert(!vm_space_map(&alias,0,owned_alias,true,false));
@@ -257,7 +353,8 @@ int main(void){
     assert(vm_space_map(&source,2,owned,true,false)==false); /* no aliases */
     assert(!vm_space_map(&source,2,POOL_BASE+5000*PAGE,true,false));
     for(unsigned failure=1;failure<=4;failure++) {
-        struct vm_space dst={0};unsigned before=remaining;
+        static struct vm_space dst;
+        memset(&dst,0,sizeof dst);unsigned before=remaining;
         uint64_t old0=words(source.pt)[0],old1=words(source.pt)[1];
         fail_after(failure);
         assert(!vm_space_clone(&dst,&source));
@@ -269,7 +366,9 @@ int main(void){
     /* Read-only pages are copied eagerly. A failure while copying one
      * must also roll back any COW registrations made earlier. */
     {
-        struct vm_space ro={0},dst={0};
+        static struct vm_space ro,dst;
+        memset(&ro,0,sizeof ro);
+        memset(&dst,0,sizeof dst);
         assert(vm_space_create(&ro));
         uint64_t frame=page_alloc();assert(frame && vm_space_map(&ro,0,frame,false,true));
         unsigned before=remaining;
@@ -281,7 +380,8 @@ int main(void){
         fail_after(0);
         vm_space_destroy(&ro);
     }
-    struct vm_space cloned={0};
+    static struct vm_space cloned;
+    memset(&cloned,0,sizeof cloned);
     assert(vm_space_clone(&cloned,&source));
     uint8_t change=99,read_back=0;
     assert((words(cloned.pt)[0]&0x000ffffffffff000ULL)==
@@ -340,7 +440,8 @@ int main(void){
     assert(vm_space_unmap_anonymous(&source,arena,8));
     assert(remaining==before_fragment && vm_space_validate(&source));
     {
-        struct vm_space other={0};
+        static struct vm_space other;
+        memset(&other,0,sizeof other);
         int64_t location=vm_space_map_region(&source,2,0,false,true,3,NULL,NULL);
         assert(location>0);
         uint64_t base=(uint64_t)location;
@@ -401,7 +502,8 @@ int main(void){
     saved_pte=source_pt[4];
     source_pt[5]=saved_pte;
     unsigned before_clone_fail=remaining;
-    struct vm_space invalid_clone={0};
+    static struct vm_space invalid_clone;
+    memset(&invalid_clone,0,sizeof invalid_clone);
     assert(!vm_space_validate(&source));
     assert(!vm_space_clone(&invalid_clone,&source));
     assert(remaining==before_clone_fail);
@@ -417,7 +519,8 @@ int main(void){
     /* Repeat fork and anonymous map/release and verify no frames are
      * lost. This remains a deterministic host stress, not real CR3/IRQ. */
     for(unsigned repeat=0;repeat<2000;repeat++) {
-        struct vm_space attempt={0};
+        static struct vm_space attempt;
+        memset(&attempt,0,sizeof attempt);
         unsigned before_cycle=remaining;
         assert(vm_space_clone(&attempt,&source));
         assert(vm_space_validate(&attempt));
@@ -436,7 +539,9 @@ int main(void){
      * Destruction must free only its original frame, not the victim's. */
     {
         unsigned before=remaining;
-        struct vm_space attacker={0},victim={0};
+        static struct vm_space attacker,victim;
+        memset(&attacker,0,sizeof attacker);
+        memset(&victim,0,sizeof victim);
         assert(vm_space_create(&attacker) && vm_space_create(&victim));
         uint64_t left=page_alloc(),right=page_alloc();
         assert(left && right && left!=right);
@@ -464,7 +569,8 @@ int main(void){
     /* Non-present but nonzero leaf flags are corruption, not a free slot. */
     {
         unsigned before=remaining;
-        struct vm_space target={0};
+        static struct vm_space target;
+        memset(&target,0,sizeof target);
         assert(vm_space_create(&target));
         uint64_t *leaves=words(target.pt);
         leaves[0]=2;
@@ -482,7 +588,9 @@ int main(void){
      * within one address space and across fork. Private aliases are forbidden. */
     {
         unsigned before=remaining;
-        struct vm_space target={0},copy={0};
+        static struct vm_space target,copy;
+        memset(&target,0,sizeof target);
+        memset(&copy,0,sizeof copy);
         assert(vm_space_create(&target));
         uint64_t frame=page_alloc();
         assert(frame && page_claim_mapping(frame));
@@ -509,7 +617,9 @@ int main(void){
     }
     {
         unsigned before=remaining;
-        struct vm_space target={0},copy={0};
+        static struct vm_space target,copy;
+        memset(&target,0,sizeof target);
+        memset(&copy,0,sizeof copy);
         assert(vm_space_create(&target));
         uint64_t start=vm_space_anonymous(&target,130);
         assert(start && vm_space_anon_range_mapped(&target,start,130));
@@ -528,7 +638,8 @@ int main(void){
     /* A corrupted anonymous mapping is refused before any page is freed. */
     {
         unsigned before=remaining;
-        struct vm_space target={0};
+        static struct vm_space target;
+        memset(&target,0,sizeof target);
         assert(vm_space_create(&target));
         uint64_t start=vm_space_anonymous(&target,2);
         assert(start);
@@ -548,7 +659,9 @@ int main(void){
     /* Cross two leaf tables, fork, change protections and reclaim. */
     {
         unsigned before=remaining;
-        struct vm_space large={0},copy={0};
+        static struct vm_space large,copy;
+        memset(&large,0,sizeof large);
+        memset(&copy,0,sizeof copy);
         assert(vm_space_create(&large));
         uint64_t base=vm_space_anonymous(&large,600);
         assert(base && vm_space_validate(&large));
@@ -566,7 +679,9 @@ int main(void){
         assert(remaining==before);
     }
     /* A corrupted source PTE must not turn into an invalid copied mapping. */
-    struct vm_space bad={0},badcopy={0};
+    static struct vm_space bad,badcopy;
+    memset(&bad,0,sizeof bad);
+    memset(&badcopy,0,sizeof badcopy);
     assert(vm_space_create(&bad));
     uint64_t phys=page_alloc();assert(phys);
     assert(vm_space_map(&bad,0,phys,true,false));

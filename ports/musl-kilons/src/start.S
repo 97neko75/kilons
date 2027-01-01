@@ -14,3 +14,12 @@ _start:
  ud2
 .size _start,.-_start
 .section .note.GNU-stack,"",@progbits
+
+/* The C++ ABI uses a unique address per executable for atexit handlers. */
+.data
+.balign 8
+.global __dso_handle
+.hidden __dso_handle
+.type __dso_handle,@object
+.size __dso_handle,8
+__dso_handle: .quad __dso_handle

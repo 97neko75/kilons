@@ -31,7 +31,8 @@ enum kwl_kind {
     KWL_POOL, KWL_BUFFER, KWL_CALLBACK, KWL_SEAT, KWL_POINTER, KWL_KEYBOARD,
     KWL_OUTPUT, KWL_WM, KWL_POSITIONER, KWL_XSURFACE, KWL_TOPLEVEL,
     KWL_POPUP, KWL_FD_MANAGER, KWL_SUBCOMPOSITOR, KWL_SUBSURFACE,
-    KWL_DATA_MANAGER, KWL_DATA_SOURCE, KWL_DATA_DEVICE, KWL_DATA_OFFER
+    KWL_DATA_MANAGER, KWL_DATA_SOURCE, KWL_DATA_DEVICE, KWL_DATA_OFFER,
+    KWL_XWAYLAND_SHELL, KWL_XWAYLAND_SURFACE
 };
 struct kwl_rect {int x,y,w,h;};
 struct kwl_region {unsigned count;struct kwl_rect rect[KWL_REGION_LIMIT];};
@@ -50,7 +51,8 @@ struct kwl_position {
 struct kwl_peer;
 struct kwl_surface {
     struct kwl_peer *peer;
-    struct kwl_object *resource,*xdg,*role;
+    struct kwl_object *resource,*xdg,*role,*xwl_role;
+    uint64_t xwl_pending_serial,xwl_serial;
     struct kwl_buffer *pending,*current;
     struct kwl_region input,pending_input;
     int input_set,input_default,pending_default;
@@ -102,13 +104,14 @@ struct kwl_peer {
     int fd,closing,xwayland;
     struct kwl_object *objects;
     unsigned object_count;
-    unsigned char input[KWL_INPUT_CAP];
-    size_t have;
+    unsigned char *input;
+    size_t have,capacity;
     int fds[KWL_FD_LIMIT];
     unsigned fd_count;
     struct kwl_packet *head,*tail;
     size_t queued;
     uint32_t last_press,selection_serial,next_server_id;
+    uint64_t last_xwl_serial;
     struct kwl_surface *press_surface;
 };
 struct kwl_server {
@@ -320,6 +323,8 @@ static void kwl_drop(struct kwl_peer *p,struct kwl_object *o) {
             kwl_sub_detach(o->surface);
             kwl_refresh_root(root);
         }
+    } else if(o->kind==KWL_XWAYLAND_SURFACE) {
+        if(o->surface && o->surface->xwl_role==o)o->surface->xwl_role=NULL;
     } else if(o->kind==KWL_XSURFACE) {
         if(o->surface && o->surface->xdg==o)o->surface->xdg=NULL;
     } else if(o->kind==KWL_TOPLEVEL || o->kind==KWL_POPUP) {
@@ -846,6 +851,9 @@ static int kwl_commit_surface(struct kwl_surface *s) {
     struct kwl_server *server=p->server;
     int changed=s->attached || s->damage || s->scale!=s->pending_scale || s->transform!=s->pending_transform;
     int attached=s->attached;
+    if(s->xwl_pending_serial) {
+        s->xwl_serial=s->xwl_pending_serial;s->xwl_pending_serial=0;
+    }
     if(attached) {
         kwl_buffer_unref(s->current);s->current=s->pending;s->pending=NULL;s->attached=0;
     }
@@ -952,11 +960,18 @@ static const struct {
     {"wl_output",KWL_OUTPUT,2},
     {"wl_subcompositor",KWL_SUBCOMPOSITOR,1},
     {"wl_data_device_manager",KWL_DATA_MANAGER,1},
-    {KWL_NATIVE_FD_INTERFACE,KWL_FD_MANAGER,1}
+    {KWL_NATIVE_FD_INTERFACE,KWL_FD_MANAGER,1},
+    {"xwayland_shell_v1",KWL_XWAYLAND_SHELL,1}
 };
-static unsigned kwl_global_count(void) {return KWL_USE_PATH_FDS?8:7;}
+static unsigned kwl_global_count(void) {return sizeof kwl_globals/sizeof kwl_globals[0];}
+static int kwl_global_visible(struct kwl_peer *p,unsigned i) {
+    if(kwl_globals[i].kind==KWL_FD_MANAGER)return KWL_USE_PATH_FDS;
+    if(kwl_globals[i].kind==KWL_XWAYLAND_SHELL)return p->xwayland;
+    return 1;
+}
 static void kwl_registry_globals(struct kwl_peer *p,struct kwl_object *o) {
     for(unsigned i=0;i<kwl_global_count();i++) {
+        if(!kwl_global_visible(p,i))continue;
         struct kwl_msg m=kwl_message();kwl_put(&m,i+1);kwl_string(&m,kwl_globals[i].name);
         kwl_put(&m,kwl_globals[i].version);kwl_emit(p,o->id,0,&m);
     }
@@ -994,7 +1009,7 @@ static int kwl_dispatch_request(struct kwl_peer *p,uint32_t id,uint32_t op,
         const char *iface=kwl_read_string(&r);
         uint32_t ver=kwl_read(&r),nid=kwl_read(&r);
         if(!kwl_end(&r) || !name || name>kwl_global_count() || !ver ||
-           ver>kwl_globals[name-1].version || strcmp(iface,kwl_globals[name-1].name))return -1;
+           !kwl_global_visible(p,name-1) || ver>kwl_globals[name-1].version || strcmp(iface,kwl_globals[name-1].name))return -1;
         struct kwl_object *n=kwl_new(p,nid,kwl_globals[name-1].kind,ver);
         if(!n)return -1;
         if(n->kind==KWL_SHM) {
@@ -1295,6 +1310,31 @@ static int kwl_dispatch_request(struct kwl_peer *p,uint32_t id,uint32_t op,
         if(op==0 && o->version>=3 && kwl_end(&r)){kwl_drop(p,o);return 0;}return -1;
     case KWL_OUTPUT:
         return -1; /* wl_output v2 has no requests. */
+    case KWL_XWAYLAND_SHELL: {
+        if(!p->xwayland)return -1;
+        if(op==0 && kwl_end(&r)){kwl_drop(p,o);return 0;}
+        if(op!=1)return -1;
+        uint32_t nid=kwl_read(&r),sid=kwl_read(&r);
+        struct kwl_object *surface=kwl_kind(p,sid,KWL_SURFACE);
+        if(!kwl_end(&r) || !surface || !surface->surface)return -1;
+        struct kwl_surface *s=surface->surface;
+        if(s->role_kind || s->xdg || s->xwl_role || s->current || s->pending)return -1;
+        struct kwl_object *n=kwl_new(p,nid,KWL_XWAYLAND_SURFACE,1);
+        if(!n)return -1;
+        n->surface=s;s->xwl_role=n;s->role_kind=5;
+        return 0;
+    }
+    case KWL_XWAYLAND_SURFACE: {
+        if(!s || !p->xwayland)return -1;
+        if(op==1 && kwl_end(&r)){kwl_drop(p,o);return 0;}
+        if(op!=0)return -1;
+        uint32_t lo=kwl_read(&r),hi=kwl_read(&r);
+        uint64_t serial=((uint64_t)hi<<32)|lo;
+        if(!kwl_end(&r) || !serial || serial<=p->last_xwl_serial ||
+           s->xwl_serial || s->xwl_pending_serial)return -1;
+        p->last_xwl_serial=serial;s->xwl_pending_serial=serial;
+        return 0;
+    }
     case KWL_FD_MANAGER:
         if(op==1 && kwl_end(&r)){kwl_drop(p,o);return 0;}
         if(op==0) {
@@ -1462,13 +1502,20 @@ static int kwl_dispatch_request(struct kwl_peer *p,uint32_t id,uint32_t op,
     return -1;
 }
 static int kwl_receive(struct kwl_peer *p) {
-    if(p->have==sizeof p->input){kwl_error(p,1,"request too large");return 0;}
+    if(p->have==p->capacity) {
+        if(p->capacity>=KWL_INPUT_CAP){kwl_error(p,1,"request too large");return 0;}
+        size_t cap=p->capacity?p->capacity*2:4096;
+        if(cap>KWL_INPUT_CAP)cap=KWL_INPUT_CAP;
+        unsigned char *next=realloc(p->input,cap);
+        if(!next)return -1;
+        p->input=next;p->capacity=cap;
+    }
     ssize_t n;
 #if KWL_USE_PATH_FDS
-    n=recv(p->fd,p->input+p->have,sizeof p->input-p->have,MSG_DONTWAIT);
+    n=recv(p->fd,p->input+p->have,p->capacity-p->have,MSG_DONTWAIT);
 #else
     union {struct cmsghdr align;unsigned char bytes[CMSG_SPACE(KWL_FD_LIMIT*sizeof(int))];} control;
-    struct iovec iov={p->input+p->have,sizeof p->input-p->have};
+    struct iovec iov={p->input+p->have,p->capacity-p->have};
     struct msghdr msg={0};msg.msg_iov=&iov;msg.msg_iovlen=1;
     msg.msg_control=control.bytes;msg.msg_controllen=sizeof control.bytes;
     int flags=MSG_DONTWAIT;
@@ -1503,6 +1550,7 @@ static int kwl_receive(struct kwl_peer *p) {
         }
         if(p->have-used<size)break;
         if(kwl_dispatch_request(p,id,op,at+8,size-8)<0) {
+            if(p->xwayland)fprintf(stderr,"wayland: Xwayland invalid request id=%u op=%u size=%u\n",id,op,size);
             kwl_error(p,id,"invalid request or unsupported state");break;
         }
         used+=size;
@@ -1544,6 +1592,7 @@ static int kwl_flush(struct kwl_peer *p) {
     return p->closing && !p->head?-1:0;
 }
 static void kwl_peer_close(struct kwl_peer *p) {
+    if(p->xwayland)fprintf(stderr,"wayland: Xwayland peer closed\n");
     p->closing=2;
     while(p->objects)kwl_drop(p,p->objects);
     while(p->head) {
@@ -1552,6 +1601,7 @@ static void kwl_peer_close(struct kwl_peer *p) {
         free(q);
     }
     while(p->fd_count)close(kwl_fd_pop(p));
+    free(p->input);
     if(p->fd>=0)close(p->fd);
     *p=(struct kwl_peer){.server=p->server,.fd=-1};
 }
@@ -1610,6 +1660,32 @@ int kwl_xwayland_associate(struct kwl_server *server,uint32_t id,const char *tit
         return kwl_refresh_root(s);
     }
     return -1;
+}
+int kwl_xwayland_associate_serial(struct kwl_server *server,uint64_t serial,
+                                  const char *title,uint32_t *surface_id) {
+    if(!server || !serial || !surface_id)return -1;
+    for(unsigned i=0;i<KWL_MAX_CLIENTS;i++) {
+        struct kwl_peer *p=&server->peers[i];
+        if(p->fd<0 || !p->xwayland)continue;
+        for(struct kwl_object *o=p->objects;o;o=o->next) {
+            if(o->kind!=KWL_SURFACE || !o->surface || o->surface->xwl_serial!=serial)continue;
+            int rc=kwl_xwayland_associate(server,o->id,title);
+            if(!rc)*surface_id=o->id;
+            return rc;
+        }
+        return 1;
+    }
+    return -1;
+}
+void kwl_xwayland_disassociate_serial(struct kwl_server *server,uint64_t serial) {
+    if(!server || !serial)return;
+    for(unsigned i=0;i<KWL_MAX_CLIENTS;i++) {
+        struct kwl_peer *p=&server->peers[i];
+        if(p->fd<0 || !p->xwayland)continue;
+        for(struct kwl_object *o=p->objects;o;o=o->next)
+            if(o->kind==KWL_SURFACE && o->surface && o->surface->xwl_serial==serial)
+                kwl_xwayland_disassociate(server,o->id);
+    }
 }
 uint32_t kwl_xwayland_surface_id(const struct kwl_surface *s) {
     if(!s || s->role_kind!=5 || !s->resource || !s->peer->xwayland)return 0;

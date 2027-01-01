@@ -1,3 +1,13 @@
+#include <kilons/checked.h>
+#ifdef __TINYC__
+extern unsigned char kilons_rdrand64(uint64_t *);
+#else
+static unsigned char kilons_rdrand64(uint64_t *out) {
+    uint64_t value; unsigned char ready;
+    __asm__ volatile("rdrand %0; setc %1" : "=r"(value),"=qm"(ready) :: "cc");
+    *out=value; return ready;
+}
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <kilons/vfs.h>
@@ -58,6 +68,7 @@ struct task_fd { int backend; unsigned mode; int used; };
 struct tty_deadline {uint64_t start,sequence;bool armed;};
 struct task_io {
     struct tty_deadline input_timer;
+    uint64_t event_wait_value;
     uint32_t pid,uid,gid,ruid,rgid,suid,sgid;
     int cwd_fd;
     unsigned mask,fd_capacity,fd_soft,fd_hard;
@@ -183,6 +194,7 @@ static int find_free_fd(unsigned minimum) {
 static unsigned descriptor_flags(uint64_t);
 static void store_user(uint64_t,const void *,size_t);
 static int user_range(uint64_t,uint64_t,int);
+#include "eventfd.inc"
 #include "pty.inc"
 static struct task_io *lookup_io(uint32_t pid) {
     for(unsigned i=0;i<io_capacity;i++)if(io[i].pid==pid && pid)return &io[i];
@@ -195,7 +207,7 @@ static struct task_io *lookup_io(uint32_t pid) {
 static bool grow_task_io(void) {
     unsigned next=io_capacity?io_capacity*2U:TASK_IO_INITIAL_SLOTS;
     size_t bytes;
-    if(next<io_capacity || __builtin_mul_overflow((size_t)next,sizeof(*io),&bytes))return false;
+    if(next<io_capacity || kilons_mul_size((size_t)next,sizeof(*io),&bytes))return false;
     struct task_io *grown=kmalloc(bytes);
     if(!grown)return false;
     for(unsigned i=0;i<io_capacity;i++)grown[i]=io[i];
@@ -345,6 +357,9 @@ bool posix_io_should_wait(uint32_t pid,uint64_t fd,bool write,uint64_t bytes){
     int backend=task->fd[fd].backend,id=pipe_id(backend);
     unsigned side;
     struct pty_pair *pty=pty_for(backend,&side);
+    struct event_counter *event=event_for(backend);
+    if(event)return !(event->flags&O_NONBLOCK) &&
+        (write?task->event_wait_value>UINT64_MAX-1-event->value:!event->value);
     if(pty) {
         if(pty->flags[side]&O_NONBLOCK)return false;
         short ready=pty_poll(backend,write?POLLOUT:POLLIN);
@@ -379,7 +394,9 @@ int posix_poll(uint32_t pid,struct pollfd *fds,unsigned count,bool selecting) {
             const short readable=POLLIN|POLLRDNORM;
             const short writable=POLLOUT|POLLWRNORM;
             short available=0;
-            if(pty_for(backend,NULL))events=pty_poll(backend,fds[i].events);
+            struct event_counter *event=event_for(backend);
+            if(event)events=event_poll(event,fds[i].events);
+            else if(pty_for(backend,NULL))events=pty_poll(backend,fds[i].events);
             else if(endpoint(backend))events=socket_poll(endpoint(backend),fds[i].events,selecting);
             else if(id>=0) {
                 struct kernel_pipe *p=&pipes[id];
@@ -436,7 +453,8 @@ static int fd_release(unsigned fd) {
         int rc=close_description(backend);
         if(rc<0){int err=vfs_errno();return -(err?err:EBADF);}
         if(locked){record_close(task_pid,file);if(last)record_close(-backend,file);}
-    } else if(pty_for(backend,NULL))pty_unref(backend);
+    } else if(event_for(backend))event_unref(backend);
+    else if(pty_for(backend,NULL))pty_unref(backend);
     else if(pipe_id(backend)>=0)pipe_release(backend);
     else if(endpoint(backend))socket_release(endpoint(backend));
     task_fds[fd].used=0;
@@ -454,12 +472,23 @@ static int user_range(uint64_t p,uint64_t n,int write) {
 }
 /* Returns 0 on success, negative errno on invalid or unterminated paths. */
 static int user_string(uint64_t p,char *dst,size_t cap) {
-    if(!user_range(p,1,0)) return -EFAULT;
-    for(size_t i=0;i<cap;i++) {
+    /* Validate one page at a time. Checking the entire page up front would
+     * reject a valid terminator immediately before an unmapped page. */
+    size_t i=0;
+    while(i<cap) {
         if(p>UINT64_MAX-i)return -EFAULT;
-        if(!user_range(p+i,1,0)) return -EFAULT;
-        dst[i]=((const char *)(uintptr_t)p)[i];
-        if(!dst[i]) return 0;
+        uint64_t address=p+i;
+        size_t count=4096U-(size_t)(address&4095U);
+        if(count>cap-i)count=cap-i;
+        bool validated=user_range(address,count,0);
+        const char *src=(const char *)(uintptr_t)address;
+        for(size_t j=0;j<count;j++,i++) {
+            /* A hosted validator can describe sub-page ranges. The fallback
+             * also preserves the terminator-before-fault contract. */
+            if(!validated && !user_range(address+j,1,0))return -EFAULT;
+            dst[i]=src[j];
+            if(!dst[i])return 0;
+        }
     }
     return -ENAMETOOLONG;
 }
@@ -578,6 +607,7 @@ bool posix_task_clone(uint32_t parent,uint32_t child) {
             for(unsigned j=0;j<i;j++)if(dst->fd[j].used) {
                 int prior=dst->fd[j].backend;
                 if(prior>=0)(void)close_description(prior);
+                else if(event_for(prior))event_unref(prior);
                 else if(pty_for(prior,NULL))pty_unref(prior);
                 else if(pipe_id(prior)>=0)pipe_release(prior);
                 else if(endpoint(prior))socket_release(endpoint(prior));
@@ -585,7 +615,8 @@ bool posix_task_clone(uint32_t parent,uint32_t child) {
             if(dst->cwd_fd>=0)(void)vfs_cwd_release(dst->cwd_fd);
             clear_task_io(dst);return false;
         }
-        if(pty_for(backend,NULL))pty_ref(backend);
+        if(event_for(backend))event_ref(backend);
+        else if(pty_for(backend,NULL))pty_ref(backend);
         else if(pipe_id(backend)>=0)pipe_retain(backend);
         else if(endpoint(backend))endpoint(backend)->refs++;
     }
@@ -602,6 +633,7 @@ void posix_task_discard(uint32_t pid) {
         int locked=backend>=0 && vfs_lock_file(backend,&file);
         int last=locked && vfs_last_reference(backend);
         if(backend>=0)(void)close_description(backend);
+        else if(event_for(backend))event_unref(backend);
         else if(pty_for(backend,NULL))pty_unref(backend);
         else if(pipe_id(backend)>=0)pipe_release(backend);
         else if(endpoint(backend))socket_release(endpoint(backend));
@@ -626,6 +658,30 @@ int posix_exec_backend(int fd) {
     if(!valid_fd(fd))return -EBADF;
     return task_fds[fd].backend<0?-EACCES:task_fds[fd].backend;
 }
+/* Descriptor aliases allow shells to use process substitution without a
+ * persistent filesystem entry. The underlying description is retained by dup. */
+static int descriptor_alias(const char *path) {
+    const char prefix[]="/dev/fd/";
+    unsigned i=0;
+    if(!path)return -1;
+    while(prefix[i] && path[i]==prefix[i])i++;
+    if(!prefix[i]){
+        if(!path[i])return -1;
+        unsigned fd=0;
+        for(;path[i];i++){
+            if(path[i]<'0' || path[i]>'9' || fd>=FD_MAX)return -1;
+            fd=fd*10U+(unsigned)(path[i]-'0');
+        }
+        return fd<FD_MAX?(int)fd:-1;
+    }
+    const char *aliases[]={"/dev/stdin","/dev/stdout","/dev/stderr"};
+    for(int n=0;n<3;n++){
+        unsigned j=0;while(aliases[n][j] && aliases[n][j]==path[j])j++;
+        if(!aliases[n][j] && !path[j])return n;
+    }
+    return -1;
+}
+
 /* Previous executables passed zero and allocated only the original prefix. */
 static size_t stat_size(uint64_t requested) {
     if(!requested)return offsetof(struct stat,st_dev);
@@ -636,7 +692,7 @@ static int copy_stat(uint64_t out,const struct vfs_info *info,unsigned type,size
     if(!type)type=info->mode&0170000U;
     if(!type)type=info->is_dir?0040000U:0100000U;
     struct stat result={type|info->mode,(long)info->size,info->ino,info->uid,info->gid,info->dev,info->links,
-                        type==0020000U?info->dev:0,4096,info->blocks,
+                        type==0020000U?(info->dev==5?info->ino:info->dev):0,4096,info->blocks,
                         {info->times.access,0},{info->times.modify,0},{info->times.change,0}};
     store_user(out,&result,bytes);
     return 0;
@@ -666,6 +722,9 @@ long posix_fstatat(int dirfd,uint64_t name,uint64_t out,int flags,uint64_t reque
     char full[256];
     int rc=user_path_at(dirfd,name,full,&base);
     if(rc)return rc;
+    int alias=descriptor_alias(full);
+    if(alias>=0 && !(flags&AT_SYMLINK_NOFOLLOW))
+        return posix_dispatch(5,(unsigned)alias,out,requested);
     struct vfs_info info;
     if(vfs_stat_from(base,full,&info,flags)<0)return -vfs_errno();
     return copy_stat(out,&info,0,bytes);
@@ -712,6 +771,16 @@ long posix_openat(int dirfd,uint64_t name,uint64_t flags,unsigned mode) {
         vf=VFS_READ|VFS_EXEC;
         if(access==O_SEARCH)vf|=VFS_DIRECTORY;
     }
+    int alias=descriptor_alias(full);
+    if(alias>=0){
+        if(!valid_fd((unsigned)alias))return -EBADF;
+        if(flags&(O_CREAT|O_TRUNC|O_DIRECTORY|O_NOFOLLOW))return -EINVAL;
+        unsigned mode=task_fds[alias].mode;
+        if((vf&VFS_READ && !(mode&VFS_READ)) || (vf&VFS_WRITE && !(mode&VFS_WRITE)))return -EACCES;
+        long fd=posix_dispatch(32,(unsigned)alias,0,0);
+        if(fd>=0)active_io->fd_flags[fd]=descriptor_flags(flags);
+        return fd;
+    }
     if(pty_path(full)) {
         if(access!=2 || (flags&(O_CREAT|O_TRUNC|O_DIRECTORY)))return -EINVAL;
         return pty_open_path(full,vf,(unsigned)flags);
@@ -742,7 +811,7 @@ long posix_openat(int dirfd,uint64_t name,uint64_t flags,unsigned mode) {
     if(fifo) {
         int error=fifo_attach(backend,fifo,vf,!!(flags&O_NONBLOCK));
         if(error){(void)vfs_close(backend);return error;}
-    } else if((flags&O_TRUNC) && vfs_ftruncate(backend,0)<0) {
+    } else if((flags&O_TRUNC) && !vfs_device_kind(backend) && vfs_ftruncate(backend,0)<0) {
         int err=vfs_errno();
         (void)vfs_close(backend);return -(long)err;
     }
@@ -874,6 +943,17 @@ static long transfer(bool writing,uint64_t a,uint64_t b,uint64_t c,bool pipe_ato
      * later invalid page. Never touch bytes outside validated pages. */
     uint64_t done=0;
     int backend=task_fds[a].backend;
+    struct event_counter *event=event_for(backend);
+    if(event) {
+        long result=event_transfer(event,writing,b,c);
+        if(result==-EAGAIN && writing) {
+            uint64_t value=0;
+            const unsigned char *src=(const unsigned char *)(uintptr_t)b;
+            for(unsigned i=0;i<sizeof value;i++)((unsigned char *)&value)[i]=src[i];
+            active_io->event_wait_value=value;
+        }
+        return result;
+    }
     if(pty_for(backend,NULL)) {
         uint64_t part=4096U-(b&4095U);
         if(part>c)part=c;
@@ -1184,7 +1264,7 @@ static bool ipv4_port_used(struct endpoint *self,unsigned type,uint32_t ip,unsig
     return false;
 }
 /* sockaddr addresses are stored as network-order bytes on AMD64. */
-static uint32_t ipv4_host(uint32_t address) { return __builtin_bswap32(address); }
+static uint32_t ipv4_host(uint32_t address) { return ((address>>24)|((address>>8)&0xff00U)|((address<<8)&0xff0000U)|(address<<24)); }
 static bool ipv4_loopback(uint32_t address) { return net_is_loopback(ipv4_host(address)); }
 static int ipv4_net_bind(struct endpoint *s,uint32_t ip,unsigned port) {
     if(s->net_attached)return 0;
@@ -1730,6 +1810,7 @@ long posix_socket_call(uint64_t nr,uint64_t a,uint64_t b,uint64_t c,uint64_t d,u
 
 long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
     if(!task_active) return -ENOSYS;
+    if(nr==KILONS_SYS_EVENTFD)return event_create(a,(unsigned)b);
     if(nr==KILONS_SYS_PROC_SNAPSHOT) {
         struct kilons_proc_info info;
         if(!user_range(b,sizeof info,1))return -EFAULT;
@@ -1753,7 +1834,7 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
     }
     if(nr==KILONS_SYS_MOUNT) {
         if(active_io->uid!=0)return -K_EPERM;
-        if(c!=KILONS_FS_KILOFS && c!=KILONS_FS_FAT32)return -EINVAL;
+        if(c<KILONS_FS_KILOFS || c>KILONS_FS_ISO9660)return -EINVAL;
         char source[256],target[256];struct vfs_base sb={0},tb={0};
         int rc=user_path_at(-100,a,source,&sb);if(rc<0)return rc;
         rc=user_path_at(-100,b,target,&tb);if(rc<0)return rc;
@@ -1762,8 +1843,10 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         int kind=vfs_device_kind(fd);
         (void)vfs_close(fd);
         if(kind<7)return -K_ENOTSUP;
-        rc=c==KILONS_FS_KILOFS?vfs_mount_kilofs_extra(target,kind-7):
-                                    vfs_mount_fat32(target,kind-7);
+        if(c==KILONS_FS_KILOFS)rc=vfs_mount_kilofs_extra(target,kind-7);
+        else if(c==KILONS_FS_FAT32)rc=vfs_mount_fat32(target,kind-7);
+        else if(c==KILONS_FS_EXFAT)rc=vfs_mount_exfat(target,kind-7);
+        else rc=vfs_mount_iso9660(target,kind-7);
         return rc<0?-vfs_errno():0;
     }
     if(nr==KILONS_SYS_UMOUNT) {
@@ -1798,7 +1881,7 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             uint64_t value=0;
             unsigned char ready=0;
             for(unsigned attempt=0;attempt<10 && !ready;attempt++)
-                __asm__ volatile("rdrand %0; setc %1" : "=r"(value),"=qm"(ready) :: "cc");
+                ready=kilons_rdrand64(&value);
             if(!ready)return -K_EIO;
             for(unsigned j=0;j<8 && i<b;j++,i++)bytes[i]=(unsigned char)(value>>(j*8));
         }
@@ -1836,6 +1919,51 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
     if(nr==KILONS_SYS_TTY) {
         if(!valid_fd(a))return -EBADF;
         int backend=task_fds[a].backend;
+        /* FIONREAD reports bytes immediately readable from the open description. */
+        if(b==KILONS_FIONREAD) {
+            int count=0;
+            unsigned side=0;
+            struct pty_pair *pty=pty_for(backend,&side);
+            struct endpoint *sock=endpoint(backend);
+            int pi=pipe_id(backend);
+            if(pty && pty->used) {
+                count=side ? (pty->attr.c_lflag&ICANON ?
+                    (pty->record_count?pty->records[pty->record_head]:0) : pty->input.count)
+                    : pty->output.count;
+            } else if(sock && sock->refs) {
+                count=(int)((sock->type==SOCK_DGRAM && sock->packet_count)?
+                    sock->packets[sock->packet_head].length : sock->count);
+            } else if(pi>=0 && pipe_accepts(backend,false) && pipes[pi].used) {
+                count=(int)pipes[pi].count;
+            } else if(terminal_backend(backend)) {
+                terminal_pump(KILONS_MAX_CANON);
+                count=(int)(tty_input.length-tty_input.pos);
+            } else return -K_ENOTTY;
+            if(!user_range(c,sizeof count,1))return -EFAULT;
+            store_user(c,&count,sizeof count);return 0;
+        }
+        if(b==KILONS_TIOCNOTTY) {
+            unsigned side=0;
+            struct pty_pair *pty=pty_for(backend,&side);
+            if(pty && !side)return -K_ENOTTY;
+            uint32_t pid=process_thread_group(task_pid);
+            int sid=process_group_id(pid,0,true);
+            if(pty && pty->used) {
+                if(!pty->session || pty->session!=(uint32_t)sid)return -K_ENOTTY;
+                if(sid==(int)pid) {
+                    if(pty->foreground)(void)ring3_terminal_signal(pty->foreground,SIGHUP);
+                    pty->session=pty->foreground=0;
+                }
+                return 0;
+            }
+            if(!terminal_backend(backend) || !terminal_session || terminal_session!=(uint32_t)sid)
+                return -K_ENOTTY;
+            if(sid==(int)pid) {
+                if(terminal_foreground)(void)ring3_terminal_signal(terminal_foreground,SIGHUP);
+                terminal_session=terminal_foreground=0;
+            }
+            return 0;
+        }
         if(pty_for(backend,NULL))return pty_control(backend,b,c);
         if(b==KILONS_BLKINSTALLCLAIM || b==KILONS_BLKINSTALLRECOVER || b==KILONS_BLKINSTALLOVERWRITE)
             return vfs_install_claim(backend,b==KILONS_BLKINSTALLRECOVER?1:b==KILONS_BLKINSTALLOVERWRITE?2:0);
@@ -2030,7 +2158,9 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         unsigned type=0;
         if(!valid_fd(a))return -EBADF;
         int backend=task_fds[a].backend;
-        if(pty_for(backend,NULL)) {
+        if(event_for(backend)) {
+            type=0020000U;info.dev=9;info.ino=(unsigned)(EVENTFD_BASE-backend)+1;info.links=1;
+        } else if(pty_for(backend,NULL)) {
             unsigned side;struct pty_pair *p=pty_for(backend,&side);
             type=0020000U;info.mode=0620;info.dev=8;
             info.ino=100U+(unsigned)(p-ptys)*2U+side;info.links=1;
@@ -2112,7 +2242,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         /* Retain source before closing dup2 target; failed ref acquisition
          * must never destroy a perfectly valid target descriptor. */
         if(task_fds[a].backend>=0 && vfs_retain(task_fds[a].backend)<0)return -EBADF;
-        if(pty_for(task_fds[a].backend,NULL))pty_ref(task_fds[a].backend);
+        if(event_for(task_fds[a].backend))event_ref(task_fds[a].backend);
+        else if(pty_for(task_fds[a].backend,NULL))pty_ref(task_fds[a].backend);
         else if(pipe_id(task_fds[a].backend)>=0)pipe_retain(task_fds[a].backend);
         else if(endpoint(task_fds[a].backend))endpoint(task_fds[a].backend)->refs++;
         if(nr!=32 && task_fds[target].used)(void)fd_release((unsigned)target);
@@ -2154,7 +2285,9 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             int id=pipe_id(task_fds[a].backend);
             unsigned side;
             struct pty_pair *pty=pty_for(task_fds[a].backend,&side);
-            if(pty)acc|=pty->flags[side];
+            struct event_counter *event=event_for(task_fds[a].backend);
+            if(event)acc|=event->flags&O_NONBLOCK;
+            else if(pty)acc|=pty->flags[side];
             else if(id>=0 && task_fds[a].backend<0)acc|=pipes[id].status[pipe_accepts(task_fds[a].backend,true)];
             else if(endpoint(task_fds[a].backend))acc|=endpoint(task_fds[a].backend)->flags;
             else if(task_fds[a].backend<0)acc|=terminal_flags[-1-task_fds[a].backend];
@@ -2166,6 +2299,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             if(c&~(uint64_t)known)return -EINVAL;
             unsigned side;
             struct pty_pair *pty=pty_for(task_fds[a].backend,&side);
+            struct event_counter *event=event_for(task_fds[a].backend);
+            if(event){event->flags=(event->flags&EVENTFD_SEMAPHORE)|(c&O_NONBLOCK);return 0;}
             if(pty){pty->flags[side]=c&O_NONBLOCK;return 0;}
             int id=pipe_id(task_fds[a].backend);
             if(id>=0 && task_fds[a].backend<0){
@@ -2191,7 +2326,8 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
             if(to<0)return to;
             int backend=task_fds[a].backend;
             if(backend>=0 && vfs_retain(backend)<0)return -EBADF;
-            if(pty_for(backend,NULL))pty_ref(backend);
+            if(event_for(backend))event_ref(backend);
+            else if(pty_for(backend,NULL))pty_ref(backend);
             else if(pipe_id(backend)>=0)pipe_retain(backend);
             else if(endpoint(backend))endpoint(backend)->refs++;
             task_fds[to]=task_fds[a];
@@ -2254,6 +2390,9 @@ long posix_dispatch(uint64_t nr,uint64_t a,uint64_t b,uint64_t c) {
         for(unsigned i=0;i<n;i++)((char *)(uintptr_t)a)[i]=cwd[i];
         return (long)a;
     }
+    if(nr==140 || nr==141)
+        return process_priority(task_pid,(int)a,(uint32_t)b,nr==141,(int)c,
+                                active_io->ruid,active_io->uid);
     if(nr==102)return active_io->ruid;
     if(nr==104)return active_io->rgid;
     if(nr==107)return active_io->uid;

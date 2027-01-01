@@ -10,6 +10,10 @@
 static inline int net_control(unsigned op,void *data,size_t size) {
     return (int)k_posix_result(k_syscall3(KILONS_SYS_NET_CONTROL,op,(long)data,(long)size));
 }
+static inline int net_control_iface(unsigned iface,unsigned op,void *data,size_t size) {
+    if(iface>=4){errno=EINVAL;return -1;}
+    return net_control(op|(iface<<KILONS_NET_IFACE_SHIFT),data,size);
+}
 static inline int net_ping(uint32_t addr,unsigned ticks,struct kilons_net_ping_reply *reply) {
     return (int)k_posix_result(k_syscall3(KILONS_SYS_NET_PING,addr,ticks,(long)reply));
 }

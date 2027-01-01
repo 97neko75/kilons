@@ -1,0 +1,1747 @@
+[
+  {
+    "id": "compatibility",
+    "source": "src/c++98/compatibility.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-debug_list",
+    "source": "src/c++98/compatibility-debug_list.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-debug_list-2",
+    "source": "src/c++98/compatibility-debug_list-2.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-atomic-c++0x",
+    "source": "src/c++11/compatibility-atomic-c++0x.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-c++0x",
+    "source": "src/c++11/compatibility-c++0x.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-chrono",
+    "source": "src/c++11/compatibility-chrono.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-condvar",
+    "source": "src/c++11/compatibility-condvar.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "compatibility-thread-c++0x",
+    "source": "src/c++11/compatibility-thread-c++0x.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "array_type_info",
+    "source": "libsupc++/array_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "atexit_arm",
+    "source": "libsupc++/atexit_arm.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "atexit_thread",
+    "source": "libsupc++/atexit_thread.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "atomicity",
+    "source": "config/cpu/generic/atomicity_builtins/atomicity.h",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "bad_alloc",
+    "source": "libsupc++/bad_alloc.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "bad_array_length",
+    "source": "libsupc++/bad_array_length.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "bad_array_new",
+    "source": "libsupc++/bad_array_new.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "bad_cast",
+    "source": "libsupc++/bad_cast.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "bad_typeid",
+    "source": "libsupc++/bad_typeid.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "class_type_info",
+    "source": "libsupc++/class_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cp-demangle",
+    "source": "libiberty/cp-demangle.c",
+    "flags": [],
+    "ios": false,
+    "lang": "c"
+  },
+  {
+    "id": "del_op",
+    "source": "libsupc++/del_op.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opa",
+    "source": "libsupc++/del_opa.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opant",
+    "source": "libsupc++/del_opant.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opnt",
+    "source": "libsupc++/del_opnt.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_ops",
+    "source": "libsupc++/del_ops.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opsa",
+    "source": "libsupc++/del_opsa.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opv",
+    "source": "libsupc++/del_opv.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opva",
+    "source": "libsupc++/del_opva.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opvant",
+    "source": "libsupc++/del_opvant.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opvnt",
+    "source": "libsupc++/del_opvnt.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opvs",
+    "source": "libsupc++/del_opvs.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "del_opvsa",
+    "source": "libsupc++/del_opvsa.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "dyncast",
+    "source": "libsupc++/dyncast.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_alloc",
+    "source": "libsupc++/eh_alloc.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_arm",
+    "source": "libsupc++/eh_arm.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_aux_runtime",
+    "source": "libsupc++/eh_aux_runtime.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_call",
+    "source": "libsupc++/eh_call.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_catch",
+    "source": "libsupc++/eh_catch.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_exception",
+    "source": "libsupc++/eh_exception.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_globals",
+    "source": "libsupc++/eh_globals.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_personality",
+    "source": "libsupc++/eh_personality.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_ptr",
+    "source": "libsupc++/eh_ptr.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_term_handler",
+    "source": "libsupc++/eh_term_handler.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_terminate",
+    "source": "libsupc++/eh_terminate.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_throw",
+    "source": "libsupc++/eh_throw.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_tm",
+    "source": "libsupc++/eh_tm.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_type",
+    "source": "libsupc++/eh_type.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "eh_unex_handler",
+    "source": "libsupc++/eh_unex_handler.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "enum_type_info",
+    "source": "libsupc++/enum_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "function_type_info",
+    "source": "libsupc++/function_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "fundamental_type_info",
+    "source": "libsupc++/fundamental_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "guard",
+    "source": "libsupc++/guard.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "guard_error",
+    "source": "libsupc++/guard_error.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "hash_bytes",
+    "source": "libsupc++/hash_bytes.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "nested_exception",
+    "source": "libsupc++/nested_exception.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_handler",
+    "source": "libsupc++/new_handler.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_op",
+    "source": "libsupc++/new_op.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opa",
+    "source": "libsupc++/new_opa.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opant",
+    "source": "libsupc++/new_opant.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opnt",
+    "source": "libsupc++/new_opnt.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opv",
+    "source": "libsupc++/new_opv.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opva",
+    "source": "libsupc++/new_opva.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opvant",
+    "source": "libsupc++/new_opvant.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "new_opvnt",
+    "source": "libsupc++/new_opvnt.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "pbase_type_info",
+    "source": "libsupc++/pbase_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "pmem_type_info",
+    "source": "libsupc++/pmem_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "pointer_type_info",
+    "source": "libsupc++/pointer_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "pure",
+    "source": "libsupc++/pure.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "si_class_type_info",
+    "source": "libsupc++/si_class_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "tinfo",
+    "source": "libsupc++/tinfo.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "tinfo2",
+    "source": "libsupc++/tinfo2.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "vec",
+    "source": "libsupc++/vec.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "vmi_class_type_info",
+    "source": "libsupc++/vmi_class_type_info.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "vterminate",
+    "source": "libsupc++/vterminate.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "allocator-inst",
+    "source": "src/c++98/allocator-inst.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "bitmap_allocator",
+    "source": "src/c++98/bitmap_allocator.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "c++locale",
+    "source": "config/locale/generic/c_locale.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "codecvt",
+    "source": "src/c++98/codecvt.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "codecvt_members",
+    "source": "config/locale/generic/codecvt_members.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "collate_members",
+    "source": "config/locale/generic/collate_members.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "collate_members_cow",
+    "source": "config/locale/generic/collate_members.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "complex_io",
+    "source": "src/c++98/complex_io.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "concept-inst",
+    "source": "src/c++98/concept-inst.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-fimplicit-templates",
+      "-D_GLIBCXX_CONCEPT_CHECKS"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-istream-string",
+    "source": "src/c++98/cow-istream-string.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ext-inst",
+    "source": "src/c++98/ext-inst.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "globals_io",
+    "source": "src/c++98/globals_io.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "hash_tr1",
+    "source": "src/c++98/hash_tr1.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "hashtable_tr1",
+    "source": "src/c++98/hashtable_tr1.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ios_failure",
+    "source": "src/c++98/ios_failure.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ios_init",
+    "source": "src/c++98/ios_init.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ios_locale",
+    "source": "src/c++98/ios_locale.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "istream-string",
+    "source": "src/c++98/istream-string.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "istream",
+    "source": "src/c++98/istream.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "list-aux-2",
+    "source": "src/c++98/list-aux-2.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "list-aux",
+    "source": "src/c++98/list-aux.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "list",
+    "source": "src/c++98/list.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "list_associated-2",
+    "source": "src/c++98/list_associated-2.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "list_associated",
+    "source": "src/c++98/list_associated.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "locale",
+    "source": "src/c++98/locale.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "locale_facets",
+    "source": "src/c++98/locale_facets.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "math_stubs_float",
+    "source": "src/c++98/math_stubs_float.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "math_stubs_long_double",
+    "source": "src/c++98/math_stubs_long_double.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "messages_members",
+    "source": "config/locale/generic/messages_members.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "messages_members_cow",
+    "source": "config/locale/generic/messages_members.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "misc-inst",
+    "source": "src/c++98/misc-inst.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "monetary_members",
+    "source": "config/locale/generic/monetary_members.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "monetary_members_cow",
+    "source": "config/locale/generic/monetary_members.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "mt_allocator",
+    "source": "src/c++98/mt_allocator.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "numeric_members",
+    "source": "config/locale/generic/numeric_members.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "numeric_members_cow",
+    "source": "config/locale/generic/numeric_members.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "parallel_settings",
+    "source": "src/c++98/parallel_settings.cc",
+    "flags": [
+      "-std=gnu++98",
+      "-D_GLIBCXX_PARALLEL"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "pool_allocator",
+    "source": "src/c++98/pool_allocator.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "stdexcept",
+    "source": "src/c++98/stdexcept.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "streambuf",
+    "source": "src/c++98/streambuf.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "strstream",
+    "source": "src/c++98/strstream.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "time_members",
+    "source": "config/locale/generic/time_members.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "tree",
+    "source": "src/c++98/tree.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "valarray",
+    "source": "src/c++98/valarray.cc",
+    "flags": [
+      "-std=gnu++98"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "assert_fail",
+    "source": "src/c++11/assert_fail.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "basic_file",
+    "source": "config/io/basic_file_stdio.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "chrono",
+    "source": "src/c++11/chrono.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "lt1-codecvt",
+    "source": "src/c++11/codecvt.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-fchar8_t"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "condition_variable",
+    "source": "src/c++11/condition_variable.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-fstream-inst",
+    "source": "src/c++11/cow-fstream-inst.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-locale_init",
+    "source": "src/c++11/cow-locale_init.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-shim_facets",
+    "source": "src/c++11/cow-shim_facets.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-sstream-inst",
+    "source": "src/c++11/cow-sstream-inst.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-stdexcept",
+    "source": "src/c++11/cow-stdexcept.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-string-inst",
+    "source": "src/c++11/cow-string-inst.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-string-io-inst",
+    "source": "src/c++11/cow-string-io-inst.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-wstring-inst",
+    "source": "src/c++11/cow-wstring-inst.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-wstring-io-inst",
+    "source": "src/c++11/cow-wstring-io-inst.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ctype",
+    "source": "src/c++11/ctype.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ctype_configure_char",
+    "source": "config/os/generic/ctype_configure_char.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ctype_members",
+    "source": "config/locale/generic/ctype_members.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cxx11-hash_tr1",
+    "source": "src/c++11/cxx11-hash_tr1.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cxx11-ios_failure",
+    "source": "src/c++11/cxx11-ios_failure.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": true,
+    "lang": "c++"
+  },
+  {
+    "id": "cxx11-locale-inst",
+    "source": "src/c++11/cxx11-locale-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cxx11-shim_facets",
+    "source": "src/c++11/cxx11-shim_facets.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cxx11-stdexcept",
+    "source": "src/c++11/cxx11-stdexcept.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cxx11-wlocale-inst",
+    "source": "src/c++11/cxx11-wlocale-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "debug",
+    "source": "src/c++11/debug.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ext11-inst",
+    "source": "src/c++11/ext11-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "fstream-inst",
+    "source": "src/c++11/fstream-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "functexcept",
+    "source": "src/c++11/functexcept.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "functional",
+    "source": "src/c++11/functional.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "futex",
+    "source": "src/c++11/futex.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "future",
+    "source": "src/c++11/future.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "hash_c++0x",
+    "source": "src/c++11/hash_c++0x.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "hashtable_c++0x",
+    "source": "src/c++11/hashtable_c++0x.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ios-inst",
+    "source": "src/c++11/ios-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ios",
+    "source": "src/c++11/ios.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ios_errcat",
+    "source": "src/c++11/ios_errcat.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "iostream-inst",
+    "source": "src/c++11/iostream-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "istream-inst",
+    "source": "src/c++11/istream-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "limits",
+    "source": "src/c++11/limits.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-fchar8_t"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "locale-inst",
+    "source": "src/c++11/locale-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "locale_init",
+    "source": "src/c++11/locale_init.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-fchar8_t"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "localename",
+    "source": "src/c++11/localename.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-fchar8_t"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "mutex",
+    "source": "src/c++11/mutex.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "ostream-inst",
+    "source": "src/c++11/ostream-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "placeholders",
+    "source": "src/c++11/placeholders.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "random",
+    "source": "src/c++11/random.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "regex",
+    "source": "src/c++11/regex.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "shared_ptr",
+    "source": "src/c++11/shared_ptr.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "snprintf_lite",
+    "source": "src/c++11/snprintf_lite.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "sso_string",
+    "source": "src/c++11/sso_string.cc",
+    "flags": [
+      "-std=gnu++11",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "sstream-inst",
+    "source": "src/c++11/sstream-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "streambuf-inst",
+    "source": "src/c++11/streambuf-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "string-inst",
+    "source": "src/c++11/string-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "string-io-inst",
+    "source": "src/c++11/string-io-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "system_error",
+    "source": "src/c++11/system_error.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "thread",
+    "source": "src/c++11/thread.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "wlocale-inst",
+    "source": "src/c++11/wlocale-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "wstring-inst",
+    "source": "src/c++11/wstring-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "wstring-io-inst",
+    "source": "src/c++11/wstring-io-inst.cc",
+    "flags": [
+      "-std=gnu++11"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-fs_dir",
+    "source": "src/c++17/cow-fs_dir.cc",
+    "flags": [
+      "-std=gnu++17",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-fs_ops",
+    "source": "src/c++17/cow-fs_ops.cc",
+    "flags": [
+      "-std=gnu++17",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "cow-fs_path",
+    "source": "src/c++17/cow-fs_path.cc",
+    "flags": [
+      "-std=gnu++17",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "lt2-cow-string-inst",
+    "source": "src/c++17/cow-string-inst.cc",
+    "flags": [
+      "-std=gnu++17",
+      "-D_GLIBCXX_USE_CXX11_ABI=0",
+      "-fimplicit-templates"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "floating_from_chars",
+    "source": "src/c++17/floating_from_chars.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "floating_to_chars",
+    "source": "src/c++17/floating_to_chars.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "fs_dir",
+    "source": "src/c++17/fs_dir.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "fs_ops",
+    "source": "src/c++17/fs_ops.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "fs_path",
+    "source": "src/c++17/fs_path.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "memory_resource",
+    "source": "src/c++17/memory_resource.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "lt3-ostream-inst",
+    "source": "src/c++17/ostream-inst.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "lt4-string-inst",
+    "source": "src/c++17/string-inst.cc",
+    "flags": [
+      "-std=gnu++17"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "lt5-sstream-inst",
+    "source": "src/c++20/sstream-inst.cc",
+    "flags": [
+      "-std=gnu++20"
+    ],
+    "ios": false,
+    "lang": "c++"
+  },
+  {
+    "id": "tzdb",
+    "source": "src/c++20/tzdb.cc",
+    "flags": [
+      "-std=gnu++20"
+    ],
+    "ios": false,
+    "lang": "c++"
+  }
+]

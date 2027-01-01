@@ -129,18 +129,18 @@ int kfs_release_pending(struct kilofs *fs){
  * Pending frees remain allocated until their references are durable. */
 int kfs_space(struct kilofs *fs,struct kilons_statvfs *out) {
     KFS_GUARD(fs);
-    if(!fs||!fs->mounted||!out)return -K_EINVAL;
+    if(!fs||!fs->mounted||!out)KFS_RETURN(-K_EINVAL);
     unsigned long blocks=0,free_blocks=0,free_inodes=0;
     for(unsigned g=0;g<fs->groups;g++){
         uint32_t base=kfs_group_base(g),len=fs->dev.total_blocks-base;
         if(len>KFS_GROUP_BLOCKS)len=KFS_GROUP_BLOCKS;
         int rc=kfs_cache_read(fs,kfs_bitmap_block(g,0),fs->scratch);
-        if(rc<0)return rc;
+        if(rc<0)KFS_RETURN(rc);
         blocks+=len-KFS_GROUP_META;
         for(unsigned i=KFS_GROUP_META;i<len;i++)
             if(!kfs_bit(fs->scratch,i))free_blocks++;
         rc=kfs_cache_read(fs,kfs_bitmap_block(g,1),fs->scratch);
-        if(rc<0)return rc;
+        if(rc<0)KFS_RETURN(rc);
         for(unsigned i=g?0:2;i<KFS_GROUP_INODES;i++)
             if(!kfs_bit(fs->scratch,i))free_inodes++;
     }
@@ -150,5 +150,7 @@ int kfs_space(struct kilofs *fs,struct kilons_statvfs *out) {
         .ffree=free_inodes,.favail=free_inodes,
         .flag=fs->readonly?KILONS_ST_RDONLY:0,.namemax=KFS_NAME_MAX
     };
-    return 0;
+    KFS_RETURN(0);
+
+    kfs_guard_leave(&kfs_guard_scope);
 }
