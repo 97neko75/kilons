@@ -154,8 +154,8 @@ static const char *terminal_sequence="";
 static char terminal_byte(void){
     if(*terminal_sequence)return *terminal_sequence++;
     unsigned ch=(unsigned char)keyboard_poll();
-    static const char *const tail[]={"[A","[B","[D","[C","[H","[F","[3~"};
-    if(ch<KEY_UP || ch>KEY_DELETE)return (char)ch;
+    static const char *const tail[]={"[A","[B","[D","[C","[H","[F","[3~","[5~","[6~"};
+    if(ch<KEY_UP || ch>KEY_PAGEDOWN)return (char)ch;
     terminal_sequence=tail[ch-KEY_UP];return 27;
 }
 #include "terminal.h"

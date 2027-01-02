@@ -1488,6 +1488,22 @@ check-core: check-audit
 
 # Native commands are tested with the host libc as well as built for kilons.
 NATIVE_TOOL_TESTS := base32 base64 comm expand find fold grep nl od paste printenv readlink realpath rev seq strings sync tac tr unexpand vi xargs yes ls rm stat
+.PHONY: check-vi check-vi-sanitize
+check-vi: | $(BUILD)
+	mkdir -p $(BUILD)/vi-host
+	$(CC) -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -Wall -Wextra -Werror system/bin/vi.c -o $(BUILD)/vi-host/vi
+	python3 -B tests/vi_pty_test.py $(BUILD)/vi-host/vi
+
+check-vi-sanitize: | $(BUILD)
+	mkdir -p $(BUILD)/vi-sanitize
+	$(CC) -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -no-pie system/bin/vi.c -o $(BUILD)/vi-sanitize/vi
+	ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/vi_pty_test.py $(BUILD)/vi-sanitize/vi
+
+check-core: check-vi
+
+.PHONY: check-vi-guest
+check-vi-guest: iso
+	python3 -B tests/qemu_vi_test.py $(BUILD)/kilons.iso
 .PHONY: check-native-tools
 check-native-tools: $(addprefix $(BUILD)/user_,$(addsuffix .elf,$(NATIVE_TOOL_TESTS))) | $(BUILD)
 	mkdir -p $(BUILD)/native-host

@@ -188,6 +188,8 @@ static char decode(uint8_t sc) {
         case 0x47:return (char)KEY_HOME;
         case 0x4f:return (char)KEY_END;
         case 0x53:return (char)KEY_DELETE;
+        case 0x49:return (char)KEY_PAGEUP;
+        case 0x51:return (char)KEY_PAGEDOWN;
         default:return 0;
         }
     }
@@ -210,8 +212,17 @@ static char decode(uint8_t sc) {
             return 4;
         }
     }
-    if(ctrl && sc==0x16)return 21; /* Ctrl-U, line kill */
-    if(ctrl && sc==0x2e)return 3;  /* Ctrl-C for the interactive editor */
+    /* Deliver ASCII control characters to terminal applications. Ctrl-D
+     * remains latched above so typematic repeats cannot produce extra EOFs. */
+    if(ctrl) {
+        unsigned char key=(unsigned char)normal[sc];
+        if(key>='a' && key<='z')return (char)(key-'a'+1);
+        if(key=='[')return 27;
+        if(key=='\\')return 28;
+        if(key==']')return 29;
+        if(key=='6' && shift)return 30;
+        if(key=='-' && shift)return 31;
+    }
     char ch = normal[sc];
     if (ch >= 'a' && ch <= 'z') { if (!!shift ^ caps) ch = (char)(ch - 'a' + 'A'); }
     else if (shift) {
